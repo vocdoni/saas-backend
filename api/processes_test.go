@@ -1185,3 +1185,37 @@ func TestVotingProcessDurationCapOnDraft(t *testing.T) {
 		t, http.MethodPost, token, newVotingProcessRequest(orgAddress, ids), processesCreateEndpoint)
 	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPut, token, tooLong(), "processes", created.ProcessID)
 }
+
+// TestVotingProcessCommitMetadataHashRoundTrip checks the metadata hash opt-in is off by default and
+// is stored and echoed on create and on a draft update.
+func TestVotingProcessCommitMetadataHashRoundTrip(t *testing.T) {
+	c := qt.New(t)
+	adminToken := testCreateUser(t, "adminpassword123")
+	orgAddress := testCreateOrganization(t, adminToken)
+	members := postOrgMembers(t, adminToken, orgAddress, newOrgMembers(1)...)
+	req := newVotingProcessRequest(orgAddress, memberIDs(members))
+
+	pid := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, req, processesCreateEndpoint,
+	).ProcessID
+	read := func() bool {
+		return requestAndParse[apicommon.VotingProcessResponse](
+			t, http.MethodGet, adminToken, nil, "processes", pid,
+		).CommitMetadataHash
+	}
+	c.Assert(read(), qt.IsFalse)
+
+	req.CommitMetadataHash = true
+	requestAndAssertCode(http.StatusOK, t, http.MethodPut, adminToken, req, "processes", pid)
+	c.Assert(read(), qt.IsTrue)
+
+	req.CommitMetadataHash = false
+	requestAndAssertCode(http.StatusOK, t, http.MethodPut, adminToken, req, "processes", pid)
+	c.Assert(read(), qt.IsFalse)
+
+	req.CommitMetadataHash = true
+	pid = requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, req, processesCreateEndpoint,
+	).ProcessID
+	c.Assert(read(), qt.IsTrue)
+}

@@ -243,12 +243,18 @@ func (a *API) adoptPublishTx(r questionResolution, tx db.PublishTx) (bool, error
 		return false, nil
 	}
 	status := publishedQuestionStatus(vp)
-	if err := a.db.SetQuestionPublished(q.ID, electionID, tx.MetadataURL, status); err != nil {
+	if err := a.db.SetQuestionPublished(&db.QuestionPublication{
+		ID:           q.ID,
+		UpstreamID:   electionID,
+		MetadataURL:  tx.MetadataURL,
+		MetadataHash: tx.MetadataHash,
+		Status:       status,
+	}); err != nil {
 		return false, err
 	}
 	log.Infow("adopted the election of a submitted publish tx", "processId", vp.ID.Hex(),
 		"questionId", q.ID.Hex(), "electionId", electionID.String(), "hash", tx.Hash.String())
-	q.UpstreamID, q.MetadataURL, q.Status, q.PublishTxs = electionID, tx.MetadataURL, status, nil
+	q.UpstreamID, q.MetadataURL, q.MetadataHash, q.Status, q.PublishTxs = electionID, tx.MetadataURL, tx.MetadataHash, status, nil
 	return true, nil
 }
 

@@ -89,6 +89,9 @@ type CreateVotingProcessRequest struct {
 	// vochain whitelist for NewProcess); anything else is rejected with 400. Persisted on
 	// the draft and applied at publish time.
 	InitialStatus string `json:"initialStatus,omitempty" example:"PAUSED"`
+	// CommitMetadataHash, when true, commits each election's metadata hash on chain at publish.
+	// Voting clients must then send metadataHash in every vote or the chain rejects it.
+	CommitMetadataHash bool `json:"commitMetadataHash,omitempty"`
 	// AddOns are the paid per-process options (signed results certificate, custom URL,
 	// branding). The 2FA add-ons are not here: they derive from census.twoFaFields.
 	// They change the process price, so editing them invalidates an open checkout session.
@@ -170,6 +173,8 @@ type VotingProcessResponse struct {
 	// "PAUSED" means every question was published PAUSED. Publish-time only — it does not
 	// track later per-question status changes.
 	InitialStatus string `json:"initialStatus,omitempty" example:"PAUSED"`
+	// CommitMetadataHash echoes the draft's choice to commit each election's metadata hash on chain.
+	CommitMetadataHash bool `json:"commitMetadataHash,omitempty"`
 	// ChainID is the Vochain chain id votes must be signed against; clients need it because vote
 	// signatures are chain-id-bound (a mismatch makes the on-chain signer recovery diverge).
 	ChainID string `json:"chainId,omitempty"`
@@ -399,7 +404,12 @@ type PublicQuestionResponse struct {
 	Metadata          map[string]any       `json:"metadata,omitempty"`
 	UpstreamID        internal.HexBytes    `json:"upstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Status            string               `json:"status,omitempty"`
-	Census            CensusSpec           `json:"census"`
+	// MetadataURL serves the ElectionMetadata document the question's election points to on chain.
+	MetadataURL string `json:"metadataURL,omitempty"`
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, as committed on chain.
+	// A vote must attest it in its envelope (metadataHash) or it is rejected.
+	MetadataHash internal.HexBytes `json:"metadataHash,omitempty" swaggertype:"string" format:"hex" example:"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"` //nolint:lll
+	Census       CensusSpec        `json:"census"`
 	// EncryptionKeys are the on-chain vote-encryption public keys (only for secretUntilTheEnd
 	// questions). Because of omitempty the field is absent (not an empty array) until the keykeepers
 	// publish the keys, so clients treat its absence as "not yet published" and poll. Voters seal
@@ -439,6 +449,8 @@ func PublicQuestionResponseFromDB(q *db.VotingProcessQuestion, census *db.Census
 		Metadata:          q.Metadata,
 		UpstreamID:        q.UpstreamID,
 		Status:            q.Status,
+		MetadataURL:       q.MetadataURL,
+		MetadataHash:      q.MetadataHash,
 		EncryptionKeys:    q.EncryptionKeys,
 		Results:           q.Results,
 	}
@@ -475,6 +487,7 @@ func VotingProcessResponseFromDB(
 		AddOns:        vp.AddOns,
 		ChainID:       chainID,
 	}
+	resp.CommitMetadataHash = vp.CommitMetadataHash
 	if !vp.StartDate.IsZero() {
 		resp.StartDate = vp.StartDate.UTC().Format("2006-01-02T15:04:05Z")
 	}

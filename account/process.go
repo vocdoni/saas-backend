@@ -93,6 +93,9 @@ type NewProcessParams struct {
 	// be the CSP blind public key. Zk-SNARK anonymous voting (EnvelopeType.Anonymous) is never used.
 	Anonymous   bool
 	MetadataURL string // public https URL of the stored ElectionMetadata JSON
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL. The chain commits it
+	// on the process and rejects any vote whose envelope does not attest the same hash.
+	MetadataHash []byte
 	// InitialStatus is the on-chain status the election is created with. Only READY (the
 	// default when unset / PROCESS_UNKNOWN) and PAUSED are accepted, matching the vochain
 	// whitelist for NewProcess. PAUSED→READY has no interruptible requirement on the
@@ -223,6 +226,7 @@ func (*Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 		CensusRoot:    p.CensusRoot,
 		MaxCensusSize: ep.MaxCensusSize,
 		Metadata:      &metadataURL,
+		MetadataHash:  p.MetadataHash,
 		EnvelopeType: &models.EnvelopeType{
 			Serial:         false,
 			EncryptedVotes: ep.ElectionType.SecretUntilTheEnd,

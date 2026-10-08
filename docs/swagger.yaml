@@ -416,6 +416,11 @@ definitions:
           They change the process price, so editing them invalidates an open checkout session.
       census:
         $ref: '#/definitions/apicommon.CensusSpec'
+      commitMetadataHash:
+        description: |-
+          CommitMetadataHash, when true, commits each election's metadata hash on chain at publish.
+          Voting clients must then send metadataHash in every vote or the chain rejects it.
+        type: boolean
       description:
         $ref: '#/definitions/db.MultiLangString'
       endDate:
@@ -1409,6 +1414,17 @@ definitions:
       metadata:
         additionalProperties: {}
         type: object
+      metadataHash:
+        description: |-
+          MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, as committed on chain.
+          A vote must attest it in its envelope (metadataHash) or it is rejected.
+        example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        format: hex
+        type: string
+      metadataURL:
+        description: MetadataURL serves the ElectionMetadata document the question's
+          election points to on chain.
+        type: string
       parentProcessId:
         type: string
       results:
@@ -1904,6 +1920,10 @@ definitions:
           ChainID is the Vochain chain id votes must be signed against; clients need it because vote
           signatures are chain-id-bound (a mismatch makes the on-chain signer recovery diverge).
         type: string
+      commitMetadataHash:
+        description: CommitMetadataHash echoes the draft's choice to commit each election's
+          metadata hash on chain.
+        type: boolean
       description:
         $ref: '#/definitions/db.MultiLangString'
       endDate:
@@ -2256,6 +2276,17 @@ definitions:
       metadata:
         additionalProperties: {}
         type: object
+      metadataHash:
+        description: |-
+          MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, committed on chain at
+          publish. Every vote envelope must attest it (VoteEnvelope.metadataHash) or the chain rejects it.
+        example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        format: hex
+        type: string
+      metadataURL:
+        description: MetadataURL serves the ElectionMetadata document this question's
+          election points to on chain.
+        type: string
       parentProcessId:
         type: string
       results:
@@ -2899,6 +2930,7 @@ info:
     | 40903 | 409 Conflict | process publish already in progress | `ErrPublishInProgress` |
     | 40904 | 409 Conflict | process is partially published: some questions already have on-chain elections | `ErrProcessPartiallyPublished` |
     | 40905 | 409 Conflict | a change of this question is being confirmed, retry in a few seconds | `ErrQuestionChangePending` |
+    | 40906 | 409 Conflict | ballot metadata changed, reload the process and vote again | `ErrVoteMetadataChanged` |
     | 50001 | 500 Internal Server Error | server error: failed to process response | `ErrMarshalingServerJSONFailed` |
     | 50002 | 500 Internal Server Error | server error: operation failed | `ErrGenericInternalServerError` |
     | 50003 | 500 Internal Server Error | server error: faucet package creation failed | `ErrCouldNotCreateFaucetPackage` |
@@ -7943,7 +7975,8 @@ paths:
         envelope; the target process is taken from that envelope, so no process id is
         passed in the path. Public endpoint: no authentication is required. The request is
         checked synchronously — the body must decode to a Vote envelope (else 400) for a
-        process the backend knows (else 404) — then enqueued for submission on a background
+        process the backend knows (else 404) attesting the metadata hash the election
+        currently commits to (else 409) — then enqueued for submission on a background
         worker; the call returns 202 with a job id. The chain's acceptance or rejection of
         the vote (proof, nullifier, election state) is decided when the worker submits it and
         reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
@@ -7967,6 +8000,10 @@ paths:
             $ref: '#/definitions/errors.Error'
         "404":
           description: Process not found
+          schema:
+            $ref: '#/definitions/errors.Error'
+        "409":
+          description: 'Ballot metadata changed: reload the process and vote again'
           schema:
             $ref: '#/definitions/errors.Error'
         "413":
@@ -7996,9 +8033,10 @@ paths:
         endpoint closes that window. Public endpoint: no authentication is required.
         The whole batch is checked synchronously and is accepted or rejected as a unit —
         every payload must decode to a Vote envelope (else 400) for a process the backend
-        knows (else 404), all of them must belong to the same organization (else 400), and
-        the queue must have room for all of them (else 503). A rejected batch enqueues
-        nothing. At most 100 votes per call.
+        knows (else 404), each must attest the metadata hash its election currently commits
+        to (else 409: the ballot changed and the voter must reload it), all of them must
+        belong to the same organization (else 400), and the queue must have room for all of
+        them (else 503). A rejected batch enqueues nothing. At most 100 votes per call.
         The call returns 202 with a single job id covering the batch. Poll
         GET /jobs/{jobId}: its result carries one entry per vote, index-aligned with the
         request, each with the process id and the nullifier — both known before submission,
@@ -8024,6 +8062,10 @@ paths:
             $ref: '#/definitions/errors.Error'
         "404":
           description: Process not found
+          schema:
+            $ref: '#/definitions/errors.Error'
+        "409":
+          description: 'Ballot metadata changed: reload the process and vote again'
           schema:
             $ref: '#/definitions/errors.Error'
         "413":
