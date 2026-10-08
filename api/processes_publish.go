@@ -64,8 +64,8 @@ func transient(err error) error { return transientPublishError{err: err} }
 var errPublishClaimLost = fmt.Errorf("publish claim lost")
 
 // electionParamsForQuestion builds the single-election params for one question by combining
-// the process's shared params with the question's ballot config (translated) and the
-// server-computed maxCensusSize.
+// the process's shared params (including its title and description, written as meta.process)
+// with the question's ballot config (translated) and the server-computed maxCensusSize.
 func electionParamsForQuestion(
 	vp *db.VotingProcess, q *db.VotingProcessQuestion, census *db.Census,
 ) (*db.ElectionParams, error) {
@@ -89,9 +89,11 @@ func electionParamsForQuestion(
 			Description: q.Description,
 			Choices:     q.Choices,
 		}},
-		VoteType:      voteType,
-		ElectionType:  account.ElectionTypeFromQuestion(q),
-		MaxCensusSize: maxCensusSize,
+		VoteType:           voteType,
+		ElectionType:       account.ElectionTypeFromQuestion(q),
+		MaxCensusSize:      maxCensusSize,
+		ProcessTitle:       vp.Title,
+		ProcessDescription: vp.Description,
 		// unique per question, so its content-addressed metadata URL is too (see db.ElectionParams.Meta)
 		Meta: map[string]any{"questionId": q.ID.Hex()},
 	}, nil

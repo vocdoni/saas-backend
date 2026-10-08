@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"path"
@@ -16,6 +17,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	dvoteapi "go.vocdoni.io/dvote/api"
 	"go.vocdoni.io/dvote/apiclient"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/types"
@@ -466,6 +468,23 @@ func TestVoteNullifierIgnoresClientNullifier(t *testing.T) {
 	c.Assert(voter, qt.IsNil)
 }
 
+// metaProcessOf returns the meta.process block a metadata document carries for a process's title
+// and description, in the shape decoding the document into any yields.
+func metaProcessOf(title, description db.MultiLangString) map[string]any {
+	toAny := func(text db.MultiLangString) map[string]any {
+		m := make(map[string]any, len(text))
+		for lang, value := range text {
+			m[lang] = value
+		}
+		return m
+	}
+	process := map[string]any{"title": toAny(title)}
+	if len(description) > 0 {
+		process["description"] = toAny(description)
+	}
+	return process
+}
+
 // optInMetadataHash opts a process request in to committing its metadata hash on chain.
 func optInMetadataHash(req *apicommon.CreateVotingProcessRequest) { req.CommitMetadataHash = true }
 
@@ -486,6 +505,12 @@ func TestProcessMetadataHash(t *testing.T) {
 		c.Assert(code, qt.Equals, http.StatusOK, comment)
 		want := sha256.Sum256(served)
 		c.Assert([]byte(q.MetadataHash), qt.DeepEquals, want[:], comment)
+		// the process text voters see as the heading is part of the hashed document
+		var doc dvoteapi.ElectionMetadata
+		c.Assert(json.Unmarshal(served, &doc), qt.IsNil, comment)
+		meta, ok := doc.Meta.(map[string]any)
+		c.Assert(ok, qt.IsTrue, comment)
+		c.Assert(meta["process"], qt.DeepEquals, metaProcessOf(got.Title, got.Description), comment)
 
 		election, err := f.client.Election(q.UpstreamID.Bytes())
 		c.Assert(err, qt.IsNil, comment)

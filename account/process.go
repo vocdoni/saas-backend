@@ -53,8 +53,8 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 		Questions: make([]api.Question, 0, len(params.Questions)),
 	}
 	// Meta is `any`: a nil map set on it would be encoded as null, not omitted
-	if len(params.Meta) > 0 {
-		meta.Meta = params.Meta
+	if m := electionMeta(params); m != nil {
+		meta.Meta = m
 	}
 	if params.TypeMetadata != nil {
 		meta.Type = api.ElectionProperties{Name: params.TypeMetadata.Name, Properties: params.TypeMetadata.Properties}
@@ -80,6 +80,27 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 		return nil, fmt.Errorf("could not marshal election metadata: %w", err)
 	}
 	return data, nil
+}
+
+// electionMeta builds the document's meta block (params.Meta plus meta.process, the process title
+// and description voting clients show as the heading), or nil when empty. Being in the document,
+// they are covered by the on-chain metadata hash; map keys marshal sorted, so the bytes are stable.
+func electionMeta(params *db.ElectionParams) map[string]any {
+	meta := make(map[string]any, len(params.Meta)+1)
+	for k, v := range params.Meta {
+		meta[k] = v
+	}
+	if len(params.ProcessTitle) > 0 {
+		process := map[string]any{"title": api.LanguageString(params.ProcessTitle)}
+		if len(params.ProcessDescription) > 0 {
+			process["description"] = api.LanguageString(params.ProcessDescription)
+		}
+		meta["process"] = process
+	}
+	if len(meta) == 0 {
+		return nil
+	}
+	return meta
 }
 
 // NewProcessParams bundles the inputs required to build a NewProcess transaction.
