@@ -288,7 +288,7 @@ func TestCSPVoting(t *testing.T) {
 
 		// hasVoted flips to true only once the vote is mined.
 		testCastVote(t, vocdoniClient, &voter, processID,
-			testGenerateVoteProof(processID, voterAddr, signature, 1), []byte("[\"1\"]"))
+			testGenerateVoteProof(processID, voterAddr, signature, 1), []byte(`{"votes":[1]}`))
 		resp = check(checkReq)
 		c.Assert(resp.Questions[0].HasSigned, qt.IsTrue)
 		c.Assert(resp.Questions[0].HasVoted, qt.IsTrue)
@@ -654,7 +654,7 @@ func TestCSPVoting(t *testing.T) {
 			proof := testGenerateVoteProof(processID, user2Addr, signature, weight)
 
 			// Cast a vote
-			votePackage := []byte("[\"0\"]") // Vote for option 0
+			votePackage := []byte(`{"votes":[0]}`) // Vote for option 0
 			nullifier := testCastVote(t, vocdoniClient, &user2, processID, proof, votePackage)
 			t.Logf("Vote cast successfully with nullifier: %x", nullifier)
 
@@ -702,7 +702,7 @@ func TestCSPVoting(t *testing.T) {
 			proof := testGenerateVoteProof(processID, user4Addr, signature, weight)
 
 			// Cast a vote
-			votePackage := []byte("[\"1\"]") // Vote for option 1
+			votePackage := []byte(`{"votes":[1]}`) // Vote for option 1
 			nullifier := testCastVote(t, vocdoniClient, &user4, processID, proof, votePackage)
 			t.Logf("Vote cast successfully with nullifier: %x", nullifier)
 
@@ -739,7 +739,7 @@ func TestCSPVoting(t *testing.T) {
 						ProcessId:   processID,
 						Nonce:       internal.RandomBytes(16),
 						Proof:       invalidProof,
-						VotePackage: []byte("[\"0\"]"),
+						VotePackage: []byte(`{"votes":[0]}`),
 					},
 				},
 			}
@@ -770,7 +770,7 @@ func TestCSPVoting(t *testing.T) {
 						ProcessId:   processID,
 						Nonce:       internal.RandomBytes(16),
 						Proof:       invalidProof,
-						VotePackage: []byte("[\"1\"]"),
+						VotePackage: []byte(`{"votes":[1]}`),
 					},
 				},
 			}

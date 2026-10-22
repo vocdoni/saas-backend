@@ -280,7 +280,7 @@ func TestProcessCSP(t *testing.T) {
 
 	// once the vote is mined, hasVoted flips to true (and stays, now from the cached flag)
 	testCastVote(t, testNewVocdoniClient(t), &voter, openElection,
-		testGenerateVoteProof(openElection, voter.Address().Bytes(), sign0.Signature, 1), []byte("[\"1\"]"))
+		testGenerateVoteProof(openElection, voter.Address().Bytes(), sign0.Signature, 1), []byte(`{"votes":[1]}`))
 	assertParticipant(true, true)
 	// the found vote is cached on the row: a chain that cannot be asked no longer matters
 	failVoteLookup(signInfo.Consumed[0].Nullifier)
@@ -730,7 +730,7 @@ func TestProcessCSPCheckVotableNow(t *testing.T) {
 		c := qt.New(t)
 		f := setupRelayVoting(t, 2)
 		voted := f.processIDs[0]
-		testRelayVoteRequest(t, f.voter, voted, f.proofFor(t, voted), []byte("[\"1\"]"), nil)
+		testRelayVoteRequest(t, f.voter, voted, f.proofFor(t, voted), []byte(`{"votes":[1]}`), nil)
 		// clients read canVote as "this question is for you": a cast vote must not turn it off (#787)
 		got := checkVotable(t, f.pid, f.authToken)
 		c.Assert(got, qt.HasLen, 2)

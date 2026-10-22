@@ -173,7 +173,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	defer testDB.Close()
-	// build the vochain-sequencer voconed pinned by test/sequencer and start the chain the API
+	// build the vocdoni-sequencer voconed pinned by test/sequencer and start the chain the API
 	// publishes on
 	binDir, err := os.MkdirTemp("", "voconed-bin-*")
 	if err != nil {
@@ -184,7 +184,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	voconed, err := test.StartVoconed(test.VoconedConfig{
+	voconed, err := test.StartVoconed(ctx, test.VoconedConfig{
 		Binary: voconedBin, ChainID: "test-vocone",
 	})
 	if err != nil {
@@ -677,7 +677,7 @@ func testAuthenthicateAndVote(t *testing.T, vocdoniClient *apiclient.HTTPclient,
 	proof := testGenerateVoteProof(processID, user1Addr, signature, weight)
 
 	// Cast a vote
-	votePackage := []byte("[\"1\"]") // Vote for option 1
+	votePackage := []byte(`{"votes":[1]}`) // Vote for option 1
 	nullifier := testCastVote(t, vocdoniClient, &user1, processID, proof, votePackage)
 	t.Logf("Vote cast successfully with nullifier: %x", nullifier)
 

@@ -176,7 +176,7 @@ func TestRelayVote(t *testing.T) {
 	votesBefore, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 
-	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte("[\"1\"]"), nil)
+	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil)
 	c.Assert(nullifier, qt.Not(qt.HasLen), 0)
 
 	votesAfter, err := electionVoteCount(f.client, processID)
@@ -244,7 +244,7 @@ func TestRelayVotesBatch(t *testing.T) {
 		c.Assert(err, qt.IsNil)
 		proof := f.proofFor(t, processID)
 		req.Votes[i] = apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 
@@ -318,7 +318,7 @@ func TestRelayVotesRejectsBatch(t *testing.T) {
 	c.Assert(voter.Generate(), qt.IsNil)
 	voteFor := func(processID internal.HexBytes) apicommon.RelayVoteRequest {
 		return apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, voter, processID, nil, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, voter, processID, nil, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 	// a well-formed SignedTx that is not a vote
@@ -387,20 +387,20 @@ func TestRelayVoteReRelay(t *testing.T) {
 	c := qt.New(t)
 	f := setupRelayVoting(t, 1)
 	processID := f.processIDs[0]
-	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte("[\"1\"]"), nil)
+	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte(`{"votes":[1]}`), nil)
 	relay := func() apicommon.JobResponse {
 		return enqueueAndPollJob(t, http.MethodPost, "", &apicommon.RelayVoteRequest{TxPayload: stx}, "vote")
 	}
 
 	first := relay()
 	c.Assert(first.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("error: %s", first.Errors))
-	votes, err := f.client.ElectionVoteCount(processID.Bytes())
+	votes, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 
 	again := relay()
 	c.Assert(again.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("error: %s", again.Errors))
 	c.Assert(again.Result.VoteID, qt.DeepEquals, first.Result.VoteID)
-	votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesAfter, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(votesAfter, qt.Equals, votes)
 
