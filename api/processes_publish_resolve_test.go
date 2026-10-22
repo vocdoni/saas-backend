@@ -312,7 +312,9 @@ func TestResolvePublishTxs(t *testing.T) {
 		_, _, oid := newTwoQuestionDraft(t, fmt.Sprintf("resolvepublish%02d", i))
 		questions := holdPublishTxs(c, oid, txs...)
 		// the second question already records an election, which is never adopted again
-		c.Assert(testDB.SetQuestionPublished(questions[1].ID, id.served, meta, db.QuestionStatusReady), qt.IsNil)
+		c.Assert(testDB.SetQuestionPublished(db.QuestionPublishedParams{
+			ID: questions[1].ID, UpstreamID: id.served, MetadataURL: meta, Status: db.QuestionStatusReady,
+		}), qt.IsNil)
 		useFakePublishChain(t, &chain)
 
 		isUnresolved, vp, q := resolveStored(c, oid)

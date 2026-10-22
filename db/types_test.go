@@ -2,11 +2,32 @@ package db
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	qt "github.com/frankban/quicktest"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// TestPublishedCensusOmitsEmptyRoot pins that a census whose elections carry their own roots
+// serializes without a root, so a client's fallback (?? in JS) is not short-circuited by "".
+func TestPublishedCensusOmitsEmptyRoot(t *testing.T) {
+	c := qt.New(t)
+	out, err := json.Marshal(&Census{Published: PublishedCensus{URI: "https://csp.example"}})
+	c.Assert(err, qt.IsNil)
+	var got struct {
+		Published map[string]any `json:"published"`
+	}
+	c.Assert(json.Unmarshal(out, &got), qt.IsNil)
+	_, hasRoot := got.Published["root"]
+	c.Assert(hasRoot, qt.IsFalse)
+	c.Assert(got.Published["uri"], qt.Equals, "https://csp.example")
+
+	out, err = json.Marshal(&Census{Published: PublishedCensus{Root: []byte{0x02, 0xab}}})
+	c.Assert(err, qt.IsNil)
+	c.Assert(json.Unmarshal(out, &got), qt.IsNil)
+	c.Assert(got.Published["root"], qt.Equals, "02ab")
+}
 
 func TestOrganizationDisplayNameAndLogoURL(t *testing.T) {
 	t.Run("MetaShapes", func(t *testing.T) {

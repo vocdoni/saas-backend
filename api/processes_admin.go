@@ -1283,6 +1283,23 @@ func (a *API) enqueueSetProcessCensus(orgAddress common.Address, targets []censu
 	return jobID, nil
 }
 
+// questionCensusRoot returns the census root of a published question's election: its own root
+// when it uses a per-election CSP key, otherwise the CSP root public key the legacy origins publish
+// (the blind one for an anonymous census).
+func (a *API) questionCensusRoot(q *db.VotingProcessQuestion, census *db.Census) ([]byte, error) {
+	if len(q.CensusRoot) > 0 {
+		return q.CensusRoot, nil
+	}
+	root, err := a.csp.PubKey()
+	if census.Anonymous {
+		root, err = a.csp.BlindPubKey()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("could not get the CSP public key: %w", err)
+	}
+	return root, nil
+}
+
 // censusResize is a census resize job's txs to send: one SET_PROCESS_CENSUS per target that still
 // needs it. attempt is 2 for a resend after a gap (db.OrgTx.Attempt).
 type censusResize struct {
@@ -1346,8 +1363,11 @@ func (a *API) prepareCensusResize(cr censusResize) orgtx.Batch {
 			})
 			continue
 		}
-		tx, err := a.account.BuildSetProcessCensusTx(t.question.UpstreamID, t.census.Published.Root,
-			t.census.Published.URI, t.size)
+		root, err := a.questionCensusRoot(&t.question, t.census)
+		var tx *models.Tx
+		if err == nil {
+			tx, err = a.account.BuildSetProcessCensusTx(t.question.UpstreamID, root, t.census.Published.URI, t.size)
+		}
 		if err == nil {
 			tx, _, err = a.account.FundTransaction(tx, cr.org)
 		}

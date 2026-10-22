@@ -255,8 +255,9 @@ type Census struct {
 	OrgAddress common.Address `json:"orgAddress" bson:"orgAddress"`
 	Type       CensusType     `json:"type" bson:"type"`
 	Weighted   bool           `json:"weighted" bson:"weighted"`
-	// Anonymous marks a blind-CSP census: published with census origin OFF_CHAIN_CA_V2 and a blind
-	// public-key root, so the CSP blind-signs ballots and cannot link a signature to the voter.
+	// Anonymous marks a blind-CSP census: its questions publish with census origin
+	// OFF_CHAIN_CA_V3_BLIND (legacy questions keep OFF_CHAIN_CA_V2), so the CSP blind-signs ballots
+	// and cannot link a signature to the voter.
 	Anonymous   bool                 `json:"anonymous" bson:"anonymous"`
 	Size        int64                `json:"size" bson:"size"`
 	GroupID     bson.ObjectID        `json:"groupId" bson:"groupId"`
@@ -589,8 +590,10 @@ type CensusParticipant struct {
 // Represents a published census as a census is represented in the vochain
 // The publishedCensus is tied to a Census
 type PublishedCensus struct {
-	URI       string            `json:"uri" bson:"uri"`
-	Root      internal.HexBytes `json:"root" bson:"root"`
+	URI string `json:"uri" bson:"uri"`
+	// Root is the CSP public key a census published on a legacy CSP origin shares with its questions'
+	// elections; it is empty, and omitted from JSON, when each election has its own (CensusRoot).
+	Root      internal.HexBytes `json:"root,omitempty" bson:"root"`
 	CreatedAt time.Time         `json:"createdAt" bson:"createdAt"`
 }
 
@@ -1230,6 +1233,10 @@ type PublishTx struct {
 	// mempool's TTL is counted from. 0 on a record written before it was recorded, which then
 	// never expires by height.
 	SubmittedHeight uint32 `json:"-" bson:"submittedHeight,omitempty"`
+	// CensusOrigin and CensusRoot are those the tx publishes its election with, recorded on the
+	// question when it is adopted; both empty on a tx on a legacy CSP origin.
+	CensusOrigin string            `json:"-" bson:"censusOrigin,omitempty"`
+	CensusRoot   internal.HexBytes `json:"-" bson:"censusRoot,omitempty"`
 }
 
 // QuestionResults is one question's on-chain election tally, resolved on read from its own election.

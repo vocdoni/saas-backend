@@ -243,12 +243,18 @@ func (a *API) adoptPublishTx(r questionResolution, tx db.PublishTx) (bool, error
 		return false, nil
 	}
 	status := publishedQuestionStatus(vp)
-	if err := a.db.SetQuestionPublished(q.ID, electionID, tx.MetadataURL, status); err != nil {
+	// the census comes from the mined tx's record, not from a fresh derivation: the record holds
+	// what the election was published with, and an empty origin is a legacy one, signed as such
+	if err := a.db.SetQuestionPublished(db.QuestionPublishedParams{
+		ID: q.ID, UpstreamID: electionID, MetadataURL: tx.MetadataURL, Status: status,
+		CensusOrigin: tx.CensusOrigin, CensusRoot: tx.CensusRoot,
+	}); err != nil {
 		return false, err
 	}
 	log.Infow("adopted the election of a submitted publish tx", "processId", vp.ID.Hex(),
 		"questionId", q.ID.Hex(), "electionId", electionID.String(), "hash", tx.Hash.String())
 	q.UpstreamID, q.MetadataURL, q.Status, q.PublishTxs = electionID, tx.MetadataURL, status, nil
+	q.CensusOrigin, q.CensusRoot = tx.CensusOrigin, tx.CensusRoot
 	return true, nil
 }
 
