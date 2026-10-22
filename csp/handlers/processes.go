@@ -13,7 +13,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/csp"
-	"github.com/vocdoni/saas-backend/csp/signers"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -413,7 +412,7 @@ func (c *CSPHandlers) ProcessSignHandler(w http.ResponseWriter, r *http.Request)
 		errors.ErrMalformedBody.Withf("process uses a blind (anonymous) census; use the blind-point/blind-sign endpoints").Write(w)
 		return
 	}
-	upstreamID, reason, sErr := c.authorizeQuestion(sc, req.ProcessID, time.Now())
+	election, reason, sErr := c.authorizeQuestion(sc, req.ProcessID, time.Now())
 	if sErr != nil {
 		if reason != "" {
 			sErr.WithData(SignRefusalData{Ballots: []SignRefusal{{Index: 0, UpstreamID: req.ProcessID, Reason: reason}}}).Write(w)
@@ -426,7 +425,9 @@ func (c *CSPHandlers) ProcessSignHandler(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	c.signAndRespond(w, req.AuthToken, *address, upstreamID, sc.weight)
+	c.signAndRespond(w, &csp.BallotRequest{
+		Token: req.AuthToken, Address: *address, Weight: sc.weight, Election: election,
+	})
 }
 
 // signContext is the part of a ballot signing request that is resolved once per call, from
@@ -512,16 +513,16 @@ func (c *CSPHandlers) resolveSignContext(
 // its on-chain election id first. An empty id is a 400 and a failed lookup a 500, both without a reason.
 func (c *CSPHandlers) authorizeQuestion(
 	sc *signContext, electionID internal.HexBytes, now time.Time,
-) (internal.HexBytes, VoteReason, *errors.Error) {
+) (csp.Election, VoteReason, *errors.Error) {
 	// an empty id cannot name an election, and db.QuestionByUpstreamID reports it as
 	// ErrInvalidData, which the branch below would surface to the client as a 500. The message is
 	// field-neutral because the single-sign endpoint sends this same id as "electionId".
 	if len(electionID) == 0 {
-		return nil, "", errors.Ptr(errors.ErrMalformedBody.With("missing election id"))
+		return csp.Election{}, "", errors.Ptr(errors.ErrMalformedBody.With("missing election id"))
 	}
 	question, err := c.mainDB.QuestionByUpstreamID(electionID)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
-		return nil, "", errors.Ptr(errors.ErrGenericInternalServerError.WithErr(err))
+		return csp.Election{}, "", errors.Ptr(errors.ErrGenericInternalServerError.WithErr(err))
 	}
 	if err != nil {
 		question = nil // not found: authorizeLoadedQuestion folds it into the same 401
@@ -529,23 +530,23 @@ func (c *CSPHandlers) authorizeQuestion(
 	return authorizeLoadedQuestion(sc, question, now)
 }
 
-// authorizeLoadedQuestion authorizes one loaded question (nil: the id named nothing), returning its election
-// id or the refusal reason and error, always set together. Not-found and wrong-process share one 401 so a
-// caller learns nothing outside this process; messages keep the not-found, state, eligibility order.
+// authorizeLoadedQuestion authorizes one loaded question (nil: the id named nothing), returning its
+// election or the refusal reason and error, always set together. Not-found and wrong-process share
+// one 401 so a caller learns nothing outside this process; messages keep the not-found, state, eligibility order.
 func authorizeLoadedQuestion(
 	sc *signContext, question *db.VotingProcessQuestion, now time.Time,
-) (internal.HexBytes, VoteReason, *errors.Error) {
+) (csp.Election, VoteReason, *errors.Error) {
 	reason := ballotRefusal(sc, question, now)
 	if reason == "" {
-		return question.UpstreamID, "", nil
+		return csp.ElectionOf(question), "", nil
 	}
 	if question == nil || question.ProcessID != sc.process.ID {
-		return nil, reason, errors.Ptr(errors.ErrUnauthorized.Withf("election not found in process"))
+		return csp.Election{}, reason, errors.Ptr(errors.ErrUnauthorized.Withf("election not found in process"))
 	}
 	if sErr := unvotableElection(sc.process, question, now); sErr != nil {
-		return nil, reason, sErr
+		return csp.Election{}, reason, sErr
 	}
-	return nil, reason, errors.Ptr(errors.ErrUnauthorized.Withf("member not eligible for this question"))
+	return csp.Election{}, reason, errors.Ptr(errors.ErrUnauthorized.Withf("member not eligible for this question"))
 }
 
 // ballotRefusal is why the ballot for question cannot be signed at now, or "" when it can. It
@@ -574,10 +575,10 @@ type ballotPass struct {
 	check      func(i int) *errors.Error // ballot i's own fields once authorized; nil when there are none
 }
 
-// authorize returns the authorized election ids in request order, or the error to write: a
+// authorize returns the authorized elections in request order, or the error to write: a
 // malformed ballot's 400, or the first refusal with every refused ballot in data.ballots.
-func (p ballotPass) authorize(ids []internal.HexBytes) ([]internal.HexBytes, *errors.Error) {
-	upstreamIDs := make([]internal.HexBytes, len(ids))
+func (p ballotPass) authorize(ids []internal.HexBytes) ([]csp.Election, *errors.Error) {
+	elections := make([]csp.Election, len(ids))
 	seen := make(map[string]int, len(ids))
 	var refusals []SignRefusal
 	var firstErr *errors.Error
@@ -597,7 +598,7 @@ func (p ballotPass) authorize(ids []internal.HexBytes) ([]internal.HexBytes, *er
 			}
 			continue
 		}
-		upstreamID, reason, sErr := authorizeLoadedQuestion(p.sc, p.byUpstream[string(id)], p.now)
+		election, reason, sErr := authorizeLoadedQuestion(p.sc, p.byUpstream[string(id)], p.now)
 		if sErr != nil {
 			refusals = append(refusals, SignRefusal{Index: i, UpstreamID: id, Reason: reason})
 			if firstErr == nil {
@@ -610,12 +611,12 @@ func (p ballotPass) authorize(ids []internal.HexBytes) ([]internal.HexBytes, *er
 				return nil, errors.Ptr(sErr.Withf("at index %d", i))
 			}
 		}
-		upstreamIDs[i] = upstreamID
+		elections[i] = election
 	}
 	if firstErr != nil {
 		return nil, errors.Ptr(firstErr.WithData(SignRefusalData{Ballots: refusals}))
 	}
-	return upstreamIDs, nil
+	return elections, nil
 }
 
 // maxSignBatchBodyBytes bounds a POST /processes/{processId}/sign-batch body. One ballot is an
@@ -626,10 +627,10 @@ func (p ballotPass) authorize(ids []internal.HexBytes) ([]internal.HexBytes, *er
 const maxSignBatchBodyBytes = db.MaxBallotsPerBatch*512 + 4*internal.KiB
 
 // authorizedBallot is one item of a sign batch that survived the authorization pass: the
-// question's on-chain election id, resolved from the request, and the voter address.
+// question's election, resolved from the request, and the voter address.
 type authorizedBallot struct {
-	upstreamID internal.HexBytes
-	address    internal.HexBytes
+	election csp.Election
+	address  internal.HexBytes
 }
 
 // ProcessSignBatchHandler godoc
@@ -725,7 +726,7 @@ func (c *CSPHandlers) ProcessSignBatchHandler(w http.ResponseWriter, r *http.Req
 	for i, item := range req.Ballots {
 		ids[i] = item.UpstreamID
 	}
-	upstreamIDs, sErr := ballotPass{
+	elections, sErr := ballotPass{
 		sc: sc, byUpstream: byUpstream, now: time.Now(),
 		repeats: "the ballot at index %d repeats the election of index %d",
 		check:   func(i int) *errors.Error { return validateVoterAddress(req.Ballots[i].Address) },
@@ -735,8 +736,8 @@ func (c *CSPHandlers) ProcessSignBatchHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	ballots := make([]authorizedBallot, len(req.Ballots))
-	for i, upstreamID := range upstreamIDs {
-		ballots[i] = authorizedBallot{upstreamID: upstreamID, address: req.Ballots[i].Address}
+	for i, election := range elections {
+		ballots[i] = authorizedBallot{election: election, address: req.Ballots[i].Address}
 	}
 
 	// ponytail: signed sequentially. db.ConsumeCSPProcess takes the storage write lock, so a
@@ -745,37 +746,37 @@ func (c *CSPHandlers) ProcessSignBatchHandler(w http.ResponseWriter, r *http.Req
 	resp := &SignBatchResponse{Signatures: make([]SignBatchResult, len(ballots))}
 	for i, b := range ballots {
 		res := &resp.Signatures[i]
-		res.UpstreamID = b.upstreamID
-		signature, err := c.csp.Sign(req.AuthToken, b.address, b.upstreamID, sc.weight,
-			signers.SignerTypeECDSASalted)
+		res.UpstreamID = b.election.ID
+		signed, err := c.csp.SignBallot(&csp.BallotRequest{
+			Token: req.AuthToken, Address: b.address, Weight: sc.weight, Election: b.election,
+		})
 		if err != nil {
 			// usually per-ballot: this election's signing slot is spent, or a concurrent
 			// request holds its lock. Map it to a stable code + sanitized message for the
 			// response; the raw error stays in the log.
 			res.Code, res.Error = signOutcome(err)
-			logSignFailure(oid, sc.memberID, b.upstreamID, err)
+			logSignFailure(oid, sc.memberID, b.election.ID, err)
 			// an invalid token dooms every remaining ballot too (the token was valid when
 			// resolveSignContext ran, so it was deleted or unverified mid-batch): stamp the
 			// rest with the same outcome instead of issuing one doomed Sign each.
 			if res.Code == signCodeAuthInvalid {
 				for j := i + 1; j < len(ballots); j++ {
-					resp.Signatures[j].UpstreamID = ballots[j].upstreamID
+					resp.Signatures[j].UpstreamID = ballots[j].election.ID
 					resp.Signatures[j].Code, resp.Signatures[j].Error = res.Code, res.Error
 				}
 				break
 			}
 			continue
 		}
-		res.Signature = signature
-		res.Weight = sc.weight
+		res.setSignature(signed)
 	}
 	apicommon.HTTPWriteJSON(w, resp)
 }
 
-// blindBallotAuth is one item of a blind batch that survived the authorization pass: the
-// question's on-chain election id, plus (round 2 only) the blinded message to sign for it.
+// blindBallotAuth is one item of a blind round-2 batch that survived the authorization pass: the
+// question's election and the blinded message to sign for it.
 type blindBallotAuth struct {
-	upstreamID     internal.HexBytes
+	election       csp.Election
 	blindedMessage internal.HexBytes
 }
 
@@ -847,7 +848,7 @@ func (c *CSPHandlers) ProcessBlindPointHandler(w http.ResponseWriter, r *http.Re
 	}
 	// authorize the whole batch before issuing any point, mirroring sign-batch: an ineligible or
 	// out-of-process election fails the request rather than issuing a partial set.
-	upstreamIDs, sErr := ballotPass{
+	elections, sErr := ballotPass{
 		sc: sc, byUpstream: byUpstream, now: time.Now(), repeats: "the election at index %d repeats index %d",
 	}.authorize(req.Elections)
 	if sErr != nil {
@@ -855,17 +856,17 @@ func (c *CSPHandlers) ProcessBlindPointHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	resp := &BlindPointResponse{Points: make([]BlindPointResult, len(upstreamIDs))}
-	for i, upstreamID := range upstreamIDs {
+	resp := &BlindPointResponse{Points: make([]BlindPointResult, len(elections))}
+	for i, election := range elections {
 		res := &resp.Points[i]
-		res.UpstreamID = upstreamID
-		tokenR, pinnedWeight, err := c.csp.NewBlindRequest(req.AuthToken, upstreamID, sc.weight)
+		res.UpstreamID = election.ID
+		tokenR, pinnedWeight, err := c.csp.NewBlindBallotRequest(req.AuthToken, election, sc.weight)
 		if err != nil {
 			res.Code, res.Error = signOutcome(err)
-			logSignFailure(oid, sc.memberID, upstreamID, err)
+			logSignFailure(oid, sc.memberID, election.ID, err)
 			if res.Code == signCodeAuthInvalid {
-				for j := i + 1; j < len(upstreamIDs); j++ {
-					resp.Points[j].UpstreamID = upstreamIDs[j]
+				for j := i + 1; j < len(elections); j++ {
+					resp.Points[j].UpstreamID = elections[j].ID
 					resp.Points[j].Code, resp.Points[j].Error = res.Code, res.Error
 				}
 				break
@@ -950,7 +951,7 @@ func (c *CSPHandlers) ProcessBlindSignHandler(w http.ResponseWriter, r *http.Req
 	for i, item := range req.Ballots {
 		ids[i] = item.UpstreamID
 	}
-	upstreamIDs, sErr := ballotPass{
+	elections, sErr := ballotPass{
 		sc: sc, byUpstream: byUpstream, now: time.Now(),
 		repeats: "the ballot at index %d repeats the election of index %d",
 		check: func(i int) *errors.Error {
@@ -965,31 +966,30 @@ func (c *CSPHandlers) ProcessBlindSignHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	ballots := make([]blindBallotAuth, len(req.Ballots))
-	for i, upstreamID := range upstreamIDs {
-		ballots[i] = blindBallotAuth{upstreamID: upstreamID, blindedMessage: req.Ballots[i].BlindedMessage}
+	for i, election := range elections {
+		ballots[i] = blindBallotAuth{election: election, blindedMessage: req.Ballots[i].BlindedMessage}
 	}
 
 	resp := &BlindSignResponse{Signatures: make([]SignBatchResult, len(ballots))}
 	for i, b := range ballots {
 		res := &resp.Signatures[i]
-		res.UpstreamID = b.upstreamID
-		signature, pinnedWeight, err := c.csp.BlindSign(req.AuthToken, b.upstreamID, b.blindedMessage)
+		res.UpstreamID = b.election.ID
+		signed, err := c.csp.BlindSignBallot(req.AuthToken, b.election, b.blindedMessage)
 		if err != nil {
 			res.Code, res.Error = signOutcome(err)
-			logSignFailure(oid, sc.memberID, b.upstreamID, err)
+			logSignFailure(oid, sc.memberID, b.election.ID, err)
 			if res.Code == signCodeAuthInvalid {
 				for j := i + 1; j < len(ballots); j++ {
-					resp.Signatures[j].UpstreamID = ballots[j].upstreamID
+					resp.Signatures[j].UpstreamID = ballots[j].election.ID
 					resp.Signatures[j].Code, resp.Signatures[j].Error = res.Code, res.Error
 				}
 				break
 			}
 			continue
 		}
-		res.Signature = signature
-		// report the weight actually signed (the pinned round-1 weight), matching SignBatchResult's
-		// contract — not the live sc.weight, which may have drifted since round 1.
-		res.Weight = pinnedWeight
+		// the weight reported is the one actually signed (the pinned round-1 weight), matching
+		// SignBatchResult's contract — not the live sc.weight, which may have drifted since round 1.
+		res.setSignature(signed)
 	}
 	apicommon.HTTPWriteJSON(w, resp)
 }
@@ -1008,6 +1008,15 @@ func (c *CSPHandlers) blindCSPRefused(w http.ResponseWriter) bool {
 // because anonymous voting is temporarily off.
 func (c *CSPHandlers) anonymousCensusRefused(census *db.Census) bool {
 	return census.Anonymous && c.csp.BlindCSPDisabled()
+}
+
+// setSignature fills the success fields of r from a CSP ballot signature.
+func (r *SignBatchResult) setSignature(s *csp.BallotSignature) {
+	r.Signature = s.Signature
+	r.Weight = s.Weight
+	r.ProofType = s.ProofType
+	r.WeightKey = s.WeightKey
+	r.WeightCertificate = s.WeightCertificate
 }
 
 // questionsByUpstream loads a process's questions indexed by their on-chain election id, writing

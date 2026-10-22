@@ -71,4 +71,8 @@ var (
 	// blind-signature input (zero, not below the curve order, or not 32 bytes). It is a client
 	// input error checked before the nonce is claimed, so the round-1 nonce stays armed for a retry.
 	ErrInvalidBlindedMessage = fmt.Errorf("invalid blinded message")
+	// ErrInvalidWeight is returned on a per-election (V3) origin when the weight cannot be signed
+	// (zero, or wider than 32 bytes). It is checked before any nonce is armed or signing slot is
+	// consumed, so the voter keeps their signature.
+	ErrInvalidWeight = fmt.Errorf("invalid weight for a per-election signature")
 )

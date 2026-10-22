@@ -297,15 +297,15 @@ func TestAuthorizeLoadedQuestionMatchesReason(t *testing.T) {
 	for _, tc := range ballotCases(now) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := qt.New(t)
-			upstreamID, reason, err := authorizeLoadedQuestion(tc.sc, tc.q, now)
+			election, reason, err := authorizeLoadedQuestion(tc.sc, tc.q, now)
 			c.Assert(reason, qt.Equals, tc.reason)
 			ok := err == (*errors.Error)(nil)
 			c.Assert(ok, qt.Equals, reason == "")
 			if ok {
-				c.Assert(upstreamID, qt.DeepEquals, tc.q.UpstreamID)
+				c.Assert(election, qt.DeepEquals, csp.ElectionOf(tc.q))
 				return
 			}
-			c.Assert(upstreamID, qt.IsNil)
+			c.Assert(election, qt.DeepEquals, csp.Election{})
 			c.Assert(err.Error(), qt.Contains, tc.msg)
 		})
 	}
@@ -430,22 +430,22 @@ func TestAuthorizeQuestion(t *testing.T) {
 	sc := &signContext{process: &db.VotingProcess{ID: oid}, memberID: "member"}
 	now := time.Now()
 
-	id, reason, sErr := h.authorizeQuestion(sc, nil, now)
-	c.Assert(id, qt.IsNil)
+	election, reason, sErr := h.authorizeQuestion(sc, nil, now)
+	c.Assert(election, qt.DeepEquals, csp.Election{})
 	c.Assert(reason, qt.Equals, VoteReason(""))
 	c.Assert(sErr.Code, qt.Equals, errors.ErrMalformedBody.Code)
 	c.Assert(sErr.Error(), qt.Contains, "missing election id")
 
-	id, reason, sErr = h.authorizeQuestion(sc, internal.RandomBytes(32), now)
-	c.Assert(id, qt.IsNil)
+	election, reason, sErr = h.authorizeQuestion(sc, internal.RandomBytes(32), now)
+	c.Assert(election, qt.DeepEquals, csp.Election{})
 	c.Assert(reason, qt.Equals, VoteReasonUnknownElection)
 	c.Assert(sErr.Code, qt.Equals, errors.ErrUnauthorized.Code)
 	c.Assert(sErr.Error(), qt.Contains, "election not found in process")
 
-	id, reason, sErr = h.authorizeQuestion(sc, ready, now)
+	election, reason, sErr = h.authorizeQuestion(sc, ready, now)
 	c.Assert(sErr == (*errors.Error)(nil), qt.IsTrue)
 	c.Assert(reason, qt.Equals, VoteReason(""))
-	c.Assert(id, qt.DeepEquals, ready)
+	c.Assert(election.ID, qt.DeepEquals, ready)
 }
 
 func TestBallotPass(t *testing.T) {
@@ -541,7 +541,11 @@ func TestBallotPass(t *testing.T) {
 			got, err := pass.authorize(tc.ids)
 			if tc.code == 0 {
 				c.Assert(err == (*errors.Error)(nil), qt.IsTrue)
-				c.Assert(got, qt.DeepEquals, tc.ids)
+				ids := make([]internal.HexBytes, len(got))
+				for i := range got {
+					ids[i] = got[i].ID
+				}
+				c.Assert(ids, qt.DeepEquals, tc.ids)
 				return
 			}
 			c.Assert(got, qt.IsNil)
