@@ -105,7 +105,8 @@ type orgTxQueue struct {
 ### Queued status change
 
 `enqueueStatusChange` keeps everything before the lock (published targets, transition validation,
-all-no-op fast path, org load, org signer restore — the signer derives from the stored key salt; the
+all-no-op fast path — taken only when no status change of the process is pending, else the
+request queues and is re-validated at its turn, so it cannot overtake an earlier change —, org load, org signer restore — the signer derives from the stored key salt; the
 chain account nonce is read when each tx is built, under the lock). Then:
 1. Cap: an in-memory per-process counter (`statusChangeSlots`, keyed by process id, under a mutex)
    counts status changes queued or running. At `maxPendingStatusChanges` (4) answer
