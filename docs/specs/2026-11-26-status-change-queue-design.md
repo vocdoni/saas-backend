@@ -10,7 +10,8 @@ Owner decisions (2026-11-26):
 - Such a still-unconfirmed question's job entry is `failed` with an "unconfirmed" error.
 - Accepted: publish and end-date answer 503 more often while status changes run or queue (making
   end-date asynchronous is a separate epic item).
-- Accepted: a service restart drops the syncer's in-memory pending task (documented exception).
+- A restart must not lose a status change's follow-up: it is persisted on the question
+  (2026-11-27, replaces the earlier "documented exception").
 
 Source: epic vocdoni/saas-backend#899 §3 (both items). Two PRs, stacked on #906:
 Part A (queue) then Part B (slow mining).
@@ -46,14 +47,16 @@ read-triggered reconciles (30 s throttle); the syncer's poll interval is 60 s by
    and the lock is not released while that tx may still be pending within that bound (Part B).
 6. A tx still unmined after that bound is followed by the syncer until the Vochain can no longer
    mine it (mempool TTL), and the stored status is converged to the chain without anyone reading
-   the process (Part B). Exception: a service restart drops the in-memory task; convergence then
-   needs a read of the process, as today.
+   the process (Part B).
+7. A service restart at any point after a status-change tx is sent loses neither that follow-up nor
+   an ordinary confirm: both are persisted on the question and resumed when the syncer starts (Part B).
 
 ## Non-goals
 
 - Making publish, end-date or census resize asynchronous (they keep their current request contract).
 - A distributed lock (single-instance assumption stays, as documented on `orgTxMutex`).
-- Persisting the status-change queue or the syncer's pending tasks across restarts.
+- Persisting the status-change queue itself (a restart before the tx is sent sweeps the job as
+  interrupted, as today; nothing was sent).
 - Pushing status changes to voters (SSE); app/SDK changes.
 
 ## Current state
@@ -152,6 +155,26 @@ chain account nonce is read when each tx is built, under the lock). Then:
     pending task replaces it.
   Cost: one election read per pending question every 10 s, for at most 8 min.
 
+### Restart safety: the follow-up is persisted on the question
+
+- `db.VotingProcessQuestion` gains `PendingStatus *PendingStatusChange` (`bson:"pendingStatus,omitempty"`,
+  `json:"-"`, never on the wire): `{Known, Expected string; Until time.Time}`. Optional field, no
+  migration; questions without it behave as today.
+- `submitStatusChange` writes it **before sending** the tx (`db.SetQuestionPendingStatus(id, {known:
+  q.Status, expected: statusStr, until: now + statusChangeMineWait + pendingTimeout})`); if the send
+  itself fails (nothing reached the chain), it clears it (`db.ClearQuestionPendingStatus`).
+- Mined in time: unchanged (optimistic `SetQuestionStatus`, `enqueueConfirm`). Not mined: pending task.
+- The terminal writes of a confirm or pending task (reached `expected`, or give-up) clear the field in
+  the same update as the status CAS: `SetQuestionStatusSynced` gains a variant (or flag) that also
+  `$unset`s `pendingStatus`; read-triggered reconciles never clear it.
+- `Syncer.Start` first resumes: `db.QuestionsWithPendingStatus()` (startup-only query, no index; the
+  field is rare and short-lived). For each: `Until` passed → one reconcile read from `Known` (if the
+  stored status still equals `Known`, else from the stored value) and clear; stored == `Expected` →
+  confirm with the attempts left until `Until`; stored == `Known` → pending task with the attempts left;
+  anything else (changed meanwhile) → clear.
+- Covered: restart during the 3 min wait, after the hand-off, and during an ordinary confirm.
+  Not covered (nothing to follow): restart while the change is still queued, before its tx is sent.
+
 ## Compatibility and rollout
 
 API, both `PUT /processes/{processId}/questions/status` and `PUT .../questions/{questionId}/status`:
@@ -173,8 +196,9 @@ No schema or config change; no migration. Rollback is a revert.
   exactly once (`sync.Once`); a timed-out waiter that raced a grant keeps the lock.
 - Goroutine lifetime: one per queued status change, ends when its job is recorded; bounded by the cap.
   A panic in it is recovered and records the job failed (`runTxTask`'s recover only covers the task).
-- Restart while queued: the job is unheld and swept as interrupted (existing behaviour). Restart during
-  the slow-mining wait or after the hand-off: the pending task is lost (documented exception, Goal 6).
+- Restart while queued: the job is unheld and swept as interrupted (existing behaviour); no tx was sent.
+  Restart after the tx was sent: the follow-up is resumed from `pendingStatus` at startup (Goal 7).
+  The job of an interrupted status change is still swept as interrupted; the stored status converges.
 - Stale transition after waiting: re-validated at lock time.
 - A role revoked while a change is queued does not cancel it (bounded by the queue wait).
 - Slow chain: one status-change job holds the lock at most 3 min past its last mined tx.
@@ -203,6 +227,10 @@ No schema or config change; no migration. Rollback is a revert.
   mined: the stored status is unchanged, the entry is `failed` with the unconfirmed error, later
   questions of the batch are `failed` "not sent"; once the tx is mined `ProcessPending` moves the stored
   status. With the default wait, a normal status change still completes.
+- [ ] AC5b (B): integration (`api/statussync_test.go`, CI): `pendingStatus` is written before the send
+  and cleared on send failure and on each terminal syncer write, not by a read reconcile; a fresh
+  syncer started over questions carrying `pendingStatus` resumes confirm (stored == expected), pending
+  (stored == known), clears a changed one, and reconciles-and-clears an expired one.
 - [ ] AC6: `make swagger`, lint, qt-patterns, gofumpt, `go test -race ./...` except `./api` locally;
   AC3-AC5 integration parts run in CI only.
 
