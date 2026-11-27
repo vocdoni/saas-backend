@@ -53,6 +53,9 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 40101 | 401 Unauthorized | account is not registered using OAuth | `ErrNonOauthAccount` |
 | 40102 | 401 Unauthorized | invalid login credentials | `ErrInvalidLoginCredentials` |
 | 40103 | 401 Unauthorized | attempt cooldown time not reached | `ErrAttemptCoolDownTime` |
+| 40104 | 401 Unauthorized | challenge code does not match | `ErrChallengeCodeMismatch` |
+| 40105 | 401 Unauthorized | too many failed attempts on this challenge code, request a new one | `ErrChallengeLocked` |
+| 40106 | 401 Unauthorized | challenge code or auth token expired, request a new one | `ErrChallengeExpired` |
 | 40145 | 401 Unauthorized | operation would exceed organization members limit | `ErrExceedsOrganizationMembersLimit` |
 | 40150 | 403 Forbidden | the "All members" group is auto-generated and cannot be deleted | `ErrAutoGroupCannotBeDeleted` |
 | 40151 | 403 Forbidden | membership of the auto-generated "All members" group cannot be manually modified | `ErrAutoGroupMembersCannotBeModified` |

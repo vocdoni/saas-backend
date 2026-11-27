@@ -2995,6 +2995,9 @@ info:
     | 40101 | 401 Unauthorized | account is not registered using OAuth | `ErrNonOauthAccount` |
     | 40102 | 401 Unauthorized | invalid login credentials | `ErrInvalidLoginCredentials` |
     | 40103 | 401 Unauthorized | attempt cooldown time not reached | `ErrAttemptCoolDownTime` |
+    | 40104 | 401 Unauthorized | challenge code does not match | `ErrChallengeCodeMismatch` |
+    | 40105 | 401 Unauthorized | too many failed attempts on this challenge code, request a new one | `ErrChallengeLocked` |
+    | 40106 | 401 Unauthorized | challenge code or auth token expired, request a new one | `ErrChallengeExpired` |
     | 40145 | 401 Unauthorized | operation would exceed organization members limit | `ErrExceedsOrganizationMembersLimit` |
     | 40150 | 403 Forbidden | the "All members" group is auto-generated and cannot be deleted | `ErrAutoGroupCannotBeDeleted` |
     | 40151 | 403 Forbidden | membership of the auto-generated "All members" group cannot be manually modified | `ErrAutoGroupMembersCannotBeModified` |
@@ -5890,14 +5893,18 @@ paths:
         is exhausted, it answers 503, code 50302: retry later (this spends no budget).
         While the voter's previous code is still usable (not verified, expired or locked by
         failed attempts), a repeated step 0 returns a new token for that same code instead of
-        a new code. It re-sends the code to the contact named, unless that contact was sent it
+        a new code, up to 10 tokens per code. It re-sends the code to the contact named, unless that contact was sent it
         less than the cooldown ago or the code's 3 re-sends are spent; the token is returned
         either way. Otherwise a new code is sent, and a request inside the cooldown since the
         previous code's last send fails with 40103, whose data.coolDownTime holds the
         milliseconds left.
         - Step 1: handlers.AuthChallengeRequest — { authToken, authData: [challenge solution] }.
         If valid the token is marked verified and returned. Auth-only censuses may not require
-        a challenge solution.
+        a challenge solution. A wrong code answers 40104 and may be retried with the same token;
+        the 5th wrong attempt on a code, and any attempt after it, answers 40105 (locked). A code past
+        its lifetime, or one already solved through this or another token, answers 40106
+        (expired), and so does a token that is unknown or gone with its expired code; after
+        40105 or 40106 restart at step 0. All three are 401.
         Step 0 returns the same error (40802) whether the login data matches no census participant
         or the contact data does not match an existing one. Failed attempts are capped per UTC hour
         on the process for each submitted set of login and contact fields, and, ten times higher,
@@ -5943,8 +5950,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Unpublished or canceled process, bad auth data, cooldown not
-            reached, or bad challenge
+          description: Unpublished/canceled process, bad auth data, cooldown (40103),
+            bad code (40104-40106)
           schema:
             $ref: '#/definitions/errors.Error'
         "404":
@@ -5952,7 +5959,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "500":
-          description: Internal server error
+          description: Internal error, e.g. storage (50006) or challenge delivery
+            (50002) failure
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
@@ -5979,6 +5987,10 @@ paths:
         (401); once the resends are spent it gets 40017 like the member's contact. A send the service
         gives up on before handing it to the email or SMS provider gives back its resend, its
         cooldown and its daily send; one the provider fails keeps them spent.
+        A code that can no longer be sent (expired, locked or solved through another token), or a
+        token that is unknown or gone with its expired code, answers 40106: restart at step 0. A
+        verified token answers 40015, whose data.coolDownTime holds the
+        milliseconds the code still lives.
         For an anonymous census it is refused (400, 40037, "anonymous voting is temporarily unavailable") while the
         service has anonymous voting off.
       parameters:
@@ -6006,8 +6018,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Canceled process, bad/expired/locked token, cooldown, foreign
-            token, contact mismatch
+          description: Canceled process, bad/foreign token, expired (40106), cooldown
+            (40103), wrong contact
           schema:
             $ref: '#/definitions/errors.Error'
         "404":
@@ -6015,7 +6027,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "500":
-          description: Internal server error
+          description: Internal error, e.g. storage (50006) or challenge delivery
+            (50002) failure
           schema:
             $ref: '#/definitions/errors.Error'
         "503":

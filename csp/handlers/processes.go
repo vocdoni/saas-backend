@@ -197,14 +197,18 @@ func voteReason(in voteReasonInput) VoteReason {
 //	@Description	is exhausted, it answers 503, code 50302: retry later (this spends no budget).
 //	@Description	While the voter's previous code is still usable (not verified, expired or locked by
 //	@Description	failed attempts), a repeated step 0 returns a new token for that same code instead of
-//	@Description	a new code. It re-sends the code to the contact named, unless that contact was sent it
+//	@Description	a new code, up to 10 tokens per code. It re-sends the code to the contact named, unless that contact was sent it
 //	@Description	less than the cooldown ago or the code's 3 re-sends are spent; the token is returned
 //	@Description	either way. Otherwise a new code is sent, and a request inside the cooldown since the
 //	@Description	previous code's last send fails with 40103, whose data.coolDownTime holds the
 //	@Description	milliseconds left.
 //	@Description	- Step 1: handlers.AuthChallengeRequest — { authToken, authData: [challenge solution] }.
 //	@Description	If valid the token is marked verified and returned. Auth-only censuses may not require
-//	@Description	a challenge solution.
+//	@Description	a challenge solution. A wrong code answers 40104 and may be retried with the same token;
+//	@Description	the 5th wrong attempt on a code, and any attempt after it, answers 40105 (locked). A code past
+//	@Description	its lifetime, or one already solved through this or another token, answers 40106
+//	@Description	(expired), and so does a token that is unknown or gone with its expired code; after
+//	@Description	40105 or 40106 restart at step 0. All three are 401.
 //	@Description	Step 0 returns the same error (40802) whether the login data matches no census participant
 //	@Description	or the contact data does not match an existing one. Failed attempts are capped per UTC hour
 //	@Description	on the process for each submitted set of login and contact fields, and, ten times higher,
@@ -228,9 +232,9 @@ func voteReason(in voteReasonInput) VoteReason {
 //	@Param			request		body		handlers.AuthRequest	true	"Step 0 body; step 1 uses AuthChallengeRequest (see description)"
 //	@Success		200			{object}	handlers.AuthResponse
 //	@Failure		400			{object}	errors.Error	"Bad input, send limit (40017), no anonymous voting, or no SMS/email provider (40025)"
-//	@Failure		401			{object}	errors.Error	"Unpublished or canceled process, bad auth data, cooldown not reached, or bad challenge"
+//	@Failure		401			{object}	errors.Error	"Unpublished/canceled process, bad auth data, cooldown (40103), bad code (40104-40106)"
 //	@Failure		404			{object}	errors.Error	"Process, census, or organization not found"
-//	@Failure		500			{object}	errors.Error	"Internal server error"
+//	@Failure		500			{object}	errors.Error	"Internal error, e.g. storage (50006) or challenge delivery (50002) failure"
 //	@Failure		503			{object}	errors.Error	"Password- or phone-hashing capacity exhausted, retry later (50302)"
 //	@Router			/processes/{processId}/auth/{step} [post]
 func (c *CSPHandlers) ProcessAuthHandler(w http.ResponseWriter, r *http.Request) {
@@ -292,6 +296,10 @@ func (c *CSPHandlers) refuseCanceledProcess(w http.ResponseWriter, vp *db.Voting
 //	@Description	(401); once the resends are spent it gets 40017 like the member's contact. A send the service
 //	@Description	gives up on before handing it to the email or SMS provider gives back its resend, its
 //	@Description	cooldown and its daily send; one the provider fails keeps them spent.
+//	@Description	A code that can no longer be sent (expired, locked or solved through another token), or a
+//	@Description	token that is unknown or gone with its expired code, answers 40106: restart at step 0. A
+//	@Description	verified token answers 40015, whose data.coolDownTime holds the
+//	@Description	milliseconds the code still lives.
 //	@Description	For an anonymous census it is refused (400, 40037, "anonymous voting is temporarily unavailable") while the
 //	@Description	service has anonymous voting off.
 //	@Tags			processes
@@ -301,9 +309,9 @@ func (c *CSPHandlers) refuseCanceledProcess(w http.ResponseWriter, vp *db.Voting
 //	@Param			request		body		handlers.AuthResendRequest	true	"Resend request with auth token and contact data"
 //	@Success		200			{object}	handlers.AuthResponse
 //	@Failure		400			{object}	errors.Error	"Bad body/token/contact, verified token, limit (40017), or no SMS/email provider (40025)"
-//	@Failure		401			{object}	errors.Error	"Canceled process, bad/expired/locked token, cooldown, foreign token, contact mismatch"
+//	@Failure		401			{object}	errors.Error	"Canceled process, bad/foreign token, expired (40106), cooldown (40103), wrong contact"
 //	@Failure		404			{object}	errors.Error	"Census or organization not found"
-//	@Failure		500			{object}	errors.Error	"Internal server error"
+//	@Failure		500			{object}	errors.Error	"Internal error, e.g. storage (50006) or challenge delivery (50002) failure"
 //	@Failure		503			{object}	errors.Error	"Phone-hashing capacity exhausted, retry later (50302)"
 //	@Router			/processes/{processId}/auth/resend [post]
 func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +335,8 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 		errors.ErrInvalidData.Withf("missing auth token").Write(w)
 		return
 	}
-	auth, ok := c.getAuthInfo(w, req.AuthToken)
+	// a token gone with its expired code, or never issued, answers like an expired one
+	auth, ok := c.lookupAuth(w, req.AuthToken, errors.ErrChallengeExpired)
 	if !ok {
 		return
 	}
@@ -366,7 +375,7 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 	// the destination the request names, normalized but not yet matched against the member
 	to, challengeType, err := submittedContact(census, &req, phone)
 	if err != nil {
-		writeResendError(w, err)
+		voterAuthError(err).Write(w)
 		return
 	}
 	// a wrong contact spends a resend, so guessing a member's contact through resends is bounded
@@ -376,21 +385,21 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 		census, &AuthRequest{Email: req.Email, Phone: req.Phone}, phone, member,
 	); err != nil {
 		if spendErr := c.csp.SpendChallengeResend(req.AuthToken, challengeType); spendErr != nil {
-			writeResendError(w, spendErr)
+			voterAuthError(spendErr).Write(w)
 			return
 		}
-		writeResendError(w, err)
+		voterAuthError(err).Write(w)
 		return
 	}
 	claim, err := c.csp.ClaimChallengeResend(req.AuthToken, to, challengeType)
 	if err != nil {
-		writeResendError(w, err)
+		voterAuthError(err).Write(w)
 		return
 	}
 	name, logo := orgNameAndLogo(org)
 	orgInfo := notifications.OrganizationInfo{Address: org.Address, Name: name, Logo: logo}
 	if err := c.csp.ResendChallenge(claim, lang, orgInfo); err != nil {
-		writeResendError(w, err)
+		voterAuthError(err).Write(w)
 		return
 	}
 	apicommon.HTTPWriteJSON(w, &AuthResponse{
@@ -1390,23 +1399,6 @@ func orgNameAndLogo(org *db.Organization) (name, logo string) {
 		}
 	}
 	return name, logo
-}
-
-// writeResendError maps a ResendChallenge error to the proper HTTP error.
-func writeResendError(w http.ResponseWriter, err error) {
-	var apiErr errors.Error
-	if errors.As(err, &apiErr) {
-		apiErr.Write(w)
-		return
-	}
-	switch err {
-	case csp.ErrInvalidAuthToken, csp.ErrTokenExpired:
-		errors.ErrUnauthorized.WithErr(err).Write(w)
-	case csp.ErrStorageFailure:
-		errors.ErrInternalStorageError.WithErr(err).Write(w)
-	default:
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-	}
 }
 
 // ProcessSignInfoHandler godoc

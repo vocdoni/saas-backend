@@ -32,6 +32,15 @@ func resendTo(c *CSP, token internal.HexBytes, to string, ctype notifications.Ch
 		notifications.OrganizationInfo{Address: testAddress.Address(), Name: testOrgName, Logo: testOrgLogo})
 }
 
+// wrongAttemptErr is what a sequential wrong attempt i (from 0) on a fresh code answers: the one
+// that spends the last attempt locks the code.
+func wrongAttemptErr(i int) error {
+	if i == MaxChallengeAttempts-1 {
+		return ErrTooManyAttempts
+	}
+	return ErrChallengeCodeFailure
+}
+
 func TestAuthToken(t *testing.T) {
 	c := qt.New(t)
 	testDB, err := db.New(testMongoURI, test.RandomDatabaseName())
@@ -83,8 +92,8 @@ func TestAuthToken(t *testing.T) {
 		token, err := csp.AuthToken(testAnchorID, testUserID, email,
 			notifications.EmailChallenge, apicommon.DefaultLang, "", "", testAddress.Address())
 		c.Assert(err, qt.IsNil)
-		for range MaxChallengeAttempts {
-			c.Assert(csp.VerifyAuthToken(token, "000000x"), qt.ErrorIs, ErrChallengeCodeFailure)
+		for i := range MaxChallengeAttempts {
+			c.Assert(csp.VerifyAuthToken(token, "000000x"), qt.ErrorIs, wrongAttemptErr(i))
 		}
 		// try to generate a new token before the cooldown time
 		_, err = csp.AuthToken(testAnchorID, testUserID, email,
@@ -212,7 +221,7 @@ func TestVerifyAuthToken(t *testing.T) {
 
 	c.Run("token not found", func(c *qt.C) {
 		err := csp.VerifyAuthToken([]byte("invalid"), "invalid")
-		c.Assert(err, qt.ErrorIs, ErrInvalidAuthToken)
+		c.Assert(err, qt.ErrorIs, ErrTokenExpired)
 	})
 
 	c.Run("expired OTP", func(c *qt.C) {
@@ -273,9 +282,9 @@ func TestVerifyAuthToken(t *testing.T) {
 		c.Assert(csp.Storage.SetCSPAuth(testToken, testUserID, testAnchorID, secret), qt.IsNil)
 		validCode := gotp.NewDefaultHOTP(secret).At(0)
 		// exhaust the allowed attempts with wrong codes
-		for range MaxChallengeAttempts {
+		for i := range MaxChallengeAttempts {
 			err = csp.VerifyAuthToken(testToken, "000000")
-			c.Assert(err, qt.ErrorIs, ErrChallengeCodeFailure)
+			c.Assert(err, qt.ErrorIs, wrongAttemptErr(i))
 		}
 		// even the valid code is now rejected because attempts are exhausted
 		err = csp.VerifyAuthToken(testToken, validCode)
@@ -338,8 +347,11 @@ func TestVerifyAuthTokenConcurrentAttempts(t *testing.T) {
 			solutions[i] = wrongCode
 		}
 		errs := concurrentVerify(solutions)
-		c.Assert(filterErr(errs, ErrChallengeCodeFailure), qt.HasLen, MaxChallengeAttempts)
-		c.Assert(filterErr(errs, ErrTooManyAttempts), qt.HasLen, len(solutions)-MaxChallengeAttempts)
+		// the attempt that locks the code answers locked unless it read a stale count, so only the
+		// total is exact
+		mismatches := filterErr(errs, ErrChallengeCodeFailure)
+		c.Assert(len(mismatches) <= MaxChallengeAttempts, qt.IsTrue)
+		c.Assert(filterErr(errs, ErrTooManyAttempts), qt.HasLen, len(solutions)-len(mismatches))
 		// the cap is reached, so even the valid code is refused
 		c.Assert(csp.VerifyAuthToken(testToken, validCode), qt.ErrorIs, ErrTooManyAttempts)
 	})
@@ -415,7 +427,7 @@ func TestResendChallenge(t *testing.T) {
 
 	c.Run("token not found", func(c *qt.C) {
 		err := resendTo(csp, testToken, testUserEmail, notifications.EmailChallenge)
-		c.Assert(err, qt.ErrorIs, ErrInvalidAuthToken)
+		c.Assert(err, qt.ErrorIs, ErrTokenExpired)
 	})
 
 	c.Run("token already verified", func(c *qt.C) {
@@ -902,7 +914,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		otherData, err := csp.Storage.CSPAuth(other)
 		c.Assert(err, qt.IsNil)
 		c.Assert(otherData.Verified, qt.IsFalse)
-		c.Assert(csp.VerifyAuthToken(other, code), qt.ErrorIs, ErrTokenExpired)
+		c.Assert(csp.VerifyAuthToken(other, code), qt.ErrorIs, ErrChallengeConsumed)
 	})
 
 	c.Run("attempts are shared by the tokens of a challenge", func(c *qt.C) {
@@ -919,7 +931,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 			if i%2 == 1 {
 				token = second
 			}
-			c.Assert(csp.VerifyAuthToken(token, "000000"), qt.ErrorIs, ErrChallengeCodeFailure)
+			c.Assert(csp.VerifyAuthToken(token, "000000"), qt.ErrorIs, wrongAttemptErr(i))
 		}
 		c.Assert(csp.VerifyAuthToken(first, code), qt.ErrorIs, ErrTooManyAttempts)
 		c.Assert(csp.VerifyAuthToken(second, code), qt.ErrorIs, ErrTooManyAttempts)
@@ -934,8 +946,8 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		first, err := requestCode(email)
 		c.Assert(err, qt.IsNil)
 		code := fetchOTPCodeFromEmail(c, email)
-		for range MaxChallengeAttempts {
-			c.Assert(csp.VerifyAuthToken(first, "000000"), qt.ErrorIs, ErrChallengeCodeFailure)
+		for i := range MaxChallengeAttempts {
+			c.Assert(csp.VerifyAuthToken(first, "000000"), qt.ErrorIs, wrongAttemptErr(i))
 		}
 
 		_, err = requestCode(email)
