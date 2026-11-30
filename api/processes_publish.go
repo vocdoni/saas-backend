@@ -289,8 +289,9 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Description	422 (40176) means the census is above 50 000 voters: quote-only, no self-service price.
 //	@Description	400 (40025) means the census uses certificate authentication (certAuth) while the service
 //	@Description	has it disabled.
-//	@Description	This goes ahead of the organization's queued status changes (each can be passed only once), but
-//	@Description	waits behind the transaction being sent and earlier requests, at most 10 s, then answers 503 (50303): retry after Retry-After.
+//	@Description	This goes ahead of the organization's queued status changes (each can be passed only once),
+//	@Description	but waits behind the transaction being sent and earlier requests, at most 10 s, then answers
+//	@Description	503 (50303): retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json

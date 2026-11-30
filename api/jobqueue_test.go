@@ -375,7 +375,7 @@ func TestOrgTxMutexPriority(t *testing.T) {
 		{"status changes only", []orgTxWaiterKind{waiterStatusChange, waiterStatusChange}, []int{-1, 0, 1}},
 		{"plain then status change", []orgTxWaiterKind{waiterPlain, waiterStatusChange}, []int{0, -1, 1}},
 		{"plain behind a status change", []orgTxWaiterKind{waiterStatusChange, waiterPlain, waiterStatusChange}, []int{0, 1, -1, 2}},
-		{"status changes already passed", []orgTxWaiterKind{waiterStatusChange, waiterStatusChange, waiterDeadline}, []int{2, 0, 1, -1}},
+		{"status changes passed", []orgTxWaiterKind{waiterStatusChange, waiterStatusChange, waiterDeadline}, []int{2, 0, 1, -1}},
 	} {
 		l := newOrgTxMutex()
 		a := common.Address{0xee}

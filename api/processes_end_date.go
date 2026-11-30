@@ -56,8 +56,9 @@ const (
 //	@Description	fail before sending anything ("...; nothing was changed"), including "no open question left to
 //	@Description	extend" when every question is closed on chain.
 //	@Description	A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
-//	@Description	This goes ahead of the organization's queued status changes (each can be passed only once), but
-//	@Description	waits behind the transaction being sent and earlier requests, at most 10 s, then answers 503 (50303): retry after Retry-After.
+//	@Description	This goes ahead of the organization's queued status changes (each can be passed only once),
+//	@Description	but waits behind the transaction being sent and earlier requests, at most 10 s, then answers
+//	@Description	503 (50303): retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
