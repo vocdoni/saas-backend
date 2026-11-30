@@ -217,7 +217,8 @@ const (
 	// once — but a publish holds its worker for every mining round, so a pool much smaller than
 	// this lets a few concurrent publishes stall every other organization's status changes and
 	// census resizes for minutes (each queued task already holds its org lock, so that org's
-	// next request meets a 503). Keeping it apart from the relay pool means a flood of public,
+	// next publish or end date change meets a 503 and its status changes queue). Keeping it
+	// apart from the relay pool means a flood of public,
 	// unauthenticated POST /votes traffic can never starve an organization's publish or status
 	// change (and vice versa).
 	orgTxQueueWorkers = 8
@@ -407,7 +408,7 @@ func (a *API) superviseTxJobs() {
 
 // enqueueTx hands an organization-initiated task (publish, status change, census resize)
 // to the org worker pool without blocking. It returns false when the queue is full so the
-// caller can respond 503.
+// caller can refuse or fail the job.
 func (a *API) enqueueTx(task txTask) bool {
 	return a.orgTxQueue.enqueueBatch([]txTask{task})
 }

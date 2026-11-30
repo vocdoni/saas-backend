@@ -1611,15 +1611,15 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		if handedOff {
 			return // the task owns the lock and the slot now
 		}
-		// the lock and the slot are freed before the outcome is written, so a failing write
-		// cannot keep them
+		// the lock and the slot are freed before the outcome is written (on every path), so a
+		// slow write cannot keep them
 		if orgLock != nil {
 			orgLock.Unlock()
 		}
 		sc.release()
 		if r := recover(); r != nil {
 			log.Errorw(fmt.Errorf("status change %s panicked: %v", sc.jobID, r), "status change panicked")
-			record(nil, fmt.Errorf("panic: %v", r))
+			record(nil, fmt.Errorf("internal error"))
 		}
 	}()
 	orgLock = sc.waiter.wait()
@@ -1661,6 +1661,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		if failed > 0 {
 			err = fmt.Errorf("%d of %d questions failed to change status", failed, len(entries))
 		}
+		orgLock.Unlock()
 		record(&db.JobResult{Status: statusStr, Questions: entries}, err)
 		return
 	}
@@ -1682,6 +1683,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		return result, nil
 	}
 	if !a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) {
+		orgLock.Unlock()
 		record(nil, fmt.Errorf("tx queue full"))
 		return
 	}
