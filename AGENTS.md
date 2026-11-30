@@ -102,7 +102,8 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
   changes, each of which can be passed at most once (never of a `lock` or deadline waiter already queued). So publish and end date wait behind the
   holder and those earlier waiters, at most `orgTxLockTimeout` (10 s), then 503 50303. A status
   change never does: its job is created and queued (`orgTxLocks.enqueueStatusChange`) before the
-  202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most
+  202, and re-validates its targets at its turn (`runQueuedStatusChange`); one still waiting after
+  `statusChangeLockWait` (30 min) fails its job with "organization busy for too long, try again". At most
   `maxPendingStatusChanges` (4) per process and `maxPendingOrgStatusChanges` (8) per organization
   are queued or running (one all-no-op change may exceed the process cap); one more answers 503
   50303. At its turn it also re-checks the requester's role (and login session or API key), and a

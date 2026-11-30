@@ -130,6 +130,43 @@ func fakePublishedProcess(
 	return oid, questions
 }
 
+// TestQueuedStatusChangeLockWaitGivesUp pins that a status change not served within its lock wait
+// submits nothing, fails every entry and frees its slots, leaving the lock to its holder.
+func TestQueuedStatusChangeLockWaitGivesUp(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statuswait12345")
+	orgAddress := testCreateOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	oid, questions := fakePublishedProcess(t, token, orgAddress, ids)
+	a := &API{db: testDB, orgTxLocks: newOrgTxMutex(), heldTxJobs: newHeldTxJobs()}
+	held := a.orgTxLocks.lock(orgAddress)
+	release, _ := a.statusChangeSlots.acquire(oid, orgAddress, false)
+	c.Assert(release, qt.Not(qt.IsNil))
+	jobID, err := apicommon.NewJobID()
+	c.Assert(err, qt.IsNil)
+	c.Assert(testDB.CreateTxJob(jobID, db.JobTypeSetProcessStatus, orgAddress), qt.IsNil)
+	a.runQueuedStatusChange(&queuedStatusChange{
+		jobID: jobID, targets: questions, status: models.ProcessStatus_PAUSED, org: orgAddress,
+		waiter: a.orgTxLocks.enqueueStatusChange(orgAddress), release: release, lockWait: 10 * time.Millisecond,
+	})
+	job := pollJob(t, jobID)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions, qt.HasLen, 2)
+	for _, entry := range job.Result.Questions {
+		c.Assert(entry.Status, qt.Equals, db.JobStatusFailed)
+		c.Assert(entry.Error, qt.Equals, "organization busy for too long, try again")
+	}
+	a.statusChangeSlots.mu.Lock()
+	c.Assert(a.statusChangeSlots.inUse, qt.HasLen, 0)
+	c.Assert(a.statusChangeSlots.orgInUse, qt.HasLen, 0)
+	a.statusChangeSlots.mu.Unlock()
+	c.Assert(a.orgTxLocks.queue(orgAddress).waiters, qt.HasLen, 0)
+	held.Unlock()
+	l, ok := a.orgTxLocks.tryLock(orgAddress)
+	c.Assert(ok, qt.IsTrue)
+	l.Unlock()
+}
+
 // TestQueuedStatusChangeFreesItsSlot pins that a queued status change frees its process slot and
 // the organization's tx lock on every outcome that does not reach the chain (all no-op after the
 // wait, a target deleted or terminal meanwhile, a requester without a role anymore, a full tx
@@ -161,7 +198,7 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		a.runQueuedStatusChange(&queuedStatusChange{
 			jobID: jobID, targets: targets, status: status, statusRequester: statusRequester{userID: requester},
 			org: orgAddress, orgSigner: signer,
-			waiter: a.orgTxLocks.enqueueStatusChange(orgAddress), release: release, backoff: time.Millisecond,
+			waiter: a.orgTxLocks.enqueueStatusChange(orgAddress), release: release, backoff: time.Millisecond, lockWait: time.Minute,
 		})
 		job := pollJob(t, jobID)
 		a.statusChangeSlots.mu.Lock()

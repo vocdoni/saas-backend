@@ -1588,6 +1588,7 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		release:         release,
 		backoff:         statusChangeEnqueueBackoff,
 		retries:         statusChangeEnqueueRetries,
+		lockWait:        statusChangeLockWait,
 	})
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
 }
@@ -1734,6 +1735,10 @@ var (
 	statusChangeEnqueueBackoff = 100 * time.Millisecond
 )
 
+// statusChangeLockWait bounds how long a queued status change waits for its turn on the organization's
+// tx lock before failing its job. It is generous: a holder may be mining for minutes. A var for tests.
+var statusChangeLockWait = 30 * time.Minute
+
 // retryEnqueue calls enqueue until it reports true, retrying after backoff doubled each time up to
 // retries times, and reports whether it succeeded. The caller keeps the org tx
 // lock and its job held meanwhile, so no later change overtakes it and the job is not swept.
@@ -1761,6 +1766,7 @@ type queuedStatusChange struct {
 	release   func()        // frees the process and organization slots; once-only
 	backoff   time.Duration // statusChangeEnqueueBackoff when queued, so tests can change it race-free
 	retries   int           // statusChangeEnqueueRetries when queued, for the same reason
+	lockWait  time.Duration // statusChangeLockWait when queued, for the same reason
 }
 
 // runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
@@ -1801,25 +1807,38 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		written.Store(true)
 	}
 	var orgLock *orgTxLock
-	handedOff := false
+	handedOff, gaveUp := false, false
 	defer func() {
 		if handedOff {
 			return // the task owns the lock and the slots now
 		}
 		// the lock and the slots are freed before the outcome is written (on every path), so a
 		// slow write cannot keep them
-		if orgLock == nil {
+		if orgLock == nil && !gaveUp {
 			// exited before taking its turn: the queued place is granted sooner or later, so take and free it
 			orgLock = sc.waiter.wait()
 		}
-		orgLock.Unlock()
+		if orgLock != nil {
+			orgLock.Unlock()
+		}
 		sc.release()
 		if r := recover(); r != nil {
 			log.Errorw(fmt.Errorf("status change %s panicked: %v", sc.jobID, r), "status change panicked")
 			record(nil, nil)
 		}
 	}()
-	orgLock = sc.waiter.wait()
+	var lockErr error
+	if orgLock, lockErr = sc.waiter.waitCtx(context.Background(), sc.lockWait); lockErr != nil {
+		// the waiter left the queue, so there is no lock to take or free
+		gaveUp = true
+		const busy = "organization busy for too long, try again"
+		entries := make([]db.QuestionJobResult, len(sc.targets))
+		for i := range sc.targets {
+			entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex(), Status: db.JobStatusFailed, Error: busy}
+		}
+		record(&db.JobResult{Status: statusStr, Questions: entries}, fmt.Errorf("%s", busy))
+		return
+	}
 
 	if denied := a.statusChangeDenied(sc); denied != "" {
 		entries := make([]db.QuestionJobResult, len(sc.targets))

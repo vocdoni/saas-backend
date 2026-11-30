@@ -105,6 +105,8 @@ type orgTxWaiter struct {
 	kind    orgTxWaiterKind
 	// overtaken marks a status change a deadline waiter already went ahead of; guarded by o.mu.
 	overtaken bool
+	// passed lists the status changes this deadline waiter marked overtaken; guarded by o.mu.
+	passed []*orgTxWaiter
 }
 
 // enqueue takes a plain place in addr's lock queue without blocking: the lock is granted at once
@@ -141,6 +143,7 @@ func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaite
 		}
 		for _, x := range q.waiters[at:] {
 			x.overtaken = true
+			w.passed = append(w.passed, x)
 		}
 	}
 	q.waiters = slices.Insert(q.waiters, at, w)
@@ -180,6 +183,10 @@ func (w *orgTxWaiter) waitCtx(ctx context.Context, timeout time.Duration) (*orgT
 	default:
 	}
 	w.q.waiters = slices.DeleteFunc(w.q.waiters, func(x *orgTxWaiter) bool { return x == w })
+	// nothing went ahead of the status changes this waiter marked, so they can be passed again
+	for _, x := range w.passed {
+		x.overtaken = false
+	}
 	if cause != nil {
 		return nil, errors.ErrOrgTxBusy.WithErr(cause)
 	}
