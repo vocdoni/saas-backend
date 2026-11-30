@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
@@ -1439,7 +1440,7 @@ type statusChangeRequest struct {
 // enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
 // on the tx worker pool, serialized under the org lock, and updates the stored status. A busy
 // organization never refuses it: the job stays pending in the lock queue until its turn, and only
-// more than maxPendingStatusChanges pending changes of one process answer 503.
+// the caps on pending changes (statusChangeSlots) answer 503.
 //
 // Each question's outcome is recorded individually in the job result (result.questions): a
 // chain rejection of one question no longer abandons the rest of the batch. A question that
@@ -1514,9 +1515,10 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		errors.ErrGenericInternalServerError.Withf("could not restore organization signer: %v", err).Write(w)
 		return
 	}
-	release, ok := a.statusChangeSlots.acquire(vp.ID)
-	if !ok {
-		errors.ErrOrgTxBusy.Withf("too many pending status changes for this process").Write(w)
+	// a change that is all no-ops here still queues, to be re-validated after the pending ones
+	release, refused := a.statusChangeSlots.acquire(vp.ID, org.Address, len(toSubmit) == 0)
+	if refused != nil {
+		refused.Write(w)
 		return
 	}
 	jobID, err := apicommon.NewJobID()
@@ -1548,34 +1550,58 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 // maxPendingStatusChanges caps the status changes of one process queued or running at once.
 const maxPendingStatusChanges = 4
 
-// statusChangeSlots counts, per process, the status changes queued or running in this service
-// process. The zero value is ready to use.
+// maxPendingOrgStatusChanges caps those of one organization, so its processes together cannot
+// fill its tx lock queue and starve its publishes and end date changes.
+const maxPendingOrgStatusChanges = 8
+
+var (
+	errProcessStatusChangesFull = errors.ErrOrgTxBusy.Withf("too many pending status changes for this process")
+	errOrgStatusChangesFull     = errors.ErrOrgTxBusy.Withf("too many pending status changes for this organization")
+)
+
+// statusChangeSlots counts, per process and per organization, the status changes queued or
+// running in this service process. The zero value is ready to use.
 type statusChangeSlots struct {
-	mu    sync.Mutex
-	inUse map[bson.ObjectID]int
+	mu       sync.Mutex
+	inUse    map[bson.ObjectID]int
+	orgInUse map[common.Address]int
 }
 
-// acquire takes one of processID's slots, or reports false when all are taken. The returned
-// release frees it; calling it again is a no-op.
-func (s *statusChangeSlots) acquire(processID bson.ObjectID) (release func(), ok bool) {
+// acquire takes a slot of processID and one of org together, or returns the error of the cap that
+// is full. A noOp change (all its targets already in the requested status) is counted but skips
+// the process cap. The returned release frees both slots; calling it again is a no-op.
+func (s *statusChangeSlots) acquire(
+	processID bson.ObjectID, org common.Address, noOp bool,
+) (release func(), refused *errors.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.inUse[processID] >= maxPendingStatusChanges {
-		return nil, false
+	if !noOp && s.inUse[processID] >= maxPendingStatusChanges {
+		return nil, &errProcessStatusChangesFull
+	}
+	if s.orgInUse[org] >= maxPendingOrgStatusChanges {
+		return nil, &errOrgStatusChangesFull
 	}
 	if s.inUse == nil {
 		s.inUse = make(map[bson.ObjectID]int)
+		s.orgInUse = make(map[common.Address]int)
 	}
 	s.inUse[processID]++
+	s.orgInUse[org]++
 	return sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.inUse[processID] <= 1 {
-			delete(s.inUse, processID)
-			return
-		}
-		s.inUse[processID]--
-	}), true
+		decrement(s.inUse, processID)
+		decrement(s.orgInUse, org)
+	}), nil
+}
+
+// decrement lowers m[k] by one, deleting it at zero so the map does not grow with every key seen.
+func decrement[K comparable](m map[K]int, k K) {
+	if m[k] <= 1 {
+		delete(m, k)
+		return
+	}
+	m[k]--
 }
 
 // pending reports how many status changes of processID are queued or running.
@@ -1592,7 +1618,7 @@ type queuedStatusChange struct {
 	status    models.ProcessStatus
 	orgSigner *ethereum.SignKeys
 	waiter    *orgTxWaiter
-	release   func() // frees the process slot; once-only
+	release   func() // frees the process and organization slots; once-only
 }
 
 // runQueuedStatusChange waits for the organization's tx lock, re-validates the targets against
@@ -1601,7 +1627,7 @@ type queuedStatusChange struct {
 func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	defer a.heldTxJobs.release(sc.jobID)
 	statusStr := sc.status.String()
-	// record writes the outcome and frees the process slot, whatever the write's result
+	// record writes the outcome and frees the slots, whatever the write's result
 	record := func(result *db.JobResult, runErr error) {
 		sc.release()
 		jobStatus, errMsg := db.JobStatusCompleted, ""
@@ -1616,9 +1642,9 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	handedOff := false
 	defer func() {
 		if handedOff {
-			return // the task owns the lock and the slot now
+			return // the task owns the lock and the slots now
 		}
-		// the lock and the slot are freed before the outcome is written (on every path), so a
+		// the lock and the slots are freed before the outcome is written (on every path), so a
 		// slow write cannot keep them
 		if orgLock != nil {
 			orgLock.Unlock()

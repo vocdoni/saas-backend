@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
@@ -16,49 +17,68 @@ import (
 	"go.vocdoni.io/proto/build/go/models"
 )
 
-// TestStatusChangeSlots pins the per-process cap of pending status changes: up to
-// maxPendingStatusChanges are taken, one more is refused, a release frees exactly one slot however
-// often it is called, and processes do not share slots.
+// TestStatusChangeSlots pins the caps of pending status changes: up to maxPendingStatusChanges
+// per process and maxPendingOrgStatusChanges per organization are taken, one more is refused with
+// the cap's error, a no-op change skips only the process cap, a release frees exactly one slot of
+// each however often it is called, and processes and organizations do not share slots.
 func TestStatusChangeSlots(t *testing.T) {
 	c := qt.New(t)
 	var slots statusChangeSlots
+	org, otherOrg := common.Address{1}, common.Address{2}
 	pid, other := bson.NewObjectID(), bson.NewObjectID()
 
-	releases := make([]func(), 0, maxPendingStatusChanges)
+	releases := make([]func(), 0, maxPendingOrgStatusChanges)
 	for range maxPendingStatusChanges {
-		release, ok := slots.acquire(pid)
-		c.Assert(ok, qt.IsTrue)
+		release, _ := slots.acquire(pid, org, false)
+		c.Assert(release, qt.Not(qt.IsNil))
 		releases = append(releases, release)
 	}
-	_, ok := slots.acquire(pid)
-	c.Assert(ok, qt.IsFalse)
-	otherRelease, ok := slots.acquire(other)
-	c.Assert(ok, qt.IsTrue)
+	_, refused := slots.acquire(pid, org, false)
+	c.Assert(refused, qt.Equals, &errProcessStatusChangesFull)
+	otherRelease, _ := slots.acquire(other, otherOrg, false)
+	c.Assert(otherRelease, qt.Not(qt.IsNil))
 	otherRelease()
 
 	releases[0]()
 	releases[0]()
-	again, ok := slots.acquire(pid)
-	c.Assert(ok, qt.IsTrue)
-	_, ok = slots.acquire(pid)
-	c.Assert(ok, qt.IsFalse)
+	again, _ := slots.acquire(pid, org, false)
+	c.Assert(again, qt.Not(qt.IsNil))
+	_, refused = slots.acquire(pid, org, false)
+	c.Assert(refused, qt.Equals, &errProcessStatusChangesFull)
+	releases[0] = again
 
-	again()
-	for _, release := range releases[1:] {
+	// a no-op change gets past the full process cap, but not past the organization's
+	noOp, _ := slots.acquire(pid, org, true)
+	c.Assert(noOp, qt.Not(qt.IsNil))
+	c.Assert(slots.pending(pid), qt.Equals, maxPendingStatusChanges+1)
+	releases = append(releases, noOp)
+	for len(releases) < maxPendingOrgStatusChanges {
+		release, _ := slots.acquire(other, org, false)
+		c.Assert(release, qt.Not(qt.IsNil))
+		releases = append(releases, release)
+	}
+	_, refused = slots.acquire(bson.NewObjectID(), org, false)
+	c.Assert(refused, qt.Equals, &errOrgStatusChangesFull)
+	_, refused = slots.acquire(pid, org, true)
+	c.Assert(refused, qt.Equals, &errOrgStatusChangesFull)
+	otherRelease, _ = slots.acquire(bson.NewObjectID(), otherOrg, false)
+	c.Assert(otherRelease, qt.Not(qt.IsNil))
+	otherRelease()
+
+	for _, release := range releases {
 		release()
 	}
 	c.Assert(slots.inUse, qt.HasLen, 0)
+	c.Assert(slots.orgInUse, qt.HasLen, 0)
 }
 
-// TestQueuedStatusChangeFreesItsSlot pins that a queued status change frees its process slot and
-// the organization's tx lock on every outcome that does not reach the chain (all no-op after the
-// wait, a target deleted or terminal meanwhile, a full tx queue) and once a submitted job is
-// recorded.
-func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
+// fakePublishedProcess creates a two-question process and marks its questions published READY
+// under random election ids, so status changes are accepted but the chain rejects their txs.
+func fakePublishedProcess(
+	t *testing.T, token string, orgAddress common.Address, ids []string,
+) (bson.ObjectID, []db.VotingProcessQuestion) {
+	t.Helper()
 	c := qt.New(t)
-	token := testCreateUser(t, "statusslots12345")
-	orgAddress := testCreateOrganization(t, token)
-	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
 	created := requestAndParse[apicommon.CreateVotingProcessResponse](
 		t, http.MethodPost, token, newVotingProcessRequest(orgAddress, ids), processesCreateEndpoint,
 	)
@@ -70,7 +90,21 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		c.Assert(testDB.SetQuestionPublished(
 			questions[i].ID, internal.HexBytes(randomProcessID()), "url", db.QuestionStatusReady,
 		), qt.IsNil)
+		questions[i].Status = db.QuestionStatusReady
 	}
+	return oid, questions
+}
+
+// TestQueuedStatusChangeFreesItsSlot pins that a queued status change frees its process slot and
+// the organization's tx lock on every outcome that does not reach the chain (all no-op after the
+// wait, a target deleted or terminal meanwhile, a full tx queue) and once a submitted job is
+// recorded.
+func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statusslots12345")
+	orgAddress := testCreateOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	oid, questions := fakePublishedProcess(t, token, orgAddress, ids)
 	org, err := testDB.Organization(orgAddress)
 	c.Assert(err, qt.IsNil)
 	signer, err := account.OrganizationSigner(testAPI.secret, org.SignerSeedValue(), org.Nonce)
@@ -83,8 +117,8 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 			db: testDB, account: testAPI.account,
 			orgTxLocks: newOrgTxMutex(), heldTxJobs: newHeldTxJobs(), orgTxQueue: q,
 		}
-		release, ok := a.statusChangeSlots.acquire(oid)
-		c.Assert(ok, qt.IsTrue)
+		release, _ := a.statusChangeSlots.acquire(oid, orgAddress, false)
+		c.Assert(release, qt.Not(qt.IsNil))
 		jobID, err := apicommon.NewJobID()
 		c.Assert(err, qt.IsNil)
 		c.Assert(testDB.CreateTxJob(jobID, db.JobTypeSetProcessStatus, orgAddress), qt.IsNil)
@@ -95,6 +129,7 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		job := pollJob(t, jobID)
 		a.statusChangeSlots.mu.Lock()
 		c.Assert(a.statusChangeSlots.inUse, qt.HasLen, 0)
+		c.Assert(a.statusChangeSlots.orgInUse, qt.HasLen, 0)
 		a.statusChangeSlots.mu.Unlock()
 		l, ok := a.orgTxLocks.tryLock(orgAddress)
 		c.Assert(ok, qt.IsTrue)
@@ -241,5 +276,62 @@ func TestStatusChangesQueueForTheOrgLock(t *testing.T) {
 	c.Assert(stored.Status, qt.Equals, db.QuestionStatusPaused)
 	testAPI.statusChangeSlots.mu.Lock()
 	c.Assert(testAPI.statusChangeSlots.inUse[objectID(c, pid)], qt.Equals, 0)
+	testAPI.statusChangeSlots.mu.Unlock()
+}
+
+// TestStatusChangeOrgCap pins the per-organization cap of pending status changes: a no-op change
+// of a process at its own cap is still accepted, and once maxPendingOrgStatusChanges of the
+// organization are pending, any further queued one, of any process and even a no-op, gets 503 50303.
+func TestStatusChangeOrgCap(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statusorgcap1234")
+	orgAddress := testCreateOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	pids := make([]bson.ObjectID, 3)
+	qs := make([]db.VotingProcessQuestion, 3)
+	for i := range pids {
+		var questions []db.VotingProcessQuestion
+		pids[i], questions = fakePublishedProcess(t, token, orgAddress, ids)
+		qs[i] = questions[0]
+	}
+	path := func(i int) []string {
+		return []string{"processes", pids[i].Hex(), "questions", qs[i].ID.Hex(), "status"}
+	}
+	enqueue := func(i int, status string) string {
+		return requestAndParseWithAssertCode[apicommon.EnqueuedResponse](http.StatusAccepted, t, http.MethodPut,
+			token, &apicommon.SetProcessStatusRequest{Status: status}, path(i)...).JobID
+	}
+	refused := func(i int, status, cause string) {
+		e := requestAndExpectError(t, http.MethodPut, token, &apicommon.SetProcessStatusRequest{Status: status}, path(i)...)
+		c.Assert(e.Code, qt.Equals, errors.ErrOrgTxBusy.Code)
+		c.Assert(e.Error(), qt.Contains, cause)
+	}
+
+	held := testAPI.orgTxLocks.lock(orgAddress)
+	defer held.Unlock()
+	jobs := make([]string, 0, maxPendingOrgStatusChanges)
+	for range maxPendingStatusChanges {
+		jobs = append(jobs, enqueue(0, "paused"))
+	}
+	refused(0, "paused", "for this process")
+	// the question is READY: resuming it is a no-op here, so the full process cap does not refuse it
+	jobs = append(jobs, enqueue(0, "ready"))
+	for len(jobs) < maxPendingOrgStatusChanges {
+		jobs = append(jobs, enqueue(1, "paused"))
+	}
+	refused(2, "paused", "for this organization")
+	// a no-op behind a pending change of its process queues, so it takes an organization slot too
+	refused(0, "ready", "for this organization")
+
+	// once released every change runs (the chain rejects the fake elections) and frees its slots
+	held.Unlock()
+	for _, jobID := range jobs {
+		pollJob(t, jobID)
+	}
+	testAPI.statusChangeSlots.mu.Lock()
+	c.Assert(testAPI.statusChangeSlots.orgInUse[orgAddress], qt.Equals, 0)
+	for _, pid := range pids {
+		c.Assert(testAPI.statusChangeSlots.inUse[pid], qt.Equals, 0)
+	}
 	testAPI.statusChangeSlots.mu.Unlock()
 }
