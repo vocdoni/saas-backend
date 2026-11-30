@@ -1710,11 +1710,11 @@ func (s *statusChangeSlots) pending(processID bson.ObjectID) int {
 }
 
 // statusChangeEnqueueRetries bounds how often a status change whose turn finds the tx queue full
-// tries again, after statusChangeEnqueueBackoff doubled on each retry (1s, 2s, 4s). Vars so tests
-// can shorten them.
+// tries again, after statusChangeEnqueueBackoff doubled on each retry (100, 200, 400 ms). It holds
+// the org tx lock meanwhile, so the total stays well under orgTxLockTimeout. Vars so tests can shorten them.
 var (
 	statusChangeEnqueueRetries = 3
-	statusChangeEnqueueBackoff = time.Second
+	statusChangeEnqueueBackoff = 100 * time.Millisecond
 )
 
 // retryEnqueue calls enqueue until it reports true, retrying after backoff doubled each time up to
@@ -1895,8 +1895,15 @@ func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
 		// a revoked or expired key is not found; both status routes require ScopeVotingWrite
 		var key *db.APIKey
 		if key, err = a.db.APIKeyByHash(sc.apiKeyHash); err == nil {
-			if user = a.apiKeyActingUser(key); user == nil || !slices.Contains(key.Scopes, ScopeVotingWrite) {
+			if !slices.Contains(key.Scopes, ScopeVotingWrite) {
 				return statusChangeUnauthorized
+			}
+			// apiKeyActingUser answers nil for any lookup error: look the owner up first so a
+			// transient failure is not reported as a lost right
+			if _, err = a.db.UserByEmail(key.CreatedBy); err == nil {
+				if user = a.apiKeyActingUser(key); user == nil {
+					return statusChangeUnauthorized
+				}
 			}
 		}
 	} else if user, err = a.db.User(sc.userID); err == nil &&
