@@ -97,8 +97,8 @@ func fakePublishedProcess(
 
 // TestQueuedStatusChangeFreesItsSlot pins that a queued status change frees its process slot and
 // the organization's tx lock on every outcome that does not reach the chain (all no-op after the
-// wait, a target deleted or terminal meanwhile, a full tx queue) and once a submitted job is
-// recorded.
+// wait, a target deleted or terminal meanwhile, a requester without a role anymore, a full tx
+// queue) and once a submitted job is recorded.
 func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "statusslots12345")
@@ -109,6 +109,7 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	signer, err := account.OrganizationSigner(testAPI.secret, org.SignerSeedValue(), org.Nonce)
 	c.Assert(err, qt.IsNil)
+	requester := requestAndParse[apicommon.UserInfo](t, http.MethodGet, token, nil, usersMeEndpoint).ID
 
 	// run drives one accepted status change on an API with its own locks, slots and tx queue,
 	// and checks that its slot and the lock are free once it returns
@@ -123,7 +124,7 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		c.Assert(err, qt.IsNil)
 		c.Assert(testDB.CreateTxJob(jobID, db.JobTypeSetProcessStatus, orgAddress), qt.IsNil)
 		a.runQueuedStatusChange(&queuedStatusChange{
-			jobID: jobID, targets: targets, status: status, orgSigner: signer,
+			jobID: jobID, targets: targets, status: status, userID: requester, org: orgAddress, orgSigner: signer,
 			waiter: a.orgTxLocks.enqueue(orgAddress), release: release,
 		})
 		job := pollJob(t, jobID)
@@ -157,6 +158,17 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	c.Assert(job.Result.Questions[1].Error, qt.Equals, "question is ENDED and cannot change to PAUSED")
 	c.Assert(testDB.SetQuestionStatus(questions[1].ID, db.QuestionStatusReady), qt.IsNil)
 
+	// a requester who is no longer a manager or admin: every entry fails, nothing is submitted
+	c.Assert(testDB.UpdateOrganizationUserRole(orgAddress, requester, db.ViewerRole), qt.IsNil)
+	job = run(full(), questions, models.ProcessStatus_PAUSED)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Errors, qt.DeepEquals, []string{"not authorized anymore"})
+	c.Assert(job.Result.Questions, qt.HasLen, 2)
+	for _, entry := range job.Result.Questions {
+		c.Assert(entry.Error, qt.Equals, "not authorized anymore")
+	}
+	c.Assert(testDB.UpdateOrganizationUserRole(orgAddress, requester, db.AdminRole), qt.IsNil)
+
 	// a full tx queue fails the job
 	job = run(full(), questions, models.ProcessStatus_PAUSED)
 	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
@@ -174,8 +186,9 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 
 // TestStatusChangesQueueForTheOrgLock pins that status changes sent while the organization's tx
 // lock is held are accepted (202) and applied in request order once it is released, that one whose
-// target became terminal meanwhile records that entry failed, and that a fifth pending change of a
-// process is refused with 503 50303 and Retry-After, creating no job.
+// target became terminal meanwhile records that entry failed, that a fifth pending change of a
+// process is refused with 503 50303 and Retry-After, creating no job, and that one whose requester
+// lost their role meanwhile fails unsent.
 func TestStatusChangesQueueForTheOrgLock(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "statusqueue12345")
@@ -272,6 +285,21 @@ func TestStatusChangesQueueForTheOrgLock(t *testing.T) {
 		c.Assert(job.Result.Questions[0].NoOp, qt.IsFalse)
 	}
 	stored, err := testDB.Question(q1.ID)
+	c.Assert(err, qt.IsNil)
+	c.Assert(stored.Status, qt.Equals, db.QuestionStatusPaused)
+
+	// a requester whose role is revoked while the change waits gets it failed at its turn, unsent
+	held = testAPI.orgTxLocks.lock(orgAddress)
+	defer held.Unlock()
+	revoked := enqueue(q1, "ready")
+	requester := requestAndParse[apicommon.UserInfo](t, http.MethodGet, token, nil, usersMeEndpoint).ID
+	c.Assert(testDB.UpdateOrganizationUserRole(orgAddress, requester, db.ViewerRole), qt.IsNil)
+	held.Unlock()
+	job = pollJob(t, revoked)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions, qt.HasLen, 1)
+	c.Assert(job.Result.Questions[0].Error, qt.Equals, "not authorized anymore")
+	stored, err = testDB.Question(q1.ID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(stored.Status, qt.Equals, db.QuestionStatusPaused)
 	testAPI.statusChangeSlots.mu.Lock()

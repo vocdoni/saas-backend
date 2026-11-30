@@ -1328,8 +1328,9 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
+	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
 	a.enqueueStatusChange(w, &statusChangeRequest{
-		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status,
+		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status, userID: user.ID,
 	})
 }
 
@@ -1381,7 +1382,8 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	a.enqueueStatusChange(w, &statusChangeRequest{vp: vp, targets: targets, status: status})
+	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
+	a.enqueueStatusChange(w, &statusChangeRequest{vp: vp, targets: targets, status: status, userID: user.ID})
 }
 
 // authorizeStatusChange loads the process + questions and checks the caller's role.
@@ -1435,6 +1437,7 @@ type statusChangeRequest struct {
 	vp      *db.VotingProcess
 	targets []db.VotingProcessQuestion
 	status  models.ProcessStatus
+	userID  uint64 // the requester, whose role is checked again when the change gets its turn
 }
 
 // enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
@@ -1540,6 +1543,8 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		jobID:     jobID,
 		targets:   published,
 		status:    status,
+		userID:    req.userID,
+		org:       org.Address,
 		orgSigner: orgSigner,
 		waiter:    waiter,
 		release:   release,
@@ -1616,14 +1621,16 @@ type queuedStatusChange struct {
 	jobID     string
 	targets   []db.VotingProcessQuestion // published targets, as validated when accepted
 	status    models.ProcessStatus
+	userID    uint64 // the requester
+	org       common.Address
 	orgSigner *ethereum.SignKeys
 	waiter    *orgTxWaiter
 	release   func() // frees the process and organization slots; once-only
 }
 
-// runQueuedStatusChange waits for the organization's tx lock, re-validates the targets against
-// their current stored status and hands the submits to the tx queue. Authorization is the one
-// checked when the request was accepted.
+// runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
+// change statuses (a role revoked while the change waited fails it) and re-validates the targets
+// against their current stored status, then hands the submits to the tx queue.
 func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	defer a.heldTxJobs.release(sc.jobID)
 	statusStr := sc.status.String()
@@ -1657,6 +1664,15 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	}()
 	orgLock = sc.waiter.wait()
 
+	if denied := a.statusChangeDenied(sc); denied != "" {
+		entries := make([]db.QuestionJobResult, len(sc.targets))
+		for i := range sc.targets {
+			entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex(), Status: db.JobStatusFailed, Error: denied}
+		}
+		orgLock.Unlock()
+		record(&db.JobResult{Status: statusStr, Questions: entries}, fmt.Errorf("%s", denied))
+		return
+	}
 	targets := make([]db.VotingProcessQuestion, len(sc.targets))
 	entries := make([]db.QuestionJobResult, len(sc.targets))
 	toSubmit := make([]int, 0, len(sc.targets))
@@ -1721,6 +1737,24 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		return
 	}
 	handedOff = true
+}
+
+// statusChangeDenied reports why the requester of sc may no longer change statuses in its
+// organization (the rule of authorizeStatusChange), or "" when they still may.
+func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
+	user, err := a.db.User(sc.userID)
+	if errors.Is(err, db.ErrNotFound) {
+		return "not authorized anymore"
+	}
+	if err != nil {
+		// the detail may name internal hosts: it is logged, not put on the job
+		log.Warnw("could not load the requester of a queued status change", "jobId", sc.jobID, "error", err)
+		return "could not check authorization"
+	}
+	if !user.HasRoleFor(sc.org, db.ManagerRole) && !user.HasRoleFor(sc.org, db.AdminRole) {
+		return "not authorized anymore"
+	}
+	return ""
 }
 
 // submitStatusChange builds, funds, signs and submits one SET_PROCESS_STATUS tx and records
