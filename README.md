@@ -131,8 +131,7 @@ activate the `with-vocone` profile:
 docker compose --profile with-vocone up
 ```
 
-This builds and runs [vocone](https://github.com/vocdoni/vocdoni-node/tree/main/dockerfiles/vocone) from `../vocdoni-node`, a single-binary replacement for the Vocdoni protocol (gateway, chain, etc.).
-The first build will take a few minutes (Go compilation).
+This runs voconed from [vocdoni-sequencer](https://github.com/vocdoni/vocdoni-sequencer) (`ghcr.io/vocdoni/vocdoni-sequencer:main`, or `IMAGE_TAG`), the single-node Vocdoni chain DEV, STG and LTS run.
 
 > **Important:** When using this profile, change `VOCDONI_VOCDONIAPI` in your `.env`
 > to `http://vocone:9090/v2` so the SaaS backend connects to the local instance.
