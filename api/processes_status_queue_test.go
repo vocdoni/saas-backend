@@ -22,8 +22,9 @@ import (
 
 // TestStatusChangeSlots pins the caps of pending status changes: up to maxPendingStatusChanges
 // per process and maxPendingOrgStatusChanges per organization are taken, one more is refused with
-// the cap's error, a no-op change skips only the process cap, a release frees exactly one slot of
-// each however often it is called, and processes and organizations do not share slots.
+// the cap's error, a no-op change takes at most one extra slot past a full process cap but none past
+// the organization's, a release frees exactly the slots it took however often it is called, and
+// processes and organizations do not share slots.
 func TestStatusChangeSlots(t *testing.T) {
 	c := qt.New(t)
 	var slots statusChangeSlots
@@ -50,11 +51,23 @@ func TestStatusChangeSlots(t *testing.T) {
 	c.Assert(refused, qt.Equals, &errProcessStatusChangesFull)
 	releases[0] = again
 
-	// a no-op change gets past the full process cap, but not past the organization's
+	// one no-op change gets past the full process cap, a second one does not
 	noOp, _ := slots.acquire(pid, org, true)
 	c.Assert(noOp, qt.Not(qt.IsNil))
 	c.Assert(slots.pending(pid), qt.Equals, maxPendingStatusChanges+1)
+	_, refused = slots.acquire(pid, org, true)
+	c.Assert(refused, qt.Equals, &errProcessStatusChangesFull)
+	// its release frees the extra slot, not a regular one; a second call frees nothing
+	noOp()
+	noOp()
+	c.Assert(slots.extraNoOp, qt.HasLen, 0)
+	c.Assert(slots.inUse[pid], qt.Equals, maxPendingStatusChanges)
+	c.Assert(slots.orgInUse[org], qt.Equals, maxPendingStatusChanges)
+	noOp, _ = slots.acquire(pid, org, true)
+	c.Assert(noOp, qt.Not(qt.IsNil))
 	releases = append(releases, noOp)
+
+	// and not past the organization's cap
 	for len(releases) < maxPendingOrgStatusChanges {
 		release, _ := slots.acquire(other, org, false)
 		c.Assert(release, qt.Not(qt.IsNil))
@@ -62,6 +75,11 @@ func TestStatusChangeSlots(t *testing.T) {
 	}
 	_, refused = slots.acquire(bson.NewObjectID(), org, false)
 	c.Assert(refused, qt.Equals, &errOrgStatusChangesFull)
+	// the extra no-op slot is free again, but the organization's cap still refuses it
+	noOp()
+	release, _ := slots.acquire(other, org, false)
+	c.Assert(release, qt.Not(qt.IsNil))
+	releases = append(releases, release)
 	_, refused = slots.acquire(pid, org, true)
 	c.Assert(refused, qt.Equals, &errOrgStatusChangesFull)
 	otherRelease, _ = slots.acquire(bson.NewObjectID(), otherOrg, false)
@@ -72,6 +90,7 @@ func TestStatusChangeSlots(t *testing.T) {
 		release()
 	}
 	c.Assert(slots.inUse, qt.HasLen, 0)
+	c.Assert(slots.extraNoOp, qt.HasLen, 0)
 	c.Assert(slots.orgInUse, qt.HasLen, 0)
 }
 

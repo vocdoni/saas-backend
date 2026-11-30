@@ -102,7 +102,7 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
   50303. A status change never does: its job is created and queued (`orgTxLocks.enqueue`) before the
   202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most
   `maxPendingStatusChanges` (4) per process and `maxPendingOrgStatusChanges` (8) per organization
-  are queued or running (a change that is all no-ops skips the process cap); one more answers 503
+  are queued or running (one all-no-op change may exceed the process cap); one more answers 503
   50303. At its turn it also re-checks the requester's role (and API key), and a full tx queue is
   retried (`retryEnqueue`, 1s/2s/4s) before the job fails (`tx queue full`).
 

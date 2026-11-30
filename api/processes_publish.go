@@ -1639,14 +1639,16 @@ var (
 // statusChangeSlots counts, per process and per organization, the status changes queued or
 // running in this service process. The zero value is ready to use.
 type statusChangeSlots struct {
-	mu       sync.Mutex
-	inUse    map[bson.ObjectID]int
-	orgInUse map[common.Address]int
+	mu        sync.Mutex
+	inUse     map[bson.ObjectID]int
+	extraNoOp map[bson.ObjectID]int // the no-op change let past a full process cap, at most one
+	orgInUse  map[common.Address]int
 }
 
 // acquire takes a slot of processID and one of org together, or returns the error of the cap that
-// is full. A noOp change (all its targets already in the requested status) is counted but skips
-// the process cap. The returned release frees both slots; calling it again is a no-op.
+// is full. A noOp change (all its targets already in the requested status) may take one extra slot
+// past a full process cap, so an idempotent retry is not refused. The returned release frees the
+// slots taken; calling it again is a no-op.
 //
 //nolint:revive // flag-parameter: noOp picks the caps that apply, it does not switch behaviour
 func (s *statusChangeSlots) acquire(
@@ -1654,22 +1656,28 @@ func (s *statusChangeSlots) acquire(
 ) (release func(), refused *errors.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !noOp && s.inUse[processID] >= maxPendingStatusChanges {
-		return nil, &errProcessStatusChangesFull
+	processCounts := s.inUse
+	if s.inUse[processID] >= maxPendingStatusChanges {
+		if !noOp || s.extraNoOp[processID] > 0 {
+			return nil, &errProcessStatusChangesFull
+		}
+		processCounts = s.extraNoOp
 	}
 	if s.orgInUse[org] >= maxPendingOrgStatusChanges {
 		return nil, &errOrgStatusChangesFull
 	}
 	if s.inUse == nil {
 		s.inUse = make(map[bson.ObjectID]int)
+		s.extraNoOp = make(map[bson.ObjectID]int)
 		s.orgInUse = make(map[common.Address]int)
+		processCounts = s.inUse
 	}
-	s.inUse[processID]++
+	processCounts[processID]++
 	s.orgInUse[org]++
 	return sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		decrement(s.inUse, processID)
+		decrement(processCounts, processID)
 		decrement(s.orgInUse, org)
 	}), nil
 }
@@ -1687,7 +1695,7 @@ func decrement[K comparable](m map[K]int, k K) {
 func (s *statusChangeSlots) pending(processID bson.ObjectID) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.inUse[processID]
+	return s.inUse[processID] + s.extraNoOp[processID]
 }
 
 // statusChangeEnqueueRetries bounds how often a status change whose turn finds the tx queue full
