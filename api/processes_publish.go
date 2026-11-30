@@ -289,8 +289,8 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Description	422 (40176) means the census is above 50 000 voters: quote-only, no self-service price.
 //	@Description	400 (40025) means the census uses certificate authentication (certAuth) while the service
 //	@Description	has it disabled.
-//	@Description	The organization's transactions are served in order, so this waits at most 10 s behind its queued
-//	@Description	status changes and then answers 503 (50303): retry after Retry-After.
+//	@Description	This goes ahead of the organization's queued status changes and waits only for the transaction
+//	@Description	being sent, at most 10 s, then answers 503 (50303): retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1306,7 +1306,7 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
 //	@Description	A request whose targets already have the status completes at once only when no other change of the
 //	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
-//	@Description	answers 503 50303).
+//	@Description	answers 503 50303). Publishes and end date changes of the organization sent meanwhile go ahead of it.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1350,7 +1350,7 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
 //	@Description	A request whose targets already have the status completes at once only when no other change of the
 //	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
-//	@Description	answers 503 50303).
+//	@Description	answers 503 50303). Publishes and end date changes of the organization sent meanwhile go ahead of it.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1638,7 +1638,7 @@ func (a *API) reloadStatusTargets(
 const maxPendingStatusChanges = 4
 
 // maxPendingOrgStatusChanges caps those of one organization, so its processes together cannot
-// fill its tx lock queue and starve its publishes and end date changes.
+// grow its tx lock queue without bound.
 const maxPendingOrgStatusChanges = 8
 
 var (

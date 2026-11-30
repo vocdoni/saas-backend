@@ -98,8 +98,9 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
 - `a.orgTxLocks` serializes build→sign→submit per organization so two concurrent requests cannot
   read the same account nonce. The lock is handed to the worker and released after submit. Waiters
   are served in arrival order (`enqueue` fixes the place; `tryLock` never overtakes; a waiter that
-  gives up leaves the line). Publish and end date wait at most `orgTxLockTimeout` (10 s), then 503
-  50303. A status change never does: its job is created and queued (`orgTxLocks.enqueue`) before the
+  gives up leaves the line), except that `lockCtx`/`lockOrBusy` waiters go ahead of every `lock`/
+  `enqueue` one. So publish and end date wait only for the current holder, at most `orgTxLockTimeout`
+  (10 s), then 503 50303. A status change never does: its job is created and queued (`orgTxLocks.enqueue`) before the
   202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most
   `maxPendingStatusChanges` (4) per process and `maxPendingOrgStatusChanges` (8) per organization
   are queued or running (one all-no-op change may exceed the process cap); one more answers 503
