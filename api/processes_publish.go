@@ -1970,6 +1970,10 @@ func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
 				var managed []common.Address
 				if candidates := keyOrgCandidates(key, user); len(candidates) > 0 {
 					managed, err = a.db.OrgAddressesManagedBy(key.OrgAddress, candidates)
+					if err != nil && sc.org == key.OrgAddress {
+						// like apiKeyActingUser, the key's own org survives a failed managed-org lookup
+						managed, err = nil, nil
+					}
 				}
 				if err == nil {
 					user = confineUserToKey(key, user, managed)
