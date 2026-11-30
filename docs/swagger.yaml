@@ -6817,7 +6817,7 @@ paths:
       description: |-
         A change is validated again at its turn: its entries can fail if an earlier queued change
         moved the question to a terminal status, or if the caller lost the manager or admin role
-        or the API key it used was revoked or lost the voting:write scope.
+        or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
       parameters:
       - description: Process ID
         in: path
@@ -6863,7 +6863,7 @@ paths:
       description: |-
         A change is validated again at its turn: its entries can fail if an earlier queued change
         moved the question to a terminal status, or if the caller lost the manager or admin role
-        or the API key it used was revoked or lost the voting:write scope.
+        or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
       parameters:
       - description: Process ID
         in: path

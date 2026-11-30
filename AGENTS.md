@@ -103,8 +103,8 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
   202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most
   `maxPendingStatusChanges` (4) per process and `maxPendingOrgStatusChanges` (8) per organization
   are queued or running (one all-no-op change may exceed the process cap); one more answers 503
-  50303. At its turn it also re-checks the requester's role (and API key), and a full tx queue is
-  retried (`retryEnqueue`, 1s/2s/4s) before the job fails (`tx queue full`).
+  50303. At its turn it also re-checks the requester's role (and login session or API key), and a
+  full tx queue is retried (`retryEnqueue`, 1s/2s/4s) before the job fails (`tx queue full`).
 
 `statussync/` closes the loop in the other direction: an enqueue-driven worker that reconciles a
 published question's stored status against the Vochain, triggered by API status changes and by

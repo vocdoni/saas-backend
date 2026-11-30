@@ -1303,7 +1303,7 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Summary		Change status of many questions
 //	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
 //	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
-//	@Description	or the API key it used was revoked or lost the voting:write scope.
+//	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1333,10 +1333,9 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	userID, apiKeyHash := statusChangeRequester(r)
 	a.enqueueStatusChange(w, &statusChangeRequest{
 		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status,
-		userID: userID, apiKeyHash: apiKeyHash,
+		statusRequester: statusChangeRequester(r),
 	})
 }
 
@@ -1345,7 +1344,7 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Summary		Change status of one question
 //	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
 //	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
-//	@Description	or the API key it used was revoked or lost the voting:write scope.
+//	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1391,9 +1390,8 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	userID, apiKeyHash := statusChangeRequester(r)
 	a.enqueueStatusChange(w, &statusChangeRequest{
-		vp: vp, targets: targets, status: status, userID: userID, apiKeyHash: apiKeyHash,
+		vp: vp, targets: targets, status: status, statusRequester: statusChangeRequester(r),
 	})
 }
 
@@ -1422,14 +1420,23 @@ func (a *API) authorizeStatusChange(
 	return vp, questions, true
 }
 
-// statusChangeRequester returns the requester's user id and, when the request was authenticated
-// with an API key, the key's hash, so both can be checked again when the change gets its turn.
-func statusChangeRequester(r *http.Request) (userID uint64, apiKeyHash string) {
+// statusRequester identifies who asked for a status change, so their right can be checked again at its turn.
+type statusRequester struct {
+	userID uint64
+	// sessionVersion is the JWT session's version: a credential change since then revoked it
+	sessionVersion uint64
+	apiKeyHash     string // the hash of the API key used, empty for a JWT session
+}
+
+// statusChangeRequester returns the requester of r.
+func statusChangeRequester(r *http.Request) statusRequester {
 	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
+	// for a JWT session, userFromToken matched the token's version against this one
+	req := statusRequester{userID: user.ID, sessionVersion: user.SessionVersion}
 	if key, ok := apicommon.APIKeyFromContext(r.Context()); ok {
-		apiKeyHash = key.Hash
+		req.apiKeyHash = key.Hash
 	}
-	return user.ID, apiKeyHash
+	return req
 }
 
 // selectStatusTargets returns the published questions matching the requested ids, or every
@@ -1458,9 +1465,7 @@ type statusChangeRequest struct {
 	vp      *db.VotingProcess
 	targets []db.VotingProcessQuestion
 	status  models.ProcessStatus
-	userID  uint64 // the requester, whose role is checked again when the change gets its turn
-	// apiKeyHash is the hash of the requester's API key, checked again too; empty for a JWT session
-	apiKeyHash string
+	statusRequester
 }
 
 // enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
@@ -1558,15 +1563,14 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 	a.heldTxJobs.hold(jobID)
 	waiter := a.orgTxLocks.enqueue(org.Address)
 	go a.runQueuedStatusChange(&queuedStatusChange{
-		jobID:      jobID,
-		targets:    published,
-		status:     status,
-		userID:     req.userID,
-		apiKeyHash: req.apiKeyHash,
-		org:        org.Address,
-		orgSigner:  orgSigner,
-		waiter:     waiter,
-		release:    release,
+		jobID:           jobID,
+		targets:         published,
+		status:          status,
+		statusRequester: req.statusRequester,
+		org:             org.Address,
+		orgSigner:       orgSigner,
+		waiter:          waiter,
+		release:         release,
 	})
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
 }
@@ -1723,15 +1727,14 @@ func retryEnqueue(enqueue func() bool) bool {
 
 // queuedStatusChange is an accepted status change waiting for its organization's tx lock.
 type queuedStatusChange struct {
-	jobID      string
-	targets    []db.VotingProcessQuestion // published targets, as validated when accepted
-	status     models.ProcessStatus
-	userID     uint64 // the requester
-	apiKeyHash string // the requester's API key, empty for a JWT session
-	org        common.Address
-	orgSigner  *ethereum.SignKeys
-	waiter     *orgTxWaiter
-	release    func() // frees the process and organization slots; once-only
+	jobID   string
+	targets []db.VotingProcessQuestion // published targets, as validated when accepted
+	status  models.ProcessStatus
+	statusRequester
+	org       common.Address
+	orgSigner *ethereum.SignKeys
+	waiter    *orgTxWaiter
+	release   func() // frees the process and organization slots; once-only
 }
 
 // runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
@@ -1853,7 +1856,8 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 const statusChangeUnauthorized = "not authorized anymore"
 
 // statusChangeDenied reports why the requester of sc may no longer change statuses in its
-// organization (the rules of authenticateAPIKey and authorizeStatusChange), or "" when they still may.
+// organization (the rules of authenticateAPIKey or userFromToken, and authorizeStatusChange), or "" when
+// they still may.
 func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
 	var user *db.User
 	var err error
@@ -1865,8 +1869,9 @@ func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
 				return statusChangeUnauthorized
 			}
 		}
-	} else {
-		user, err = a.db.User(sc.userID)
+	} else if user, err = a.db.User(sc.userID); err == nil &&
+		(!user.Verified || user.SessionVersion != sc.sessionVersion) {
+		return statusChangeUnauthorized // the checks of userFromToken
 	}
 	if errors.Is(err, db.ErrNotFound) {
 		return statusChangeUnauthorized

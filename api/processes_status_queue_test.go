@@ -163,7 +163,8 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		c.Assert(err, qt.IsNil)
 		c.Assert(testDB.CreateTxJob(jobID, db.JobTypeSetProcessStatus, orgAddress), qt.IsNil)
 		a.runQueuedStatusChange(&queuedStatusChange{
-			jobID: jobID, targets: targets, status: status, userID: requester, org: orgAddress, orgSigner: signer,
+			jobID: jobID, targets: targets, status: status, statusRequester: statusRequester{userID: requester},
+			org: orgAddress, orgSigner: signer,
 			waiter: a.orgTxLocks.enqueue(orgAddress), release: release,
 		})
 		job := pollJob(t, jobID)
@@ -438,7 +439,7 @@ func TestStatusChangeNoOpRereadsStatus(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	a.enqueueStatusChange(w, &statusChangeRequest{
-		vp: vp, targets: stale, status: models.ProcessStatus_PAUSED, userID: requester,
+		vp: vp, targets: stale, status: models.ProcessStatus_PAUSED, statusRequester: statusRequester{userID: requester},
 	})
 	c.Assert(w.Code, qt.Equals, http.StatusAccepted)
 	var enq apicommon.EnqueuedResponse
@@ -476,6 +477,33 @@ func TestStatusChangeAPIKeyRevokedWhileQueued(t *testing.T) {
 		key.Secret, &apicommon.SetProcessStatusRequest{Status: "paused"},
 		"processes", oid.Hex(), "questions", questions[0].ID.Hex(), "status")
 	c.Assert(testDB.RevokeAPIKey(orgAddress, key.ID), qt.IsNil)
+	held.Unlock()
+
+	job := pollJob(t, enq.JobID)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions, qt.HasLen, 1)
+	c.Assert(job.Result.Questions[0].Error, qt.Equals, "not authorized anymore")
+	stored, err := testDB.Question(questions[0].ID)
+	c.Assert(err, qt.IsNil)
+	c.Assert(stored.Status, qt.Equals, db.QuestionStatusReady)
+}
+
+// TestStatusChangeSessionRevokedWhileQueued pins that a change requested with a JWT session fails
+// unsent at its turn when the session was revoked (a password change) while it waited for the lock.
+func TestStatusChangeSessionRevokedWhileQueued(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statussession123")
+	orgAddress := testCreateOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	oid, questions := fakePublishedProcess(t, token, orgAddress, ids)
+	userID := requestAndParse[apicommon.UserInfo](t, http.MethodGet, token, nil, usersMeEndpoint).ID
+
+	held := testAPI.orgTxLocks.lock(orgAddress)
+	defer held.Unlock()
+	enq := requestAndParseWithAssertCode[apicommon.EnqueuedResponse](http.StatusAccepted, t, http.MethodPut,
+		token, &apicommon.SetProcessStatusRequest{Status: "paused"},
+		"processes", oid.Hex(), "questions", questions[0].ID.Hex(), "status")
+	c.Assert(testDB.UpdateUserPassword(userID, "rotated"), qt.IsNil) // bumps the session version
 	held.Unlock()
 
 	job := pollJob(t, enq.JobID)
