@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -1761,10 +1762,15 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	defer a.heldTxJobs.release(sc.jobID)
 	statusStr := sc.status.String()
 	var entries []db.QuestionJobResult // once built, a panic records them instead of losing them
-	// record writes the outcome and frees the slots, whatever the write's result. Only a panic
-	// (here or in the tx worker) passes a nil result.
+	var written atomic.Bool
+	// record writes the outcome and frees the slots, whatever the write's result, unless an earlier
+	// call wrote it: a panic after that must not overwrite it. Only a panic (here or in the tx
+	// worker) passes a nil result.
 	record := func(result *db.JobResult, runErr error) {
 		sc.release()
+		if written.Load() {
+			return
+		}
 		if result == nil {
 			runErr = fmt.Errorf("internal error")
 			if entries != nil {
@@ -1784,6 +1790,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		if e := a.db.SetJobStatus(sc.jobID, jobStatus, result, errMsg); e != nil {
 			log.Warnw("could not record status change job", "jobId", sc.jobID, "error", e)
 		}
+		written.Store(true)
 	}
 	var orgLock *orgTxLock
 	handedOff := false
