@@ -33,6 +33,10 @@ import (
 // AutomaticEnv read it as VOCDONI_DISABLE_BLINDCSP (viper upper-cases keys, with no replacer).
 const disableBlindCSPKey = "disable_blindcsp"
 
+// maintenanceWindowKey is the flag of the scheduled maintenance window, read from
+// VOCDONI_MAINTENANCE_WINDOW like disableBlindCSPKey.
+const maintenanceWindowKey = "maintenance_window"
+
 // initViper binds the flags and the VOCDONI_<FLAG> environment variables to v.
 func initViper(v *viper.Viper, flags *flag.FlagSet) error {
 	v.SetEnvPrefix("VOCDONI")
@@ -95,6 +99,8 @@ func main() {
 	flag.Duration("statusSyncInterval", 60*time.Second, "poll cadence for confirm retries + read freshness window (0=60s)")
 	flag.Duration("statusSyncConfirmTimeout", 5*time.Minute, "max wait for on-chain confirmation before reconciling (0=5m)")
 	flag.Bool(disableBlindCSPKey, false, "temporarily stop offering anonymous voting (no new anonymous processes, no blind signing)")
+	flag.String(maintenanceWindowKey, "",
+		"scheduled maintenance window <from>/<until> in RFC 3339: announced on every response, writes refused with 503 inside it")
 	// parse flags
 	flag.Parse()
 	// initialize Viper
@@ -194,6 +200,17 @@ func main() {
 		OTPCooldown:         viper.GetDuration("otpCooldown"),
 	}
 
+	if apiConf.Maintenance, err = api.ParseMaintenanceWindow(viper.GetString(maintenanceWindowKey)); err != nil {
+		log.Fatalf("invalid %s: %v", maintenanceWindowKey, err)
+	}
+	if apiConf.Maintenance != nil {
+		if !apiConf.Maintenance.Until.After(time.Now()) {
+			log.Warnw("maintenance window is already in the past and will have no effect", "window", apiConf.Maintenance.String())
+		} else {
+			log.Infow("maintenance window scheduled", "window", apiConf.Maintenance.String())
+		}
+	}
+
 	cspConf := &csp.Config{
 		RootKey:                        bPrivKey,
 		DB:                             database,
@@ -289,6 +306,7 @@ func main() {
 		Account:        acc,
 		Interval:       viper.GetDuration("statusSyncInterval"),
 		ConfirmTimeout: viper.GetDuration("statusSyncConfirmTimeout"),
+		Paused:         apiConf.Maintenance.Active,
 	})
 	apiConf.StatusSyncer = syncer
 	syncer.Start()
