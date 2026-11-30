@@ -12,9 +12,9 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/subscriptions"
-	dvoteapi "go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/log"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 const (

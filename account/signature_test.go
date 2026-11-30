@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	qt "github.com/frankban/quicktest"
-	"go.vocdoni.io/dvote/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 )
 
 // TestVerifySignature ensures that VerifySignature only succeeds when the

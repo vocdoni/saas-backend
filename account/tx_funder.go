@@ -5,8 +5,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/errors"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/vochain/state/electionprice"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/state/electionprice"
 	"go.vocdoni.io/proto/build/go/models"
 )
 

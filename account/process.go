@@ -16,8 +16,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
 	"go.vocdoni.io/proto/build/go/models"
 )
 

@@ -11,8 +11,8 @@ import (
 	"github.com/vocdoni/saas-backend/csp/handlers"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/types"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/types"
 )
 
 // TestVotingProcessMultichoiceTally is the regression test issue #619 needed and did not have: it

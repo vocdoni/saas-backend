@@ -8,8 +8,8 @@ import (
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/log"
 )
 
 // censusPropagation is the result of adding members to the censuses a memberbase change reaches:

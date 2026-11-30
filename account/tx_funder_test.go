@@ -11,10 +11,10 @@ import (
 
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/errors"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/vochain/state/electionprice"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/state/electionprice"
 	"go.vocdoni.io/proto/build/go/models"
 	"google.golang.org/protobuf/proto"
 )
@@ -53,7 +53,7 @@ func TestFundSetProcessDuration(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	signer := ethereum.NewSignKeys()
 	c.Assert(signer.Generate(), qt.IsNil)
-	calc := electionprice.NewElectionPriceCalculator(electionprice.DefaultElectionPriceFactors)
+	calc := &electionprice.Calculator{Factors: electionprice.DefaultElectionPriceFactors}
 	calc.SetBasePrice(10)
 	calc.SetCapacity(2000)
 	const baseCost = 3

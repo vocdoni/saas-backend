@@ -19,7 +19,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
 	"github.com/vocdoni/saas-backend/stripe"
-	"go.vocdoni.io/dvote/util"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 )
 
 // newStripeService builds a Stripe service on the test database with mock secrets.

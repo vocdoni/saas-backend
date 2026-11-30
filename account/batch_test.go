@@ -4,8 +4,8 @@ import (
 	"testing"
 
 	qt "github.com/frankban/quicktest"
-	dvoteapi "go.vocdoni.io/dvote/api"
-	dvotetypes "go.vocdoni.io/dvote/types"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
+	dvotetypes "github.com/vocdoni/vocdoni-sequencer/types"
 )
 
 // TestMapBatchResults pins the fail-fast ordering contract of SubmitSignedTxBatch: the node

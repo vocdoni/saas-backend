@@ -6,8 +6,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/db"
-	"go.vocdoni.io/dvote/log"
-	"go.vocdoni.io/dvote/vochain/state"
+	"github.com/vocdoni/vocdoni-sequencer/log"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/state"
 )
 
 // VoteOnChainLookup reports whether a vote with this nullifier is on chain.

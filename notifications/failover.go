@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // DefaultProviderTimeout is the per-provider send timeout used by a

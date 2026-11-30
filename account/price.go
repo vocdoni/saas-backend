@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"time"
 
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/log"
-	"go.vocdoni.io/dvote/vochain/genesis"
-	"go.vocdoni.io/dvote/vochain/state/electionprice"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/log"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/genesis"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/state/electionprice"
 	"go.vocdoni.io/proto/build/go/models"
 )
 
@@ -31,7 +31,7 @@ func InitElectionPriceCalculator(vochainURI string) (*electionprice.Calculator, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get election price factors: %w", err)
 	}
-	electionPriceCalc := electionprice.NewElectionPriceCalculator(factors)
+	electionPriceCalc := &electionprice.Calculator{Factors: factors}
 	electionPriceCalc.SetBasePrice(basePrice)
 	electionPriceCalc.SetCapacity(capacity)
 	log.Infow("Election price calculator initialized",
@@ -87,7 +87,7 @@ func vochainTxCosts(vochainURI string) (map[models.TxType]uint64, error) {
 
 	txCosts := make(map[models.TxType]uint64)
 	for strType, cost := range strTxCosts.Costs {
-		txCosts[genesis.TxCostNameToTxType(strType)] = cost + extraCost
+		txCosts[genesis.TxCostNameToTxTypeMap[strType]] = cost + extraCost
 	}
 	return txCosts, nil
 }

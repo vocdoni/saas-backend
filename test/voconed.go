@@ -1,5 +1,5 @@
 // Package test provides testing utilities for the saas-backend service,
-// including test containers for mail and MongoDB, and an in-process Voconed chain.
+// including test containers for mail, MongoDB and Postgres, and an in-process Voconed chain.
 package test
 
 import (
@@ -11,15 +11,12 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/db"
-	"go.vocdoni.io/dvote/httprouter"
-	"go.vocdoni.io/dvote/log"
-	"go.vocdoni.io/dvote/vochain/state"
-	"go.vocdoni.io/dvote/vocone"
-	"go.vocdoni.io/proto/build/go/models"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/db/pgstore"
+	"github.com/vocdoni/vocdoni-sequencer/log"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/genesis"
+	"github.com/vocdoni/vocdoni-sequencer/vocone"
 )
 
 const (
@@ -61,32 +58,50 @@ func SharedVoconed() (*Voconed, error) {
 	return sharedVoconed, sharedVoconedErr
 }
 
-// startVoconed brings up an in-process Vocone chain built from the pinned dvote dependency
-// (so it always matches the client, including the batch-transaction endpoint) and returns
-// its base API URL together with the running instance. Callers go through SharedVoconed so
-// exactly one instance runs per process; the chain stops when ctx is canceled. Unlike a
-// pulled container image, this cannot drift from the version the code is compiled against.
+// startVoconed brings up an in-process Vocone chain built from the pinned vocdoni-sequencer
+// dependency (so it always matches the client) and returns it with its base API URL. Callers go
+// through SharedVoconed so exactly one instance runs per process; the chain stops when ctx is
+// canceled. Its indexer needs Postgres: the container lives as long as the process and Ryuk reaps
+// it at exit. State, blocks and mempool stay in Pebble, unlike the Postgres runtime deployed nodes run.
 func startVoconed(ctx context.Context) (*Voconed, error) {
 	dataDir, err := os.MkdirTemp("", "voconed-test-*")
 	if err != nil {
 		return nil, fmt.Errorf("could not create voconed data dir: %w", err)
+	}
+	_, dsn, err := StartPostgresContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := pgstore.Migrate(ctx, dsn); err != nil {
+		return nil, fmt.Errorf("could not migrate the indexer database: %w", err)
 	}
 
 	keymng := &ethereum.SignKeys{}
 	if err := keymng.AddHexKey(VoconedFoundedPrivKey); err != nil {
 		return nil, fmt.Errorf("could not load voconed key: %w", err)
 	}
-
-	// IPFS is disabled: it binds fixed ports (colliding with a local daemon or parallel
-	// test binaries) and the SaaS never uses the chain's IPFS-backed census — it runs an
-	// off-chain (CSP) census. We therefore also enable only the API handlers the SaaS uses
-	// (see enableVoconeAPI); census/SIK need the IPFS census DB and are skipped.
-	vc, err := vocone.NewVocone(dataDir, keymng, true, "", nil)
+	vc, err := vocone.NewVoconeWith(dataDir, keymng, vocone.Options{IndexerDSN: dsn})
 	if err != nil {
 		return nil, fmt.Errorf("could not create vocone: %w", err)
 	}
-	vc.App.SetChainID("test-vocone")
 	vc.App.SetBlockTimeTarget(time.Second)
+
+	appState := vocone.DefaultGenesisAppState(0)
+	appState.Accounts = append(appState.Accounts, genesis.Account{
+		Address: common.HexToAddress(VoconedFundedAccount).Bytes(),
+		Balance: VoconedFunds,
+	})
+	if err := vc.InitChain("test-vocone", appState); err != nil {
+		return nil, fmt.Errorf("could not init the chain: %w", err)
+	}
+	// genesis costs are per tx type, so set the flat cost on every type like voconed --setTxCosts
+	if err := vc.SetBulkTxCosts(VoconedTxCosts); err != nil {
+		return nil, fmt.Errorf("could not set tx costs: %w", err)
+	}
+	// the price calculator InitChain built read the genesis NEW_PROCESS cost
+	if err := vc.SetElectionPrice(); err != nil {
+		return nil, fmt.Errorf("could not set election price: %w", err)
+	}
 
 	go func() {
 		if err := vc.Start(ctx); err != nil && ctx.Err() == nil {
@@ -95,15 +110,15 @@ func startVoconed(ctx context.Context) (*Voconed, error) {
 	}()
 
 	// freePort only reserves a port momentarily, so another process could grab it before the API
-	// binds. Retry with a fresh port on a bind collision (enableVoconeAPI builds a new router each
-	// call, so a retry is clean) to avoid a flaky TOCTOU startup failure.
+	// binds. Retry with a fresh port on a bind collision (EnableAPI builds a new router each call,
+	// so a retry is clean) to avoid a flaky TOCTOU startup failure.
 	var port int
 	for range 10 {
 		port, err = freePort()
 		if err != nil {
 			return nil, err
 		}
-		if err = enableVoconeAPI(vc, "127.0.0.1", port, VoconedURLPath); err == nil {
+		if _, err = vc.EnableAPI("127.0.0.1", port, VoconedURLPath); err == nil {
 			break
 		}
 	}
@@ -112,45 +127,10 @@ func startVoconed(ctx context.Context) (*Voconed, error) {
 	}
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d%s", port, VoconedURLPath)
 
-	// wait until the chain has produced its first block before touching state
 	if err := waitForVocone(endpoint); err != nil {
 		return nil, err
 	}
-
-	if err := vc.SetBulkTxCosts(VoconedTxCosts, true); err != nil {
-		return nil, fmt.Errorf("could not set tx costs: %w", err)
-	}
-	if err := vc.SetElectionPrice(); err != nil {
-		return nil, fmt.Errorf("could not set election price: %w", err)
-	}
-	if err := vc.CreateAccount(common.HexToAddress(VoconedFundedAccount), &state.Account{
-		Account: models.Account{Balance: VoconedFunds},
-	}); err != nil {
-		return nil, fmt.Errorf("could not fund voconed account: %w", err)
-	}
 	return &Voconed{Vocone: vc, Endpoint: endpoint}, nil
-}
-
-// enableVoconeAPI serves the Vocone API on host:port/urlPath with only the handlers the
-// SaaS uses. It mirrors vocone.EnableAPI but omits the census and SIK handlers, which
-// require the IPFS-backed census DB that is intentionally not initialized here.
-func enableVoconeAPI(vc *vocone.Vocone, host string, port int, urlPath string) error {
-	vc.Router = new(httprouter.HTTProuter)
-	if err := vc.Router.Init(host, port); err != nil {
-		return err
-	}
-	uAPI, err := api.NewAPI(vc.Router, urlPath, vc.Config.DataDir, db.TypePebble)
-	if err != nil {
-		return err
-	}
-	uAPI.Attach(vc.App, vc.Stats, vc.Indexer, vc.Storage, vc.CensusDB)
-	return uAPI.EnableHandlers(
-		api.ElectionHandler,
-		api.VoteHandler,
-		api.ChainHandler,
-		api.WalletHandler,
-		api.AccountHandler,
-	)
 }
 
 // freePort returns an available local TCP port.

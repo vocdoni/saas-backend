@@ -10,9 +10,9 @@ import (
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/migrations"
 	"github.com/vocdoni/saas-backend/test"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.vocdoni.io/dvote/log"
 )
 
 // migrationByVersion returns the registered migration for the given version, so a test can drive

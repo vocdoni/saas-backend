@@ -12,8 +12,8 @@ import (
 	"github.com/vocdoni/saas-backend/csp/handlers"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/crypto/ethereum"
 )
 
 // TestValidateProcessCensus exercises POST /processes/census/validation over the whole org, an

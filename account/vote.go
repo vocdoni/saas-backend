@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
+	"net/http"
 	"strings"
 	"time"
+
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
 )
 
 // Retry knobs of SubmitVote. Package vars rather than constants so tests can shorten them.
@@ -27,51 +29,27 @@ var (
 )
 
 const (
-	// apiErrorPrefix starts every error dvote's SendTx returns for a non-200 answer
-	// ("API error: <status> (<body>)"); a transport failure has no such prefix.
-	apiErrorPrefix = "API error: "
-	// txInCacheMsg is cometbft's mempool.ErrTxInCache, which the node returns (HTTP 500) for a
-	// tx it already holds: an earlier send of the same bytes was accepted.
+	// txInCacheMsg is cometbft's mempool.ErrTxInCache, which a cometbft-based node answers (HTTP
+	// 500) for a tx it already holds: an earlier send of the same bytes was accepted. The pinned
+	// sequencer never answers it; the match stays for the batch path and for older nodes.
 	txInCacheMsg = "already exists in cache"
-	// mempoolFullMsg is what dvote's Request returns once its own 503 ("mempool is full")
-	// retries run out: it closes the last 503 body and then reads it (apiclient/client.go:210-232),
-	// so a persistent 503 never surfaces as "API error: 503".
-	mempoolFullMsg = "read on closed response body"
+	// serviceUnavailableMsg starts the error apiclient's Request returns once its own 503
+	// ("mempool is full") retries run out. The client exposes no type or status for it.
+	serviceUnavailableMsg = "service unavailable after "
 )
 
-// sendTxStatus returns the HTTP status of an error returned by dvote's SendTx, or 0 when the
-// request never got an HTTP answer (connection reset, client timeout...). The string is all dvote
-// exposes.
-func sendTxStatus(err error) int {
-	rest, ok := strings.CutPrefix(err.Error(), apiErrorPrefix)
-	if !ok {
-		return 0
-	}
-	code, _, _ := strings.Cut(rest, " ")
-	status, convErr := strconv.Atoi(code)
-	if convErr != nil {
-		return 0
-	}
-	return status
-}
-
 // transientSendErr reports whether a SendTx error may be gone on a resend: a transport error, or
-// a 502/504 that only a proxy in front of the node answers. A 503 is definitive here: dvote has
-// already retried it, waiting a block each time.
+// a 502/504 that only a proxy in front of the node answers. A 503 is definitive here: the client
+// has already retried it.
 func transientSendErr(err error) bool {
-	if strings.Contains(err.Error(), mempoolFullMsg) {
-		return false
+	if apiErr, ok := errors.AsType[*apiclient.APIError](err); ok {
+		return apiErr.Status == http.StatusBadGateway || apiErr.Status == http.StatusGatewayTimeout
 	}
-	switch sendTxStatus(err) {
-	case 0, 502, 504:
-		return true
-	default:
-		return false
-	}
+	return !strings.HasPrefix(err.Error(), serviceUnavailableMsg)
 }
 
 // sendNeverLeft reports whether a SendTx error proves the tx never reached the node: the
-// connection could not even be opened (refused, unreachable, DNS). dvote returns the HTTP client's
+// connection could not even be opened (refused, unreachable, DNS). apiclient returns the HTTP client's
 // error as is, so the dial failure is still in the chain. Any other transport error may have hit
 // after the request was written, so the node may hold the tx.
 func sendNeverLeft(err error) bool {

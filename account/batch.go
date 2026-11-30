@@ -8,8 +8,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/internal"
-	dvoteapi "go.vocdoni.io/dvote/api"
-	dvotetypes "go.vocdoni.io/dvote/types"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
+	dvotetypes "github.com/vocdoni/vocdoni-sequencer/types"
 )
 
 // BatchItemStatus is the submission outcome of a single transaction in a batch.
@@ -32,8 +32,8 @@ type BatchItemResult struct {
 	UpstreamID internal.HexBytes
 	Hash       internal.HexBytes
 	Err        string
-	// InCache marks a failed item the node refused because it already holds the same tx bytes
-	// (cometbft's mempool.ErrTxInCache): those bytes may still be mined.
+	// InCache marks a failed item a cometbft-based node refused because it already holds the same
+	// tx bytes (mempool.ErrTxInCache): those bytes may still be mined. See txInCacheMsg.
 	InCache bool
 }
 

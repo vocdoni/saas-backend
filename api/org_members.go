@@ -12,8 +12,8 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/notifications/mailtemplates"
-	"go.vocdoni.io/dvote/log"
-	"go.vocdoni.io/dvote/util"
+	"github.com/vocdoni/vocdoni-sequencer/log"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 )
 
 // MembersImportCompletionData represents the data structure for members import completion email template

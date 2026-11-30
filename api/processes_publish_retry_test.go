@@ -14,8 +14,8 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/util"
 )
 
 // injectPublishFaults makes every publish attempt run fail(attempt) first (attempts count from 1)

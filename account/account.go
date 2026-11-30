@@ -7,11 +7,11 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/internal"
-	"go.vocdoni.io/dvote/apiclient"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/log"
-	"go.vocdoni.io/dvote/vochain"
-	"go.vocdoni.io/dvote/vochain/state/electionprice"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/log"
+	"github.com/vocdoni/vocdoni-sequencer/vochain"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/state/electionprice"
 	"go.vocdoni.io/proto/build/go/models"
 )
 

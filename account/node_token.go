@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/google/uuid"
-	"go.vocdoni.io/dvote/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
 )
 
 // nodeToken is the Bearer token saas-backend presents to the node. voconed lists it in

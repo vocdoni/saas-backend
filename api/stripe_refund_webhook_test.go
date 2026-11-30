@@ -15,8 +15,8 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/pricing"
 	"github.com/vocdoni/saas-backend/stripe"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/util"
 )
 
 // refundObject is the wire shape of a refund inside a webhook event.

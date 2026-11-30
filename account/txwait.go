@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"time"
 
-	"go.vocdoni.io/dvote/apiclient"
-	"go.vocdoni.io/dvote/log"
-	dvotetypes "go.vocdoni.io/dvote/types"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/log"
+	dvotetypes "github.com/vocdoni/vocdoni-sequencer/types"
 )
 
 // TxPollInterval is how often waitTxMined asks the chain whether a transaction is in a block, and

@@ -13,8 +13,8 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"github.com/xlzd/gotp"
-	"go.vocdoni.io/dvote/log"
 )
 
 // AuthToken method generates a new authentication token for a user,

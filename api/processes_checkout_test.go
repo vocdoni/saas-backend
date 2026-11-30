@@ -17,8 +17,8 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
 	"github.com/vocdoni/saas-backend/stripe"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/util"
 )
 
 // fakePaymentGW implements paymentGateway in memory: sessions are created open and can

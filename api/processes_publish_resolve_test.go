@@ -11,8 +11,8 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	dvoteapi "go.vocdoni.io/dvote/api"
 )
 
 // fakePublishChain is a scripted chain for resolvePublishTxs: the account nonce, the chain

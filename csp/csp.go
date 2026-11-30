@@ -15,7 +15,7 @@ import (
 	"github.com/vocdoni/saas-backend/internal"
 	saasNotifications "github.com/vocdoni/saas-backend/notifications" //revive:disable:import-alias-naming
 
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // MaxChallengeAttempts is the maximum number of challenge-code verification

@@ -14,8 +14,8 @@ import (
 	"time"
 
 	qt "github.com/frankban/quicktest"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
 )
 
 // sendAnswer scripts one answer of the fake node to POST /chain/transactions.
@@ -36,12 +36,9 @@ func answerStatus(code int, body string) sendAnswer {
 
 // fakeVoteNode is a scripted Vochain API: the i-th send gets sends[i] (the last answer repeats),
 // the tx reference of txHash is found from poll minedOnPoll on (0: never), and the vote of
-// nullifier exists when voteOnChain. Once serveInfo is set, /chain/info reports a height that
-// grows on every call, so dvote's wait for the next block after a 503 returns at once.
+// nullifier exists when voteOnChain.
 type fakeVoteNode struct {
 	mu          sync.Mutex
-	serveInfo   bool
-	height      uint32
 	sends       []sendAnswer
 	txHash      string
 	minedOnPoll int
@@ -88,10 +85,6 @@ func (f *fakeVoteNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(&api.Vote{BlockHeight: 7, TxHash: txHash})
-	case r.URL.Path == "/chain/info" && f.serveInfo:
-		f.height++
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&api.ChainInfo{Height: f.height})
 	default: // including the /chain/info probe apiclient.New makes
 		http.Error(w, "not found", http.StatusNotFound)
 	}
@@ -126,9 +119,6 @@ func newFakeVoteNode(c *qt.C, node *fakeVoteNode) *Account {
 	// the trailing slash matters: see TestVoteByNullifier
 	client, err := apiclient.New(srv.URL + "/")
 	c.Assert(err, qt.IsNil)
-	node.mu.Lock()
-	node.serveInfo = true
-	node.mu.Unlock()
 	return &Account{client: client}
 }
 
@@ -258,17 +248,19 @@ func TestSubmitVoteInCacheIsAccepted(t *testing.T) {
 	c.Assert(lookups, qt.Equals, 0)
 }
 
-// AC3c: a 503 has already been retried by dvote's client (apiclient.DefaultRetries sends, one
-// block apart); the outer loop does not add more, and the failure goes to the nullifier lookup.
+// AC3c: a 503 has already been retried by the client; the outer loop does not add more sends, and
+// the failure goes to the nullifier lookup. One client retry skips its back-off of seconds.
 func TestSubmitVoteServiceUnavailableNotRetried(t *testing.T) {
 	c := qt.New(t)
 	node := &fakeVoteNode{sends: []sendAnswer{answerStatus(503, "mempool is full")}}
 	a := newFakeVoteNode(c, node)
+	const clientRetries = 1
+	a.client.SetRetries(clientRetries)
 
 	_, err := a.SubmitVote(context.Background(), testVoteTx, testVoteNullifier)
-	c.Assert(err, qt.ErrorMatches, `could not submit vote tx: .*read on closed response body`)
+	c.Assert(err, qt.ErrorMatches, `could not submit vote tx: service unavailable after 1 retries`)
 	sends, polls, lookups := node.counts()
-	c.Assert(sends, qt.Equals, apiclient.DefaultRetries)
+	c.Assert(sends, qt.Equals, clientRetries)
 	c.Assert(polls, qt.Equals, 0, qt.Commentf("a full mempool did not take the tx"))
 	c.Assert(lookups, qt.Equals, 1)
 }
@@ -307,15 +299,21 @@ func TestSendNeverLeft(t *testing.T) {
 	c.Assert(sendNeverLeft(fmt.Errorf("API error: 502 ()")), qt.IsFalse)
 }
 
-// sendTxStatus parses the status out of dvote's error string, and only out of it.
-func TestSendTxStatus(t *testing.T) {
+// Only a transport error or a proxy's 502/504 is worth a resend; the error text of a non-200
+// answer is never parsed.
+func TestTransientSendErr(t *testing.T) {
 	c := qt.New(t)
-	for msg, want := range map[string]int{
-		"API error: 502 ()":                           502,
-		"API error: 500 (tx already exists in cache)": 500,
-		`Post "http://node/chain/transactions": EOF`:  0,
-		"API error: notanumber":                       0,
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{&apiclient.APIError{Status: http.StatusBadGateway}, true},
+		{fmt.Errorf("wrapped: %w", &apiclient.APIError{Status: http.StatusGatewayTimeout}), true},
+		{&apiclient.APIError{Status: http.StatusInternalServerError, Body: "API error: 502"}, false},
+		{&apiclient.APIError{Status: http.StatusServiceUnavailable}, false},
+		{fmt.Errorf("service unavailable after 3 retries"), false},
+		{fmt.Errorf(`Post "http://node/chain/transactions": EOF`), true},
 	} {
-		c.Assert(sendTxStatus(fmt.Errorf("%s", msg)), qt.Equals, want, qt.Commentf("%q", msg))
+		c.Assert(transientSendErr(tc.err), qt.Equals, tc.want, qt.Commentf("%v", tc.err))
 	}
 }

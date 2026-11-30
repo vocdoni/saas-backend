@@ -35,10 +35,10 @@ import (
 	"github.com/vocdoni/saas-backend/objectstorage"
 	"github.com/vocdoni/saas-backend/subscriptions"
 	"github.com/vocdoni/saas-backend/test"
-	dvoteapi "go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/log"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.vocdoni.io/proto/build/go/models"
 	"google.golang.org/protobuf/proto"
 )
@@ -173,7 +173,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	defer testDB.Close()
-	// start an in-process voconed chain (built from the pinned dvote dep, so it always
+	// start an in-process voconed chain (built from the pinned vocdoni-sequencer dep, so it always
 	// includes the batch-transaction endpoint the /processes publish path relies on)
 	voconed, err := test.SharedVoconed()
 	if err != nil {
@@ -624,13 +624,22 @@ func testCSPSign(t *testing.T, pid string, authToken, processID, payload interna
 	return signResp.Signature
 }
 
+// electionVoteCount reads voteCount from GET /elections/{id}; the node serves no /votes/count.
+func electionVoteCount(cli *apiclient.HTTPclient, electionID []byte) (uint64, error) {
+	election, err := cli.Election(electionID)
+	if err != nil {
+		return 0, err
+	}
+	return election.VoteCount, nil
+}
+
 func testAuthenthicateAndVote(t *testing.T, vocdoniClient *apiclient.HTTPclient,
 	pid string, processID internal.HexBytes, expectedWeight string, authRequest *handlers.AuthRequest,
 ) {
 	t.Helper()
 	c := qt.New(t)
 
-	votesBefore, err := vocdoniClient.ElectionVoteCount(processID.Bytes())
+	votesBefore, err := electionVoteCount(vocdoniClient, processID.Bytes())
 	c.Assert(err, qt.IsNil)
 
 	// Create the voting address for the first user
@@ -662,12 +671,12 @@ func testAuthenthicateAndVote(t *testing.T, vocdoniClient *apiclient.HTTPclient,
 	proof := testGenerateVoteProof(processID, user1Addr, signature, weight)
 
 	// Cast a vote
-	votePackage := []byte("[\"1\"]") // Vote for option 1
+	votePackage := []byte(`{"votes":[1]}`) // Vote for option 1
 	nullifier := testCastVote(t, vocdoniClient, &user1, processID, proof, votePackage)
 	t.Logf("Vote cast successfully with nullifier: %x", nullifier)
 
 	// Verify the vote was counted
-	votesAfter, err := vocdoniClient.ElectionVoteCount(processID.Bytes())
+	votesAfter, err := electionVoteCount(vocdoniClient, processID.Bytes())
 	c.Assert(err, qt.IsNil)
 	c.Assert(votesAfter, qt.Equals, votesBefore+1, qt.Commentf("expected 1 more vote, got %d", votesAfter))
 }
