@@ -61,8 +61,9 @@ func (l *orgTxLock) Unlock() {
 //
 // Waiters are served in arrival order, except that a deadline waiter (lockCtx) goes ahead of the
 // queued status changes (enqueueStatusChange), so a pile of them cannot push a publish or end date
-// change past its deadline. It still waits behind the holder and every earlier plain or deadline
-// waiter, and gives up after orgTxLockTimeout: a worker holds the lock through tx mining (minutes).
+// change past its deadline. It still waits behind the holder and every plain or deadline waiter
+// already queued, even one sitting behind a status change, and gives up after orgTxLockTimeout: a
+// worker holds the lock through tx mining (minutes).
 type orgTxMutex struct {
 	mu    sync.Mutex
 	locks map[common.Address]*orgTxLockState
@@ -88,7 +89,7 @@ type orgTxWaiterKind uint8
 const (
 	// waiterPlain (lock) joins at the end of the line.
 	waiterPlain orgTxWaiterKind = iota + 1
-	// waiterDeadline (lockCtx, lockOrBusy) joins just before the first queued status change.
+	// waiterDeadline (lockCtx, lockOrBusy) joins after the last non-status-change waiter.
 	waiterDeadline
 	// waiterStatusChange (enqueueStatusChange) joins at the end of the line.
 	waiterStatusChange
@@ -127,9 +128,12 @@ func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaite
 	}
 	at := len(q.waiters)
 	if kind == waiterDeadline {
-		// before the first status change only, so plain and earlier deadline waiters keep their turn
-		if i := slices.IndexFunc(q.waiters, func(x *orgTxWaiter) bool { return x.kind == waiterStatusChange }); i >= 0 {
-			at = i
+		// right after the last plain or deadline waiter (at the front if none): it overtakes status changes only
+		at = 0
+		for i, x := range q.waiters {
+			if x.kind != waiterStatusChange {
+				at = i + 1
+			}
 		}
 	}
 	q.waiters = slices.Insert(q.waiters, at, w)

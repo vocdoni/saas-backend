@@ -114,29 +114,37 @@ func (a *API) apiKeyActingUser(key *db.APIKey) *db.User {
 	if err != nil || !user.Verified {
 		return nil
 	}
-	// split the user's memberships into the key's own org (kept as-is) and candidates that are
-	// only kept when they are organizations managed by the key's org
-	var kept []db.OrganizationUser
-	var candidates []common.Address
-	for _, orgUser := range user.Organizations {
-		if orgUser.Address == key.OrgAddress {
-			kept = append(kept, orgUser)
-			continue
-		}
-		candidates = append(candidates, orgUser.Address)
-	}
-	if len(candidates) > 0 {
-		managed, err := a.db.OrgAddressesManagedBy(key.OrgAddress, candidates)
+	var managed []common.Address
+	if candidates := keyOrgCandidates(key, user); len(candidates) > 0 {
+		managed, err = a.db.OrgAddressesManagedBy(key.OrgAddress, candidates)
 		if err != nil {
 			// fail closed: an authorization boundary that cannot be checked is not crossed
 			log.Warnw("could not resolve organizations managed by the api key org",
 				"org", key.OrgAddress, "error", err)
 			managed = nil
 		}
-		for _, orgUser := range user.Organizations {
-			if orgUser.Address != key.OrgAddress && slices.Contains(managed, orgUser.Address) {
-				kept = append(kept, orgUser)
-			}
+	}
+	return confineUserToKey(key, user, managed)
+}
+
+// keyOrgCandidates lists the user's organizations other than the key's own, the ones that are
+// only kept when the key's org manages them.
+func keyOrgCandidates(key *db.APIKey, user *db.User) []common.Address {
+	var candidates []common.Address
+	for _, orgUser := range user.Organizations {
+		if orgUser.Address != key.OrgAddress {
+			candidates = append(candidates, orgUser.Address)
+		}
+	}
+	return candidates
+}
+
+// confineUserToKey copies user with the memberships of the key's own org and of managed only.
+func confineUserToKey(key *db.APIKey, user *db.User, managed []common.Address) *db.User {
+	var kept []db.OrganizationUser
+	for _, orgUser := range user.Organizations {
+		if orgUser.Address == key.OrgAddress || slices.Contains(managed, orgUser.Address) {
+			kept = append(kept, orgUser)
 		}
 	}
 	scoped := *user

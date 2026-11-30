@@ -6823,6 +6823,8 @@ paths:
         A request whose targets already have the status completes at once only when no other change of the
         process is pending; otherwise it queues behind them (at most one such extra per process, another
         answers 503 50303). Publishes and end date changes of the organization sent meanwhile go ahead of it.
+        The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
+        (after a short retry).
       parameters:
       - description: Process ID
         in: path
@@ -6872,6 +6874,8 @@ paths:
         A request whose targets already have the status completes at once only when no other change of the
         process is pending; otherwise it queues behind them (at most one such extra per process, another
         answers 503 50303). Publishes and end date changes of the organization sent meanwhile go ahead of it.
+        The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
+        (after a short retry).
       parameters:
       - description: Process ID
         in: path

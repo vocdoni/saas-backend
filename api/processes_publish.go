@@ -1307,6 +1307,8 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Description	A request whose targets already have the status completes at once only when no other change of the
 //	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
 //	@Description	answers 503 50303). Publishes and end date changes of the organization sent meanwhile go ahead of it.
+//	@Description	The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
+//	@Description	(after a short retry).
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1351,6 +1353,8 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Description	A request whose targets already have the status completes at once only when no other change of the
 //	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
 //	@Description	answers 503 50303). Publishes and end date changes of the organization sent meanwhile go ahead of it.
+//	@Description	The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
+//	@Description	(after a short retry).
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1509,6 +1513,8 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
+	// shortcut: no-ops are judged on the stored status, which a failed write in submitStatusChange leaves
+	// behind until the status syncer reconciles it; in that window a no-op completes without a tx.
 	idle := len(toSubmit) == 0 && a.statusChangeSlots.pending(vp.ID) == 0
 	if idle {
 		// a change frees its slot only after writing its statuses, so once pending() is 0 no
@@ -1578,6 +1584,7 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		waiter:          waiter,
 		release:         release,
 		backoff:         statusChangeEnqueueBackoff,
+		retries:         statusChangeEnqueueRetries,
 	})
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
 }
@@ -1718,14 +1725,14 @@ var (
 )
 
 // retryEnqueue calls enqueue until it reports true, retrying after backoff doubled each time up to
-// statusChangeEnqueueRetries times, and reports whether it succeeded. The caller keeps the org tx
+// retries times, and reports whether it succeeded. The caller keeps the org tx
 // lock and its job held meanwhile, so no later change overtakes it and the job is not swept.
-func retryEnqueue(backoff time.Duration, enqueue func() bool) bool {
+func retryEnqueue(retries int, backoff time.Duration, enqueue func() bool) bool {
 	for retry := 0; ; retry++ {
 		if enqueue() {
 			return true
 		}
-		if retry == statusChangeEnqueueRetries {
+		if retry == retries {
 			return false
 		}
 		time.Sleep(backoff << retry)
@@ -1743,6 +1750,7 @@ type queuedStatusChange struct {
 	waiter    *orgTxWaiter
 	release   func()        // frees the process and organization slots; once-only
 	backoff   time.Duration // statusChangeEnqueueBackoff when queued, so tests can change it race-free
+	retries   int           // statusChangeEnqueueRetries when queued, for the same reason
 }
 
 // runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
@@ -1864,7 +1872,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		}
 		return result, nil
 	}
-	if !retryEnqueue(sc.backoff, func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
+	if !retryEnqueue(sc.retries, sc.backoff, func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
 		for _, i := range toSubmit {
 			entries[i].Status = db.JobStatusFailed
 			entries[i].Error = "tx queue full"
@@ -1898,11 +1906,18 @@ func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
 			if !slices.Contains(key.Scopes, ScopeVotingWrite) {
 				return statusChangeUnauthorized
 			}
-			// apiKeyActingUser answers nil for any lookup error: look the owner up first so a
+			// apiKeyActingUser drops a lookup error: resolve the owner and managed orgs here so a
 			// transient failure is not reported as a lost right
-			if _, err = a.db.UserByEmail(key.CreatedBy); err == nil {
-				if user = a.apiKeyActingUser(key); user == nil {
+			if user, err = a.db.UserByEmail(key.CreatedBy); err == nil {
+				if !user.Verified {
 					return statusChangeUnauthorized
+				}
+				var managed []common.Address
+				if candidates := keyOrgCandidates(key, user); len(candidates) > 0 {
+					managed, err = a.db.OrgAddressesManagedBy(key.OrgAddress, candidates)
+				}
+				if err == nil {
+					user = confineUserToKey(key, user, managed)
 				}
 			}
 		}
@@ -1945,6 +1960,8 @@ func (a *API) submitStatusChange(
 	if _, err := a.account.SubmitSignedTx(stx); err != nil {
 		return err
 	}
+	// shortcut: a failed write leaves the stored status behind until the status syncer reconciles it,
+	// and a no-op judged on it in that window completes without a tx.
 	if err := a.db.SetQuestionStatus(q.ID, statusStr); err != nil {
 		log.Warnw("could not persist question status", "error", err)
 	}

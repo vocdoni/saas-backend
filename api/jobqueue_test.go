@@ -351,7 +351,7 @@ func TestOrgTxWaiterAbandoned(t *testing.T) {
 }
 
 // TestOrgTxMutexPriority pins that deadline waiters (lockCtx) go ahead of queued status changes
-// only: never ahead of an earlier plain or deadline waiter, and one timing out leaves the line intact.
+// only: never ahead of a plain or deadline waiter already queued, and one timing out leaves the line intact.
 func TestOrgTxMutexPriority(t *testing.T) {
 	c := qt.New(t)
 	locks := newOrgTxMutex()
@@ -364,6 +364,35 @@ func TestOrgTxMutexPriority(t *testing.T) {
 	late := locks.enqueue(addr)
 	want := []*orgTxWaiter{plain, d1, d2, s1, s2, late}
 	c.Assert(slices.Equal(locks.queue(addr).waiters, want), qt.IsTrue)
+
+	// a deadline waiter goes after the last plain or deadline waiter, even one behind a status change
+	for _, tc := range []struct {
+		name  string
+		kinds []orgTxWaiterKind
+		want  []int // indexes into the waiters, the new deadline waiter being -1
+	}{
+		{"status changes only", []orgTxWaiterKind{waiterStatusChange, waiterStatusChange}, []int{-1, 0, 1}},
+		{"plain then status change", []orgTxWaiterKind{waiterPlain, waiterStatusChange}, []int{0, -1, 1}},
+		{"plain behind a status change", []orgTxWaiterKind{waiterStatusChange, waiterPlain, waiterStatusChange}, []int{0, 1, -1, 2}},
+	} {
+		l := newOrgTxMutex()
+		a := common.Address{0xee}
+		l.lock(a)
+		var ws []*orgTxWaiter
+		for _, k := range tc.kinds {
+			ws = append(ws, l.join(a, k))
+		}
+		d := l.join(a, waiterDeadline)
+		var exp []*orgTxWaiter
+		for _, i := range tc.want {
+			if i < 0 {
+				exp = append(exp, d)
+			} else {
+				exp = append(exp, ws[i])
+			}
+		}
+		c.Assert(slices.Equal(l.queue(a).waiters, exp), qt.IsTrue, qt.Commentf(tc.name))
+	}
 
 	// a deadline waiter that times out is removed and the rest keep their order
 	_, err := locks.join(addr, waiterDeadline).waitCtx(context.Background(), 10*time.Millisecond)

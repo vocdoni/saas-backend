@@ -99,7 +99,7 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
   read the same account nonce. The lock is handed to the worker and released after submit. Waiters
   are served in arrival order (`enqueue` fixes the place; `tryLock` never overtakes; a waiter that
   gives up leaves the line), except that `lockCtx`/`lockOrBusy` waiters go ahead of queued status
-  changes (never of an earlier `lock` or deadline waiter). So publish and end date wait behind the
+  changes (never of a `lock` or deadline waiter already queued, even one behind a status change). So publish and end date wait behind the
   holder and those earlier waiters, at most `orgTxLockTimeout` (10 s), then 503 50303. A status
   change never does: its job is created and queued (`orgTxLocks.enqueueStatusChange`) before the
   202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most

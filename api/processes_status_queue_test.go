@@ -99,11 +99,11 @@ func TestStatusChangeSlots(t *testing.T) {
 func TestRetryEnqueue(t *testing.T) {
 	c := qt.New(t)
 	calls := 0
-	c.Assert(retryEnqueue(time.Millisecond, func() bool { calls++; return calls == 3 }), qt.IsTrue)
+	c.Assert(retryEnqueue(3, time.Millisecond, func() bool { calls++; return calls == 3 }), qt.IsTrue)
 	c.Assert(calls, qt.Equals, 3)
 
 	calls = 0
-	c.Assert(retryEnqueue(time.Millisecond, func() bool { calls++; return false }), qt.IsFalse)
+	c.Assert(retryEnqueue(3, time.Millisecond, func() bool { calls++; return false }), qt.IsFalse)
 	c.Assert(calls, qt.Equals, statusChangeEnqueueRetries+1)
 }
 
