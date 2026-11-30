@@ -25,15 +25,12 @@ jobs:
           # sequencer-private: the module cache would hold the private source, and fork PR runs can
           # restore it. Back to `${{ runner.environment == 'github-hosted' }}` once it is public.
           cache: false
-      # sequencer-private: read access to the private vocdoni-sequencer module, with GOPRIVATE above.
-      # Fork PRs get no secrets, so they cannot build until the module is published.
+      # sequencer-private: read-only deploy key of the private vocdoni-sequencer module, with GOPRIVATE
+      # above. Fork PRs get no secrets, so they cannot build until the module is published.
       - name: Configure vocdoni-sequencer access
         env:
-          SEQUENCER_READ_TOKEN: ${{ secrets.SEQUENCER_READ_TOKEN }}
-        run: >-
-          git config --global
-          url."https://x-access-token:${SEQUENCER_READ_TOKEN}@github.com/vocdoni/vocdoni-sequencer".insteadOf
-          https://github.com/vocdoni/vocdoni-sequencer
+          DEPLOY_KEY: ${{ secrets.VOCDONI_SEQUENCER_DEPLOY_KEY }}
+        run: ./scripts/sequencer-access.sh
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
@@ -55,15 +52,12 @@ jobs:
           # sequencer-private: the module cache would hold the private source, and fork PR runs can
           # restore it. Back to `${{ runner.environment == 'github-hosted' }}` once it is public.
           cache: false
-      # sequencer-private: read access to the private vocdoni-sequencer module, with GOPRIVATE above.
-      # Fork PRs get no secrets, so they cannot build until the module is published.
+      # sequencer-private: read-only deploy key of the private vocdoni-sequencer module, with GOPRIVATE
+      # above. Fork PRs get no secrets, so they cannot build until the module is published.
       - name: Configure vocdoni-sequencer access
         env:
-          SEQUENCER_READ_TOKEN: ${{ secrets.SEQUENCER_READ_TOKEN }}
-        run: >-
-          git config --global
-          url."https://x-access-token:${SEQUENCER_READ_TOKEN}@github.com/vocdoni/vocdoni-sequencer".insteadOf
-          https://github.com/vocdoni/vocdoni-sequencer
+          DEPLOY_KEY: ${{ secrets.VOCDONI_SEQUENCER_DEPLOY_KEY }}
+        run: ./scripts/sequencer-access.sh
       - name: Tidy go module
         run: |
           go mod tidy
@@ -119,6 +113,11 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # sequencer-private: the deploy key reaches only the go mod download step, as a BuildKit ssh mount
+      - name: Configure vocdoni-sequencer access
+        env:
+          DEPLOY_KEY: ${{ secrets.VOCDONI_SEQUENCER_DEPLOY_KEY }}
+        run: ./scripts/sequencer-access.sh
       - name: Push to ghcr.io
         uses: docker/build-push-action@v7
         with:
@@ -126,9 +125,8 @@ jobs:
           file: ./Dockerfile
           build-args: |
             GOLANG_VERSION=${{ steps.goversion.outputs.version }}
-          # sequencer-private: read token for the private vocdoni-sequencer module
-          secrets: |
-            seq_token=${{ secrets.SEQUENCER_READ_TOKEN }}
+          # sequencer-private: read-only deploy key for the private vocdoni-sequencer module
+          ssh: default=${{ runner.temp }}/vocdoni-sequencer-key
           platforms: linux/amd64
           push: true
           tags: |

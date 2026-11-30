@@ -73,17 +73,14 @@ repository until it is published. Every build needs read access to it:
 - `go` commands: `export GOPRIVATE=github.com/vocdoni/vocdoni-sequencer` and git credentials for
   that repository over HTTPS (a credential helper, e.g. `gh auth setup-git`). With an SSH key, also
   run `git config --global url."ssh://git@github.com/vocdoni/vocdoni-sequencer".insteadOf https://github.com/vocdoni/vocdoni-sequencer`.
-- Docker builds take a read-only token as a BuildKit secret, never as a build argument:
+- Docker builds reach it through your ssh-agent (BuildKit `--ssh`), with a key that can read the
+  repository loaded (`ssh-add`):
 
   ```bash
-  export SEQUENCER_READ_TOKEN=<token with read access to vocdoni/vocdoni-sequencer>
-  docker compose build   # docker-compose.yml passes it as the seq_token secret
-  docker build --secret id=seq_token,env=SEQUENCER_READ_TOKEN \
+  docker compose build   # docker-compose.yml forwards the default agent
+  docker build --ssh default \
     --build-arg GOLANG_VERSION=$(awk '/^go /{print $2}' go.mod) .
   ```
-
-Export the token in your shell. Do not add it to `.env`: compose passes that file to the containers
-(`env_file`), and the dev image copies the whole checkout.
 
 Never run `go get github.com/vocdoni/vocdoni-sequencer@latest` or `go get -u`: the public proxy
 still lists old tags of another module under that path. Pin an exact commit.

@@ -98,12 +98,11 @@ against vocdoni-node through `go.vocdoni.io/dvote v1.10.2-0.20260901150211-33a98
    README and AGENTS.md say `/integration` is disabled until the retarget lands.
 7. **Module access (temporary, until vocdoni-sequencer is public).** CI jobs that build Go
    (`main.yml` lint, tidy, test, docker; `swag.yml`) export
-   `GOPRIVATE=github.com/vocdoni/vocdoni-sequencer` and configure
-   `git config --global url."https://x-access-token:${TOKEN}@github.com/vocdoni/vocdoni-sequencer".insteadOf https://github.com/vocdoni/vocdoni-sequencer`
-   from a read-only, single-repo token stored as `secrets.SEQUENCER_READ_TOKEN` (created by the
-   owner). `Dockerfile` and `dev.dockerfile` take it as a BuildKit secret
-   (`RUN --mount=type=secret,id=seq_token …`), never as an `ARG`/`ENV`; `main.yml` and
-   `docker-compose.yml` pass it (`secrets:`, read from the `SEQUENCER_READ_TOKEN` env/file locally).
+   `GOPRIVATE=github.com/vocdoni/vocdoni-sequencer` and reach the repo over ssh with its read-only
+   deploy key (`secrets.VOCDONI_SEQUENCER_DEPLOY_KEY`), installed by `scripts/sequencer-access.sh`
+   into job-scoped `GIT_CONFIG_*`/`GIT_SSH_COMMAND`. `Dockerfile` and `dev.dockerfile` fetch it over
+   a BuildKit ssh mount (`RUN --mount=type=ssh …`), so no layer holds a key; `main.yml` passes the
+   key file (`ssh: default=…`), `docker-compose.yml` forwards the developer's ssh-agent.
    The README documents the local setup. Every piece is marked so it can be removed in one commit
    once the repo is public. Fork PRs cannot run CI meanwhile; the PR says so.
 8. **Node error classification (`account/vote.go`).** Stop matching dvote's error text. Classify
@@ -163,9 +162,9 @@ against vocdoni-node through `go.vocdoni.io/dvote v1.10.2-0.20260901150211-33a98
 - [ ] AC2: `go list -deps ./cmd/service | grep -c 'wasmer\|rapidsnark'` is 0; `ldd` of the service
   binary lists only `linux-vdso`, `libc`, `ld-linux` and, if present, `libresolv`/`libm`/`libpthread`;
   the package count (expected about 780, from 2006) is reported in the PR.
-- [ ] AC3: `docker build --secret id=seq_token,env=SEQUENCER_READ_TOKEN -f Dockerfile .` and the
+- [ ] AC3: `docker build --ssh default -f Dockerfile .` and the
   same for `dev.dockerfile` succeed, the container starts (`/ping`), and `docker history` of the
-  image shows no token.
+  image shows no key.
 - [ ] AC4: every item of the "Client-side behaviour differences" list and of the byte-identical
   list is confirmed against the pinned commit and ruled on in the ledger.
 - [ ] AC5: unit tests of `account`, `csp/...`, `db`, `errors`, `internal`, `test` pass locally

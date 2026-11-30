@@ -11,8 +11,8 @@ services:
       context: ./
       dockerfile: dev.dockerfile
       target: api
-      secrets:
-        - seq_token # sequencer-private
+      ssh:
+        - default # sequencer-private: your ssh-agent, see the README
     image: saas-backend-api
 
     ports:
@@ -71,8 +71,8 @@ services:
       context: ./
       dockerfile: dev.dockerfile
       target: localsmtp
-      secrets:
-        - seq_token # sequencer-private
+      ssh:
+        - default # sequencer-private: your ssh-agent, see the README
     image: saas-backend-localsmtp
     env_file:
       - .env
@@ -141,11 +141,6 @@ services:
       interval: 3s
       retries: 10
       start_period: 15s
-
-# sequencer-private: read token for the private vocdoni-sequencer module, see the README
-secrets:
-  seq_token:
-    environment: SEQUENCER_READ_TOKEN
 
 volumes:
   mongodb: {}
