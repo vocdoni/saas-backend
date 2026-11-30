@@ -6809,6 +6809,9 @@ paths:
     put:
       consumes:
       - application/json
+      description: |-
+        A change is validated again at its turn: its entries can fail if an earlier queued change
+        moved the question to a terminal status, or if the caller lost the manager or admin role.
       parameters:
       - description: Process ID
         in: path
@@ -6838,8 +6841,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Too many pending status changes for this process (50303), retry
-            after Retry-After
+          description: Too many pending status changes of the process or org (50303),
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6851,6 +6854,9 @@ paths:
     put:
       consumes:
       - application/json
+      description: |-
+        A change is validated again at its turn: its entries can fail if an earlier queued change
+        moved the question to a terminal status, or if the caller lost the manager or admin role.
       parameters:
       - description: Process ID
         in: path
@@ -6875,8 +6881,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Too many pending status changes for this process (50303), retry
-            after Retry-After
+          description: Too many pending status changes of the process or org (50303),
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:

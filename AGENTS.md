@@ -99,8 +99,10 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
   gives up leaves the line). Publish and end date wait at most `orgTxLockTimeout` (10 s), then 503
   50303. A status change never does: its job is created and queued (`orgTxLocks.enqueue`) before the
   202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most
-  `maxPendingStatusChanges` (4) per process are queued or running; one more answers 503 50303. A
-  full tx queue at its turn fails the job (`tx queue full`) instead of answering 503.
+  `maxPendingStatusChanges` (4) per process and `maxPendingOrgStatusChanges` (8) per organization
+  are queued or running (a change that is all no-ops skips the process cap); one more answers 503
+  50303. At its turn it also re-checks the requester's role, and a full tx queue is retried
+  (`retryEnqueue`, 1s/2s/4s) before the job fails (`tx queue full`).
 
 `statussync/` closes the loop in the other direction: an enqueue-driven worker that reconciles a
 published question's stored status against the Vochain, triggered by API status changes and by

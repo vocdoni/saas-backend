@@ -1298,17 +1298,19 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 
 // setVotingProcessQuestionsStatusHandler changes the on-chain status of many questions.
 //
-//	@Summary	Change status of many questions
-//	@Tags		processes
-//	@Accept		json
-//	@Produce	json
-//	@Security	BearerAuth
-//	@Param		processId	path		string								true	"Process ID"
-//	@Param		request		body		apicommon.SetQuestionsStatusRequest	true	"Target status + questions"
-//	@Success	202			{object}	apicommon.EnqueuedResponse
-//	@Failure	400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
-//	@Failure	503			{object}	errors.Error	"Too many pending status changes for this process (50303), retry after Retry-After"
-//	@Router		/processes/{processId}/questions/status [put]
+//	@Summary		Change status of many questions
+//	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
+//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role.
+//	@Tags			processes
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			processId	path		string								true	"Process ID"
+//	@Param			request		body		apicommon.SetQuestionsStatusRequest	true	"Target status + questions"
+//	@Success		202			{object}	apicommon.EnqueuedResponse
+//	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
+//	@Failure		503			{object}	errors.Error	"Too many pending status changes of the process or org (50303), retry after Retry-After"
+//	@Router			/processes/{processId}/questions/status [put]
 func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
 	if !ok {
@@ -1336,18 +1338,20 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 
 // setVotingProcessQuestionStatusHandler changes the on-chain status of one question.
 //
-//	@Summary	Change status of one question
-//	@Tags		processes
-//	@Accept		json
-//	@Produce	json
-//	@Security	BearerAuth
-//	@Param		processId	path		string								true	"Process ID"
-//	@Param		questionId	path		string								true	"Question ID"
-//	@Param		request		body		apicommon.SetProcessStatusRequest	true	"Target status"
-//	@Success	202			{object}	apicommon.EnqueuedResponse
-//	@Failure	400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
-//	@Failure	503			{object}	errors.Error	"Too many pending status changes for this process (50303), retry after Retry-After"
-//	@Router		/processes/{processId}/questions/{questionId}/status [put]
+//	@Summary		Change status of one question
+//	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
+//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role.
+//	@Tags			processes
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			processId	path		string								true	"Process ID"
+//	@Param			questionId	path		string								true	"Question ID"
+//	@Param			request		body		apicommon.SetProcessStatusRequest	true	"Target status"
+//	@Success		202			{object}	apicommon.EnqueuedResponse
+//	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
+//	@Failure		503			{object}	errors.Error	"Too many pending status changes of the process or org (50303), retry after Retry-After"
+//	@Router			/processes/{processId}/questions/{questionId}/status [put]
 func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
 	if !ok {
