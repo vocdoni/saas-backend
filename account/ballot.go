@@ -1,10 +1,13 @@
 package account
 
 import (
+	"cmp"
 	"fmt"
+	"math/big"
 	"slices"
 
 	"github.com/vocdoni/saas-backend/db"
+	"go.vocdoni.io/dvote/vochain/results"
 )
 
 // A question describes its ballot twice: as a named type (singlechoice, multichoice, ranked,
@@ -167,6 +170,43 @@ func OpenChoiceMatcher(qType string, choices []db.Choice) func(votes []int) bool
 	default:
 		return nil
 	}
+}
+
+// CheckVoteValues applies the checks the Vochain runs on a vote package only at tally (dvote
+// results.AddVote), so a relay can refuse a vote the chain would mine and then silently drop.
+// It must never be stricter than AddVote. A weight-based cost (CostFromWeight) is not checked.
+func CheckVoteValues(bp *db.BallotProtocol, votes []int) error {
+	// the tally treats maxCount 0 as results.MaxQuestions
+	if maxCount := cmp.Or(bp.MaxCount, results.MaxQuestions); len(votes) > int(maxCount) {
+		return fmt.Errorf("vote has %d values, the question takes at most %d", len(votes), maxCount)
+	}
+	if bp.UniqueValues {
+		seen := make(map[int]bool, len(votes))
+		for _, v := range votes {
+			if seen[v] {
+				return fmt.Errorf("vote repeats value %d", v)
+			}
+			seen[v] = true
+		}
+	}
+	if bp.MaxValue > 0 {
+		for _, v := range votes {
+			if uint32(v) > bp.MaxValue { // uint32 as in AddVote, so a negative value overflows too
+				return fmt.Errorf("vote value %d exceeds the maximum %d", v, bp.MaxValue)
+			}
+		}
+	}
+	if bp.MaxTotalCost > 0 && !bp.CostFromWeight {
+		cost, maxCost := new(big.Int), new(big.Int).SetUint64(uint64(bp.MaxTotalCost))
+		exp := new(big.Int).SetUint64(uint64(bp.CostExponent))
+		for _, v := range votes {
+			cost.Add(cost, new(big.Int).Exp(new(big.Int).SetUint64(uint64(v)), exp, nil))
+		}
+		if cost.Cmp(maxCost) > 0 {
+			return fmt.Errorf("vote costs %s, the question allows at most %d", cost, bp.MaxTotalCost)
+		}
+	}
+	return nil
 }
 
 // QuestionTypeFromBallotProtocol recognises the named question type, and the canonical TypeSetup

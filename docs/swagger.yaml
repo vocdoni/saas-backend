@@ -7730,9 +7730,13 @@ paths:
         passed in the path. Public endpoint: no authentication is required. The request is
         checked synchronously — the body must decode to a Vote envelope (else 400) for a
         process the backend knows (else 404) — then enqueued for submission on a background
-        worker; the call returns 202 with a job id. The chain's acceptance or rejection of
-        the vote (proof, nullifier, election state) is decided when the worker submits it and
-        reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
+        worker; the call returns 202 with a job id. A plaintext vote package that breaks its
+        question's ballot protocol (too many values, a value over maxValue, repeated values under
+        uniqueValues, a cost over maxTotalCost) is a 400, since the chain would drop it at tally
+        after spending the voter's nullifier; encrypted packages are not checked. The chain's
+        acceptance or rejection of the vote (proof, nullifier, election state) is decided when
+        the worker submits it and reported on the job: poll GET /jobs/{jobId} for the voteID
+        on success, or a failure.
       parameters:
       - description: Signed vote transaction payload
         in: body
@@ -7748,7 +7752,8 @@ paths:
           schema:
             $ref: '#/definitions/apicommon.EnqueuedResponse'
         "400":
-          description: Invalid input data
+          description: Invalid input data, or a vote package that breaks its ballot
+            protocol
           schema:
             $ref: '#/definitions/errors.Error'
         "404":
@@ -7782,7 +7787,11 @@ paths:
         endpoint closes that window. Public endpoint: no authentication is required.
         The whole batch is checked synchronously and is accepted or rejected as a unit —
         every payload must decode to a Vote envelope (else 400) for a process the backend
-        knows (else 404), all of them must belong to the same organization (else 400), and
+        knows (else 404), all of them must belong to the same organization (else 400), every
+        plaintext vote package must fit its question's ballot protocol (else 400: too many
+        values, a value over maxValue, repeated values under uniqueValues, a cost over
+        maxTotalCost; the chain would drop such a vote at tally after spending the voter's
+        nullifier; encrypted packages are not checked), and
         the queue must have room for all of them (else 503). A rejected batch enqueues
         nothing. At most 100 votes per call.
         The call returns 202 with a single job id covering the batch. Poll
@@ -7805,7 +7814,8 @@ paths:
           schema:
             $ref: '#/definitions/apicommon.EnqueuedResponse'
         "400":
-          description: Invalid input data
+          description: Invalid input data, or a vote package that breaks its ballot
+            protocol
           schema:
             $ref: '#/definitions/errors.Error'
         "404":

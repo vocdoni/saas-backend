@@ -28,15 +28,19 @@ import (
 //	@Description	passed in the path. Public endpoint: no authentication is required. The request is
 //	@Description	checked synchronously — the body must decode to a Vote envelope (else 400) for a
 //	@Description	process the backend knows (else 404) — then enqueued for submission on a background
-//	@Description	worker; the call returns 202 with a job id. The chain's acceptance or rejection of
-//	@Description	the vote (proof, nullifier, election state) is decided when the worker submits it and
-//	@Description	reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
+//	@Description	worker; the call returns 202 with a job id. A plaintext vote package that breaks its
+//	@Description	question's ballot protocol (too many values, a value over maxValue, repeated values under
+//	@Description	uniqueValues, a cost over maxTotalCost) is a 400, since the chain would drop it at tally
+//	@Description	after spending the voter's nullifier; encrypted packages are not checked. The chain's
+//	@Description	acceptance or rejection of the vote (proof, nullifier, election state) is decided when
+//	@Description	the worker submits it and reported on the job: poll GET /jobs/{jobId} for the voteID
+//	@Description	on success, or a failure.
 //	@Tags			vote
 //	@Accept			json
 //	@Produce		json
 //	@Param			request	body		apicommon.RelayVoteRequest	true	"Signed vote transaction payload"
 //	@Success		202		{object}	apicommon.EnqueuedResponse	"Job accepted; poll GET /jobs/{jobId}"
-//	@Failure		400		{object}	errors.Error				"Invalid input data"
+//	@Failure		400		{object}	errors.Error				"Invalid input data, or a vote package that breaks its ballot protocol"
 //	@Failure		404		{object}	errors.Error				"Process not found"
 //	@Failure		413		{object}	errors.Error				"Request body too large"
 //	@Failure		500		{object}	errors.Error				"Internal server error"
@@ -121,7 +125,11 @@ const (
 //	@Description	endpoint closes that window. Public endpoint: no authentication is required.
 //	@Description	The whole batch is checked synchronously and is accepted or rejected as a unit —
 //	@Description	every payload must decode to a Vote envelope (else 400) for a process the backend
-//	@Description	knows (else 404), all of them must belong to the same organization (else 400), and
+//	@Description	knows (else 404), all of them must belong to the same organization (else 400), every
+//	@Description	plaintext vote package must fit its question's ballot protocol (else 400: too many
+//	@Description	values, a value over maxValue, repeated values under uniqueValues, a cost over
+//	@Description	maxTotalCost; the chain would drop such a vote at tally after spending the voter's
+//	@Description	nullifier; encrypted packages are not checked), and
 //	@Description	the queue must have room for all of them (else 503). A rejected batch enqueues
 //	@Description	nothing. At most 100 votes per call.
 //	@Description	The call returns 202 with a single job id covering the batch. Poll
@@ -134,7 +142,7 @@ const (
 //	@Produce		json
 //	@Param			request	body		apicommon.RelayVotesRequest	true	"Signed vote transaction payloads"
 //	@Success		202		{object}	apicommon.EnqueuedResponse	"Job accepted; poll GET /jobs/{jobId}"
-//	@Failure		400		{object}	errors.Error				"Invalid input data"
+//	@Failure		400		{object}	errors.Error				"Invalid input data, or a vote package that breaks its ballot protocol"
 //	@Failure		404		{object}	errors.Error				"Process not found"
 //	@Failure		413		{object}	errors.Error				"Request body too large"
 //	@Failure		500		{object}	errors.Error				"Internal server error"
@@ -426,6 +434,9 @@ func (a *API) parseRelayVote(payload internal.HexBytes) (*parsedVote, *errors.Er
 		default:
 			return nil, errors.Ptr(errors.ErrGenericInternalServerError.WithErr(qErr))
 		}
+		if apiErr := checkPlaintextVote(question, vote); apiErr != nil {
+			return nil, apiErr
+		}
 	default:
 		return nil, errors.Ptr(errors.ErrGenericInternalServerError.WithErr(err))
 	}
@@ -438,6 +449,24 @@ func (a *API) parseRelayVote(payload internal.HexBytes) (*parsedVote, *errors.Er
 		nullifier: nullifier,
 		voter:     voter,
 	}, nil
+}
+
+// checkPlaintextVote refuses a plaintext vote package that breaks its question's ballot protocol:
+// the chain only checks the package at tally, dropping a bad vote after spending its nullifier.
+// An encrypted package cannot be read here and is relayed unchecked.
+func checkPlaintextVote(question *db.VotingProcessQuestion, vote *models.VoteEnvelope) *errors.Error {
+	if len(vote.EncryptionKeyIndexes) > 0 || question.BallotProtocol == nil {
+		return nil
+	}
+	// decoded as the tally does, so an undecodable package is one the chain drops as well
+	pkg := &state.VotePackage{}
+	if err := pkg.Decode(vote.VotePackage); err != nil {
+		return errors.Ptr(errors.ErrInvalidData.Withf("could not decode vote package: %v", err))
+	}
+	if err := account.CheckVoteValues(question.BallotProtocol, pkg.Votes); err != nil {
+		return errors.Ptr(errors.ErrInvalidData.WithErr(err))
+	}
+	return nil
 }
 
 // voteNullifier works out the nullifier of an envelope without submitting it, so a vote
