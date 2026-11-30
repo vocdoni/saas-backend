@@ -56,6 +56,8 @@ const (
 //	@Description	fail before sending anything ("...; nothing was changed"), including "no open question left to
 //	@Description	extend" when every question is closed on chain.
 //	@Description	A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
+//	@Description	The organization's transactions are served in order, so this waits at most 10 s behind its queued
+//	@Description	status changes and then answers 503 (50303): retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -67,7 +69,7 @@ const (
 //	@Failure		401			{object}	errors.Error	"User is not admin of the organization"
 //	@Failure		404			{object}	errors.Error	"Process not found"
 //	@Failure		500			{object}	errors.Error	"Internal error or blockchain check failed; no job was created, retry"
-//	@Failure		503			{object}	errors.Error	"Organization transaction in progress (50303), or tx queue full"
+//	@Failure		503			{object}	errors.Error	"Org transactions busy after a 10 s wait (50303), or tx queue full; retry later"
 //	@Router			/processes/{processId}/endDate [put]
 func (a *API) setVotingProcessEndDateHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)

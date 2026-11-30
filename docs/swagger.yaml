@@ -6378,6 +6378,8 @@ paths:
         fail before sending anything ("...; nothing was changed"), including "no open question left to
         extend" when every question is closed on chain.
         A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
+        The organization's transactions are served in order, so this waits at most 10 s behind its queued
+        status changes and then answers 503 (50303): retry after Retry-After.
       parameters:
       - description: Process ID
         in: path
@@ -6416,7 +6418,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Organization transaction in progress (50303), or tx queue full
+          description: Org transactions busy after a 10 s wait (50303), or tx queue
+            full; retry later
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6607,6 +6610,8 @@ paths:
         422 (40176) means the census is above 50 000 voters: quote-only, no self-service price.
         400 (40025) means the census uses certificate authentication (certAuth) while the service
         has it disabled.
+        The organization's transactions are served in order, so this waits at most 10 s behind its queued
+        status changes and then answers 503 (50303): retry after Retry-After.
       parameters:
       - description: Process ID
         in: path
@@ -6659,8 +6664,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Busy (50302 wallet or census growth, 50303 org tx), retry after
-            Retry-After
+          description: Busy (50302 wallet or census growth, 50303 org tx after 10
+            s), retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:

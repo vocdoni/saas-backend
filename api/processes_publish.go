@@ -289,6 +289,8 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Description	422 (40176) means the census is above 50 000 voters: quote-only, no self-service price.
 //	@Description	400 (40025) means the census uses certificate authentication (certAuth) while the service
 //	@Description	has it disabled.
+//	@Description	The organization's transactions are served in order, so this waits at most 10 s behind its queued
+//	@Description	status changes and then answers 503 (50303): retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -303,7 +305,7 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Failure		404			{object}	errors.Error
 //	@Failure		409			{object}	errors.Error	"Publish in progress, out of sync, checkout open, add-on held, org being deleted (40901)"
 //	@Failure		422			{object}	errors.Error	"Census size requires a custom quote"
-//	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org tx), retry after Retry-After"
+//	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org tx after 10 s), retry after Retry-After"
 //	@Router			/processes/{processId}/publish [post]
 func (a *API) publishVotingProcessHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
