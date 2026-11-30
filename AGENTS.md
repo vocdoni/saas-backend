@@ -93,8 +93,14 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
   the whole time — never spend one on work that isn't an on-chain submit.
 - `txTask.record` overrides how the outcome is written. Tasks sharing one job (the envelopes of a
   batch relay) need it, or the first to finish would mark the whole job terminal.
-- `a.orgTxLocks.lock(org)` serializes build→sign→submit per organization so two concurrent requests
-  cannot read the same account nonce. The lock is handed to the worker and released after submit.
+- `a.orgTxLocks` serializes build→sign→submit per organization so two concurrent requests cannot
+  read the same account nonce. The lock is handed to the worker and released after submit. Waiters
+  are served in arrival order (`enqueue` fixes the place; `tryLock` never overtakes; a waiter that
+  gives up leaves the line). Publish and end date wait at most `orgTxLockTimeout` (10 s), then 503
+  50303. A status change never does: its job is created and queued (`orgTxLocks.enqueue`) before the
+  202, and re-validates its targets at its turn (`runQueuedStatusChange`). At most
+  `maxPendingStatusChanges` (4) per process are queued or running; one more answers 503 50303. A
+  full tx queue at its turn fails the job (`tx queue full`) instead of answering 503.
 
 `statussync/` closes the loop in the other direction: an enqueue-driven worker that reconciles a
 published question's stored status against the Vochain, triggered by API status changes and by
