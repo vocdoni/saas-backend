@@ -6820,6 +6820,9 @@ paths:
         A change is validated again at its turn: its entries can fail if an earlier queued change
         moved the question to a terminal status, or if the caller lost the manager or admin role
         or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
+        A request whose targets already have the status completes at once only when no other change of the
+        process is pending; otherwise it queues behind them (at most one such extra per process, another
+        answers 503 50303).
       parameters:
       - description: Process ID
         in: path
@@ -6866,6 +6869,9 @@ paths:
         A change is validated again at its turn: its entries can fail if an earlier queued change
         moved the question to a terminal status, or if the caller lost the manager or admin role
         or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
+        A request whose targets already have the status completes at once only when no other change of the
+        process is pending; otherwise it queues behind them (at most one such extra per process, another
+        answers 503 50303).
       parameters:
       - description: Process ID
         in: path

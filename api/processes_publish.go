@@ -1304,6 +1304,9 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
 //	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
 //	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
+//	@Description	A request whose targets already have the status completes at once only when no other change of the
+//	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
+//	@Description	answers 503 50303).
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1345,6 +1348,9 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
 //	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
 //	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
+//	@Description	A request whose targets already have the status completes at once only when no other change of the
+//	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
+//	@Description	answers 503 50303).
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1762,9 +1768,11 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		}
 		// the lock and the slots are freed before the outcome is written (on every path), so a
 		// slow write cannot keep them
-		if orgLock != nil {
-			orgLock.Unlock()
+		if orgLock == nil {
+			// exited before taking its turn: the queued place is granted sooner or later, so take and free it
+			orgLock = sc.waiter.wait()
 		}
+		orgLock.Unlock()
 		sc.release()
 		if r := recover(); r != nil {
 			log.Errorw(fmt.Errorf("status change %s panicked: %v", sc.jobID, r), "status change panicked")

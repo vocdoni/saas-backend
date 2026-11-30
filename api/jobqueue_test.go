@@ -326,3 +326,25 @@ func TestOrgTxMutexGiveUp(t *testing.T) {
 		free.Unlock()
 	}
 }
+
+// TestOrgTxWaiterAbandoned pins that a waiter whose owner exits before waiting does not strand the
+// lock once the owner takes and frees it, as runQueuedStatusChange's cleanup does.
+func TestOrgTxWaiterAbandoned(t *testing.T) {
+	c := qt.New(t)
+	locks := newOrgTxMutex()
+	addr := common.Address{0xee}
+
+	held := locks.lock(addr)
+	abandoned := locks.enqueue(addr)
+	done := make(chan struct{})
+	go func() {
+		abandoned.wait().Unlock()
+		close(done)
+	}()
+	awaitQueuedWaiters(t, locks, addr, 1)
+	held.Unlock()
+	<-done
+	l, ok := locks.tryLock(addr)
+	c.Assert(ok, qt.IsTrue)
+	l.Unlock()
+}
