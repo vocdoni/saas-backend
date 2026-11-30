@@ -84,9 +84,9 @@ validate/authorize the **whole** batch before doing anything, then act.
 Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and the caller polls
 `GET /jobs/{jobId}`. The machinery is `api/jobqueue.go`:
 
-- `a.enqueueTx(txTask{...})` / `a.enqueueTxBatch(tasks)` push onto a buffered `txQueue`: the
-  organization queue (128 slots, 8 workers) or the vote relay one (384 slots, 128 workers).
-  `enqueueTxBatch` takes all the slots or none; a full queue is a 503 — except for a status
+- `a.enqueueTx(txTask{...})` pushes onto the organization `txQueue` (128 slots, 8 workers);
+  `a.enqueueRelayTxBatch(tasks)` onto the vote relay one (384 slots, 128 workers), taking all the
+  slots or none. A full queue is a 503 — except for a status
   change, whose job fails with `tx queue full` (see below), and a voting-process publish, which
   treats it as a transient failure: the job stays `pending` and `publishWorker.finish` re-enqueues
   with backoff (`publishRetryAttempts`), crediting the payer's wallet back if the retries run out
