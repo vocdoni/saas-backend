@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -194,6 +196,11 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	job = run(full(), questions, models.ProcessStatus_PAUSED)
 	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
 	c.Assert(job.Errors, qt.DeepEquals, []string{"tx queue full"})
+	c.Assert(job.Result.Questions, qt.HasLen, 2)
+	for _, entry := range job.Result.Questions {
+		c.Assert(entry.Status, qt.Equals, db.JobStatusFailed)
+		c.Assert(entry.Error, qt.Equals, "tx queue full")
+	}
 
 	// a submitted job (rejected by the chain: the election ids are fake) is recorded through the
 	// task, and only then is its slot free
@@ -383,4 +390,80 @@ func TestStatusChangeOrgCap(t *testing.T) {
 		c.Assert(testAPI.statusChangeSlots.inUse[pid], qt.Equals, 0)
 	}
 	testAPI.statusChangeSlots.mu.Unlock()
+}
+
+// TestStatusChangeNoOpRereadsStatus pins that a change found all no-op with nothing pending reads
+// the stored statuses again before answering it as done: targets read before an earlier change
+// wrote its status and freed its slot must not turn a real change into a completed no-op.
+func TestStatusChangeNoOpRereadsStatus(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statusreread1234")
+	orgAddress := testCreateOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	oid, questions := fakePublishedProcess(t, token, orgAddress, ids)
+	vp, _, err := testDB.ProcessWithQuestions(oid)
+	c.Assert(err, qt.IsNil)
+	requester := requestAndParse[apicommon.UserInfo](t, http.MethodGet, token, nil, usersMeEndpoint).ID
+	backoff := statusChangeEnqueueBackoff
+	statusChangeEnqueueBackoff = time.Millisecond
+	defer func() { statusChangeEnqueueBackoff = backoff }()
+
+	// the targets as read at request start say PAUSED; the stored status is READY again
+	stale := slices.Clone(questions)
+	for i := range stale {
+		stale[i].Status = db.QuestionStatusPaused
+	}
+	a := &API{
+		db: testDB, account: testAPI.account, secret: testAPI.secret,
+		orgTxLocks: newOrgTxMutex(), heldTxJobs: newHeldTxJobs(), orgTxQueue: &txQueue{tasks: make(chan txTask)},
+	}
+	w := httptest.NewRecorder()
+	a.enqueueStatusChange(w, &statusChangeRequest{
+		vp: vp, targets: stale, status: models.ProcessStatus_PAUSED, userID: requester,
+	})
+	c.Assert(w.Code, qt.Equals, http.StatusAccepted)
+	var enq apicommon.EnqueuedResponse
+	c.Assert(json.Unmarshal(w.Body.Bytes(), &enq), qt.IsNil)
+
+	// it was queued as a real change (the tx queue is full, so it fails), not recorded as no-ops
+	job := pollJob(t, enq.JobID)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions, qt.HasLen, 2)
+	for _, entry := range job.Result.Questions {
+		c.Assert(entry.NoOp, qt.IsFalse)
+		c.Assert(entry.Error, qt.Equals, "tx queue full")
+	}
+}
+
+// TestStatusChangeAPIKeyRevokedWhileQueued pins that a change requested with an API key fails
+// unsent at its turn when the key was revoked while it waited for the organization's tx lock.
+func TestStatusChangeAPIKeyRevokedWhileQueued(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statuskeyrevoke1")
+	orgAddress := testCreateOrganization(t, token)
+	org, err := testDB.Organization(orgAddress)
+	c.Assert(err, qt.IsNil)
+	org.Integrator = true
+	c.Assert(testDB.SetOrganization(org), qt.IsNil)
+	key := requestAndParse[apicommon.CreateAPIKeyResponse](t, http.MethodPost, token,
+		&apicommon.CreateAPIKeyRequest{Label: "status", Scopes: []string{ScopeVotingWrite}},
+		"integrator", "organizations", orgAddress.String(), "apikeys")
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	oid, questions := fakePublishedProcess(t, token, orgAddress, ids)
+
+	held := testAPI.orgTxLocks.lock(orgAddress)
+	defer held.Unlock()
+	enq := requestAndParseWithAssertCode[apicommon.EnqueuedResponse](http.StatusAccepted, t, http.MethodPut,
+		key.Secret, &apicommon.SetProcessStatusRequest{Status: "paused"},
+		"processes", oid.Hex(), "questions", questions[0].ID.Hex(), "status")
+	c.Assert(testDB.RevokeAPIKey(orgAddress, key.ID), qt.IsNil)
+	held.Unlock()
+
+	job := pollJob(t, enq.JobID)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions, qt.HasLen, 1)
+	c.Assert(job.Result.Questions[0].Error, qt.Equals, "not authorized anymore")
+	stored, err := testDB.Question(questions[0].ID)
+	c.Assert(err, qt.IsNil)
+	c.Assert(stored.Status, qt.Equals, db.QuestionStatusReady)
 }

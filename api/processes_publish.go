@@ -1300,7 +1300,8 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //
 //	@Summary		Change status of many questions
 //	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
-//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role.
+//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
+//	@Description	or the API key it used was revoked or lost the voting:write scope.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1330,9 +1331,10 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
+	userID, apiKeyHash := statusChangeRequester(r)
 	a.enqueueStatusChange(w, &statusChangeRequest{
-		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status, userID: user.ID,
+		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status,
+		userID: userID, apiKeyHash: apiKeyHash,
 	})
 }
 
@@ -1340,7 +1342,8 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //
 //	@Summary		Change status of one question
 //	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
-//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role.
+//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
+//	@Description	or the API key it used was revoked or lost the voting:write scope.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1386,8 +1389,10 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
-	a.enqueueStatusChange(w, &statusChangeRequest{vp: vp, targets: targets, status: status, userID: user.ID})
+	userID, apiKeyHash := statusChangeRequester(r)
+	a.enqueueStatusChange(w, &statusChangeRequest{
+		vp: vp, targets: targets, status: status, userID: userID, apiKeyHash: apiKeyHash,
+	})
 }
 
 // authorizeStatusChange loads the process + questions and checks the caller's role.
@@ -1413,6 +1418,16 @@ func (a *API) authorizeStatusChange(
 		return nil, nil, false
 	}
 	return vp, questions, true
+}
+
+// statusChangeRequester returns the requester's user id and, when the request was authenticated
+// with an API key, the key's hash, so both can be checked again when the change gets its turn.
+func statusChangeRequester(r *http.Request) (userID uint64, apiKeyHash string) {
+	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
+	if key, ok := apicommon.APIKeyFromContext(r.Context()); ok {
+		apiKeyHash = key.Hash
+	}
+	return user.ID, apiKeyHash
 }
 
 // selectStatusTargets returns the published questions matching the requested ids, or every
@@ -1442,6 +1457,8 @@ type statusChangeRequest struct {
 	targets []db.VotingProcessQuestion
 	status  models.ProcessStatus
 	userID  uint64 // the requester, whose role is checked again when the change gets its turn
+	// apiKeyHash is the hash of the requester's API key, checked again too; empty for a JWT session
+	apiKeyHash string
 }
 
 // enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
@@ -1470,34 +1487,29 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 	}
 	// stored uppercase to match the vochain (status.String() is already uppercase).
 	statusStr := status.String()
-	// validate every transition before submitting anything, and set aside the no-ops.
-	entries := make([]db.QuestionJobResult, len(published))
-	toSubmit := make([]int, 0, len(published))
-	for i := range published {
-		q := &published[i]
-		entries[i] = db.QuestionJobResult{QuestionID: q.ID.Hex()}
-		switch q.Status {
-		case statusStr:
-			// already there: the chain rejects a transition to the current status, so a
-			// retry of a partially applied batch must treat it as already done.
-			entries[i].Status = db.JobStatusCompleted
-			entries[i].NoOp = true
-		case db.QuestionStatusEnded, db.QuestionStatusCanceled, db.QuestionStatusResults:
-			errors.ErrMalformedBody.Withf(
-				"question %s is %s and cannot change to %s", q.ID.Hex(), q.Status, statusStr,
-			).Write(w)
-			return
-		default:
-			entries[i].Status = db.JobStatusPending
-			toSubmit = append(toSubmit, i)
-		}
+	entries, toSubmit, ok := classifyStatusTargets(w, published, statusStr)
+	if !ok {
+		return
 	}
 	org, err := a.db.Organization(vp.OrgAddress)
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
-	if len(toSubmit) == 0 && a.statusChangeSlots.pending(vp.ID) == 0 {
+	idle := len(toSubmit) == 0 && a.statusChangeSlots.pending(vp.ID) == 0
+	if idle {
+		// a change frees its slot only after writing its statuses, so once pending() is 0 no
+		// earlier change can still write them: re-classify on a read made after that check
+		fresh, loaded := a.reloadStatusTargets(w, vp.ID, published)
+		if !loaded {
+			return
+		}
+		published = fresh
+		if entries, toSubmit, ok = classifyStatusTargets(w, published, statusStr); !ok {
+			return
+		}
+	}
+	if idle && len(toSubmit) == 0 {
 		// everything is already in the requested status and no earlier change of this process is
 		// still queued to move it: record a completed job without the lock, the queue or the chain.
 		jobID, err := apicommon.NewJobID()
@@ -1544,16 +1556,70 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 	a.heldTxJobs.hold(jobID)
 	waiter := a.orgTxLocks.enqueue(org.Address)
 	go a.runQueuedStatusChange(&queuedStatusChange{
-		jobID:     jobID,
-		targets:   published,
-		status:    status,
-		userID:    req.userID,
-		org:       org.Address,
-		orgSigner: orgSigner,
-		waiter:    waiter,
-		release:   release,
+		jobID:      jobID,
+		targets:    published,
+		status:     status,
+		userID:     req.userID,
+		apiKeyHash: req.apiKeyHash,
+		org:        org.Address,
+		orgSigner:  orgSigner,
+		waiter:     waiter,
+		release:    release,
 	})
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
+}
+
+// classifyStatusTargets validates every transition before anything is submitted and sets aside
+// the no-ops, returning the job entries and the indexes to submit. It answers 400 and reports
+// false when a target in a terminal status is asked for a different one.
+func classifyStatusTargets(
+	w http.ResponseWriter, published []db.VotingProcessQuestion, statusStr string,
+) (entries []db.QuestionJobResult, toSubmit []int, ok bool) {
+	entries = make([]db.QuestionJobResult, len(published))
+	toSubmit = make([]int, 0, len(published))
+	for i := range published {
+		q := &published[i]
+		entries[i] = db.QuestionJobResult{QuestionID: q.ID.Hex()}
+		switch q.Status {
+		case statusStr:
+			// already there: the chain rejects a transition to the current status, so a
+			// retry of a partially applied batch must treat it as already done.
+			entries[i].Status = db.JobStatusCompleted
+			entries[i].NoOp = true
+		case db.QuestionStatusEnded, db.QuestionStatusCanceled, db.QuestionStatusResults:
+			errors.ErrMalformedBody.Withf(
+				"question %s is %s and cannot change to %s", q.ID.Hex(), q.Status, statusStr,
+			).Write(w)
+			return nil, nil, false
+		default:
+			entries[i].Status = db.JobStatusPending
+			toSubmit = append(toSubmit, i)
+		}
+	}
+	return entries, toSubmit, true
+}
+
+// reloadStatusTargets returns a copy of targets carrying their current stored status. It answers
+// 500 and reports false when the process cannot be loaded.
+func (a *API) reloadStatusTargets(
+	w http.ResponseWriter, processID bson.ObjectID, targets []db.VotingProcessQuestion,
+) ([]db.VotingProcessQuestion, bool) {
+	_, questions, err := a.db.ProcessWithQuestions(processID)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return nil, false
+	}
+	current := make(map[bson.ObjectID]string, len(questions))
+	for i := range questions {
+		current[questions[i].ID] = questions[i].Status
+	}
+	fresh := slices.Clone(targets)
+	for i := range fresh {
+		if status, found := current[fresh[i].ID]; found {
+			fresh[i].Status = status
+		}
+	}
+	return fresh, true
 }
 
 // maxPendingStatusChanges caps the status changes of one process queued or running at once.
@@ -1647,18 +1713,19 @@ func retryEnqueue(enqueue func() bool) bool {
 
 // queuedStatusChange is an accepted status change waiting for its organization's tx lock.
 type queuedStatusChange struct {
-	jobID     string
-	targets   []db.VotingProcessQuestion // published targets, as validated when accepted
-	status    models.ProcessStatus
-	userID    uint64 // the requester
-	org       common.Address
-	orgSigner *ethereum.SignKeys
-	waiter    *orgTxWaiter
-	release   func() // frees the process and organization slots; once-only
+	jobID      string
+	targets    []db.VotingProcessQuestion // published targets, as validated when accepted
+	status     models.ProcessStatus
+	userID     uint64 // the requester
+	apiKeyHash string // the requester's API key, empty for a JWT session
+	org        common.Address
+	orgSigner  *ethereum.SignKeys
+	waiter     *orgTxWaiter
+	release    func() // frees the process and organization slots; once-only
 }
 
 // runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
-// change statuses (a role revoked while the change waited fails it) and re-validates the targets
+// change statuses (a role or API key revoked while the change waited fails it) and re-validates the targets
 // against their current stored status, then hands the submits to the tx queue.
 func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	defer a.heldTxJobs.release(sc.jobID)
@@ -1761,19 +1828,38 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		return result, nil
 	}
 	if !retryEnqueue(func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
+		for _, i := range toSubmit {
+			entries[i].Status = db.JobStatusFailed
+			entries[i].Error = "tx queue full"
+		}
 		orgLock.Unlock()
-		record(nil, fmt.Errorf("tx queue full"))
+		record(&db.JobResult{Status: statusStr, Questions: entries}, fmt.Errorf("tx queue full"))
 		return
 	}
 	handedOff = true
 }
 
+// statusChangeUnauthorized is the error of a queued status change whose requester lost the right.
+const statusChangeUnauthorized = "not authorized anymore"
+
 // statusChangeDenied reports why the requester of sc may no longer change statuses in its
-// organization (the rule of authorizeStatusChange), or "" when they still may.
+// organization (the rules of authenticateAPIKey and authorizeStatusChange), or "" when they still may.
 func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
-	user, err := a.db.User(sc.userID)
+	var user *db.User
+	var err error
+	if sc.apiKeyHash != "" {
+		// a revoked or expired key is not found; both status routes require ScopeVotingWrite
+		var key *db.APIKey
+		if key, err = a.db.APIKeyByHash(sc.apiKeyHash); err == nil {
+			if user = a.apiKeyActingUser(key); user == nil || !slices.Contains(key.Scopes, ScopeVotingWrite) {
+				return statusChangeUnauthorized
+			}
+		}
+	} else {
+		user, err = a.db.User(sc.userID)
+	}
 	if errors.Is(err, db.ErrNotFound) {
-		return "not authorized anymore"
+		return statusChangeUnauthorized
 	}
 	if err != nil {
 		// the detail may name internal hosts: it is logged, not put on the job
@@ -1781,7 +1867,7 @@ func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
 		return "could not check authorization"
 	}
 	if !user.HasRoleFor(sc.org, db.ManagerRole) && !user.HasRoleFor(sc.org, db.AdminRole) {
-		return "not authorized anymore"
+		return statusChangeUnauthorized
 	}
 	return ""
 }

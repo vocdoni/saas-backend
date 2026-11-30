@@ -6811,7 +6811,8 @@ paths:
       - application/json
       description: |-
         A change is validated again at its turn: its entries can fail if an earlier queued change
-        moved the question to a terminal status, or if the caller lost the manager or admin role.
+        moved the question to a terminal status, or if the caller lost the manager or admin role
+        or the API key it used was revoked or lost the voting:write scope.
       parameters:
       - description: Process ID
         in: path
@@ -6856,7 +6857,8 @@ paths:
       - application/json
       description: |-
         A change is validated again at its turn: its entries can fail if an earlier queued change
-        moved the question to a terminal status, or if the caller lost the manager or admin role.
+        moved the question to a terminal status, or if the caller lost the manager or admin role
+        or the API key it used was revoked or lost the voting:write scope.
       parameters:
       - description: Process ID
         in: path
