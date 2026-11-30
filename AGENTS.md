@@ -86,11 +86,11 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
 
 - `a.enqueueTx(txTask{...})` pushes onto the organization `txQueue` (128 slots, 8 workers);
   `a.enqueueRelayTxBatch(tasks)` onto the vote relay one (384 slots, 128 workers), taking all the
-  slots or none. A full queue is a 503 — except for a status
-  change, whose job fails with `tx queue full` (see below), and a voting-process publish, which
-  treats it as a transient failure: the job stays `pending` and `publishWorker.finish` re-enqueues
-  with backoff (`publishRetryAttempts`), crediting the payer's wallet back if the retries run out
-  before anything is mined (`reversePublishDebit`).
+  slots or none. A full queue is a 503 — except for a status change, whose job fails with
+  `tx queue full` (see below), and a voting-process publish, which treats it as a transient
+  failure: the job stays `pending` and `publishWorker.finish` re-enqueues with backoff
+  (`publishRetryAttempts`), crediting the payer's wallet back if the retries run out before
+  anything is mined (`reversePublishDebit`).
 - A `txTask.run` closure does the submit *and* waits for the tx to be mined, so it blocks a worker
   the whole time — never spend one on work that isn't an on-chain submit.
 - `txTask.record` overrides how the outcome is written. Tasks sharing one job (the envelopes of a
