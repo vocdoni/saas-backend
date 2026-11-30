@@ -1864,7 +1864,7 @@ definitions:
         type: integer
       memos:
         description: |-
-          Memos are the free-text voter memos cast alongside the question's open-value choice, one entry
+          Memos are the free-text voter memos cast alongside an openValue choice, one entry
           per such vote. Manager/Admin-only — absent for public callers — and only for a question that has
           an openValue choice. Live: empty while a secretUntilTheEnd election is still encrypted (the memo
           cannot be correlated to a choice until the vote package is decryptable at RESULTS).
@@ -2028,8 +2028,8 @@ definitions:
     properties:
       openValue:
         description: |-
-          OpenValue marks the one choice of a question that accepts a free-text voter memo; the memos
-          endpoint returns memos only for votes that selected this choice. At most one per question.
+          OpenValue marks a choice that accepts a free-text voter memo; the memos endpoint returns memos
+          only for votes that selected one. Several allowed on multichoice, at most one otherwise.
         type: boolean
       title:
         $ref: '#/definitions/db.MultiLangString'
@@ -2153,7 +2153,7 @@ definitions:
         type: integer
       memos:
         description: |-
-          Memos are the free-text voter memos cast alongside the question's open-value choice, one entry
+          Memos are the free-text voter memos cast alongside an openValue choice, one entry
           per such vote. Manager/Admin-only — absent for public callers — and only for a question that has
           an openValue choice. Live: empty while a secretUntilTheEnd election is still encrypted (the memo
           cannot be correlated to a choice until the vote package is decryptable at RESULTS).
