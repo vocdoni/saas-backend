@@ -194,6 +194,23 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	c.Assert(job.Result.Questions[1].Error, qt.Equals, "question is ENDED and cannot change to PAUSED")
 	c.Assert(testDB.SetQuestionStatus(questions[1].ID, db.QuestionStatusReady), qt.IsNil)
 
+	// a target now on another election, or a process gone: those entries fail, nothing is submitted
+	moved := slices.Clone(questions)
+	moved[0].UpstreamID = internal.HexBytes(randomProcessID())
+	job = run(full(), moved, models.ProcessStatus_PAUSED)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions[0].Error, qt.Equals, "question changed")
+	c.Assert(job.Result.Questions[1].Error, qt.Equals, "tx queue full")
+	orphans := slices.Clone(questions)
+	for i := range orphans {
+		orphans[i].ProcessID = bson.NewObjectID()
+	}
+	job = run(full(), orphans, models.ProcessStatus_PAUSED)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	for _, entry := range job.Result.Questions {
+		c.Assert(entry.Error, qt.Equals, "process not found")
+	}
+
 	// a requester who is no longer a manager or admin: every entry fails, nothing is submitted
 	c.Assert(testDB.UpdateOrganizationUserRole(orgAddress, requester, db.ViewerRole), qt.IsNil)
 	job = run(full(), questions, models.ProcessStatus_PAUSED)
@@ -446,6 +463,22 @@ func TestStatusChangeNoOpRereadsStatus(t *testing.T) {
 	for _, entry := range job.Result.Questions {
 		c.Assert(entry.NoOp, qt.IsFalse)
 		c.Assert(entry.Error, qt.Equals, "tx queue full")
+	}
+
+	// a no-op whose target or process is gone at the re-read answers 404, recording no job
+	ghost := slices.Clone(questions[:1])
+	ghost[0].ID = bson.NewObjectID()
+	gone := *vp
+	gone.ID = bson.NewObjectID()
+	for _, tc := range []struct {
+		vp      *db.VotingProcess
+		targets []db.VotingProcessQuestion
+	}{{vp, ghost}, {&gone, questions}} {
+		w = httptest.NewRecorder()
+		a.enqueueStatusChange(w, &statusChangeRequest{
+			vp: tc.vp, targets: tc.targets, status: models.ProcessStatus_READY, statusRequester: statusRequester{userID: requester},
+		})
+		c.Assert(w.Code, qt.Equals, http.StatusNotFound)
 	}
 }
 

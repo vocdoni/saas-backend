@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -1622,11 +1623,15 @@ func classifyStatusTargets(
 }
 
 // reloadStatusTargets returns a copy of targets carrying their current stored status. It answers
-// 500 and reports false when the process cannot be loaded.
+// and reports false when the process cannot be loaded or a target is gone (404 when deleted).
 func (a *API) reloadStatusTargets(
 	w http.ResponseWriter, processID bson.ObjectID, targets []db.VotingProcessQuestion,
 ) ([]db.VotingProcessQuestion, bool) {
 	_, questions, err := a.db.ProcessWithQuestions(processID)
+	if errors.Is(err, db.ErrNotFound) {
+		errors.ErrProcessNotFound.Write(w)
+		return nil, false
+	}
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return nil, false
@@ -1637,9 +1642,12 @@ func (a *API) reloadStatusTargets(
 	}
 	fresh := slices.Clone(targets)
 	for i := range fresh {
-		if status, found := current[fresh[i].ID]; found {
-			fresh[i].Status = status
+		status, found := current[fresh[i].ID]
+		if !found {
+			errors.ErrProcessNotFound.Withf("question not found").Write(w)
+			return nil, false
 		}
+		fresh[i].Status = status
 	}
 	return fresh, true
 }
@@ -1826,6 +1834,20 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	entries = make([]db.QuestionJobResult, len(sc.targets))
 	toSubmit := make([]int, 0, len(sc.targets))
 	failed := 0
+	// all targets belong to one process (enqueueStatusChange)
+	if _, err := a.db.VotingProcess(sc.targets[0].ProcessID); err != nil {
+		msg := "process not found"
+		if !errors.Is(err, db.ErrNotFound) {
+			log.Warnw("could not load the process of a queued status change", "jobId", sc.jobID, "error", err)
+			msg = "could not load process"
+		}
+		for i := range sc.targets {
+			entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex(), Status: db.JobStatusFailed, Error: msg}
+		}
+		orgLock.Unlock()
+		record(&db.JobResult{Status: statusStr, Questions: entries}, statusChangeFailed(len(entries), len(entries)))
+		return
+	}
 	for i := range sc.targets {
 		entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex()}
 		q, err := a.db.Question(sc.targets[i].ID)
@@ -1837,6 +1859,12 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 				log.Warnw("could not load a queued status change target", "jobId", sc.jobID, "error", err)
 				entries[i].Error = "could not load question"
 			}
+			failed++
+			continue
+		}
+		if q.ProcessID != sc.targets[i].ProcessID || !bytes.Equal(q.UpstreamID, sc.targets[i].UpstreamID) {
+			// not the on-chain election the change was accepted for
+			entries[i].Status, entries[i].Error = db.JobStatusFailed, "question changed"
 			failed++
 			continue
 		}
