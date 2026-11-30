@@ -5,7 +5,16 @@ WORKDIR /src
 ENV CGO_ENABLED=1
 RUN go env -w GOCACHE=/go-cache
 COPY . .
-RUN --mount=type=cache,target=/go-cache go mod download
+# sequencer-private: vocdoni-sequencer is private until it is published. git reaches it over a
+# BuildKit ssh mount (`--ssh default`), so no layer stores a key or token.
+ENV GOPRIVATE=github.com/vocdoni/vocdoni-sequencer
+RUN --mount=type=cache,target=/go-cache --mount=type=ssh,required=true \
+    echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > /tmp/github-known-hosts && \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=url.ssh://git@github.com/vocdoni/vocdoni-sequencer.insteadOf \
+    GIT_CONFIG_VALUE_0=https://github.com/vocdoni/vocdoni-sequencer \
+    GIT_SSH_COMMAND="ssh -o UserKnownHostsFile=/tmp/github-known-hosts -o StrictHostKeyChecking=yes" \
+    go mod download
 RUN --mount=type=cache,target=/go-cache go build -o=backend -ldflags="-s -w" cmd/service/main.go
 
 FROM debian:bookworm-slim AS base
@@ -13,13 +22,8 @@ FROM debian:bookworm-slim AS base
 WORKDIR /app
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-# Support for go-rapidsnark witness calculator (https://github.com/iden3/go-rapidsnark/tree/main/witness)
-COPY --from=builder /go/pkg/mod/github.com/wasmerio/wasmer-go@v1.0.4/wasmer/packaged/lib/linux-amd64/libwasmer.so \
-                    /go/pkg/mod/github.com/wasmerio/wasmer-go@v1.0.4/wasmer/packaged/lib/linux-amd64/libwasmer.so
-
-# Support for go-rapidsnark prover (https://github.com/iden3/go-rapidsnark/tree/main/prover)
 RUN apt-get update && \
-	apt-get install --no-install-recommends -y libc6-dev libomp-dev openmpi-common libgomp1 curl && \
+	apt-get install --no-install-recommends -y libc6-dev curl && \
 	apt-get autoremove -y && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"runtime"
 
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // Error is used by handler functions to wrap errors, assigning a unique error code
@@ -126,7 +126,7 @@ func (e Error) Write(w http.ResponseWriter) {
 			logLevel = "error"
 		}
 	}
-	if logLevelRank(logLevel) >= logLevelRank(log.Level()) {
+	if logLevelRank(logLevel) >= int(log.Logger().GetLevel()) {
 		// Get caller information for better logging, only for the lines that are logged
 		pc, file, line, _ := runtime.Caller(1)
 		caller := runtime.FuncForPC(pc).Name()
@@ -162,7 +162,8 @@ func (e Error) Write(w http.ResponseWriter) {
 	http.Error(w, string(msg), e.HTTPstatus)
 }
 
-// logLevelRank orders the dvote log levels, unknown levels rank as debug like in Write.
+// logLevelRank maps a level name to its zerolog value (debug=0 ... error=3), unknown levels rank as
+// debug like in Write.
 func logLevelRank(level string) int {
 	switch level {
 	case "info":

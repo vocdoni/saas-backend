@@ -12,7 +12,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
 	"github.com/vocdoni/saas-backend/stripe"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // paymentGateway is what the pay-per-process handlers need from Stripe, defined on the

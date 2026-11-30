@@ -6,7 +6,7 @@ import (
 	"time"
 
 	stripeapi "github.com/stripe/stripe-go/v87"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // errPermanentEvent marks a webhook event that can never succeed: the metadata Stripe

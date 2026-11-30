@@ -18,8 +18,8 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
 	"github.com/vocdoni/saas-backend/stripe"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/util"
 )
 
 // Census sizes the growth tests walk through, sitting just above the free tier. Every voter above

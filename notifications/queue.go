@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/enriquebris/goconcurrentqueue"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 const (

@@ -7,10 +7,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.vocdoni.io/dvote/log"
 )
 
 // MeterRelayedVote meters, against org's sent-votes counter, the vote cast under nullifier, exactly

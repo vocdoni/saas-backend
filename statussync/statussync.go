@@ -15,8 +15,8 @@ import (
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
-	vocdoniapi "go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/log"
+	vocdoniapi "github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 const (

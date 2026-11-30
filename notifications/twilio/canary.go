@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/vocdoni/saas-backend/notifications"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 const (

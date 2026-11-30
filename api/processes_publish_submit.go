@@ -9,8 +9,8 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
-	dvoteapi "go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/log"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // errPublishNotSettled answers an edit, a delete or a question census change of a draft while a

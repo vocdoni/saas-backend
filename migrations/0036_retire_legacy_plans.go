@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
-	"go.vocdoni.io/dvote/log"
 )
 
 func init() {

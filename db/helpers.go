@@ -6,10 +6,10 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.vocdoni.io/dvote/log"
 )
 
 // collectionsMap returns a map of collection names to their corresponding field pointers

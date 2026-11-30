@@ -13,9 +13,9 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/types"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	dvoteapi "go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/types"
 	"go.vocdoni.io/proto/build/go/models"
 )
 
@@ -37,7 +37,7 @@ func legacyTestElection(results [][]uint64, questions []map[string]any) *dvoteap
 	}
 	return &dvoteapi.Election{
 		ElectionSummary: dvoteapi.ElectionSummary{
-			ElectionID:   types.HexStringToHexBytes(explorerElectionID),
+			ElectionID:   types.HexBytes(internal.HexBytesFromString(explorerElectionID)),
 			Status:       "RESULTS",
 			VoteCount:    8,
 			FinalResults: true,
@@ -357,7 +357,7 @@ func TestLegacyProjectionStoredParams(t *testing.T) {
 	// no Metadata on the election: whatever the projection reports has to come from the params.
 	election := &dvoteapi.Election{
 		ElectionSummary: dvoteapi.ElectionSummary{
-			ElectionID: types.HexStringToHexBytes(explorerElectionID),
+			ElectionID: types.HexBytes(internal.HexBytesFromString(explorerElectionID)),
 			Status:     "ENDED",
 			VoteCount:  2,
 		},
@@ -429,7 +429,7 @@ func TestLegacyProcessIDShape(t *testing.T) {
 // would, and returns a source spanning it. The election id is not on the test chain, so any read
 // that misses the caches fails.
 func legacyTestSource(election *dvoteapi.Election) *legacyProcessSource {
-	election.ElectionID = types.HexStringToHexBytes(fmt.Sprintf("%064x", bson.NewObjectID()))
+	election.ElectionID = types.HexBytes(internal.HexBytesFromString(fmt.Sprintf("%064x", bson.NewObjectID())))
 	if election.Status == "RESULTS" {
 		testAPI.electionCache.Add(election.ElectionID.String(), election)
 	} else {

@@ -13,7 +13,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
-	"go.vocdoni.io/dvote/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 )
 
 // testOAuthServiceURL is the URL of the OAuth service used for testing

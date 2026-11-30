@@ -12,8 +12,8 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	dvoteapi "go.vocdoni.io/dvote/api"
 )
 
 // endDateBody is the PUT /processes/{id}/endDate body for t.

@@ -9,7 +9,7 @@ import (
 
 	flag "github.com/spf13/pflag"
 	"github.com/spf13/viper"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 
 	"github.com/vocdoni/saas-backend/internal/fakesmtpserver"
 )

@@ -10,9 +10,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/internal"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
-	dvotetypes "go.vocdoni.io/dvote/types"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	dvotetypes "github.com/vocdoni/vocdoni-sequencer/types"
 )
 
 // newLookupNode starts a fake node serving handler and returns an Account talking to it.

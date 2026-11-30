@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/vocdoni/saas-backend/migrations"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.vocdoni.io/dvote/log"
 )
 
 // MigrationRecord represents a migration record stored in MongoDB

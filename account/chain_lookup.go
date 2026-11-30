@@ -12,8 +12,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/internal"
-	"go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/api"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 // an error, because "not mined" may release money.
 //
 // It asks GET /chain/transactions/{hash}, not /chain/transactions/reference/{hash}: the node's
-// reference handler maps every indexer read error to 204 (dvote api/chain.go chainTxRefByHashHandler
+// reference handler maps every indexer read error to 204 (the node's api/chain.go chainTxRefByHashHandler
 // returns ErrTransactionNotFound.WithErr(err)), so a failing indexer would look like "not mined",
 // while chainTxByHashHandler runs the same indexer query and answers 204 only when the tx is not
 // found and 500 (ErrVochainGetTxFailed) on a read error. apiclient.TransactionReference is not used

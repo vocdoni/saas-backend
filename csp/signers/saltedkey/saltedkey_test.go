@@ -7,9 +7,10 @@ import (
 	"math/big"
 	"testing"
 
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	qt "github.com/frankban/quicktest"
 	blind "github.com/vocdoni/go-blindsecp256k1"
-	"go.vocdoni.io/dvote/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 )
 
 func TestECDSAsaltedKey(t *testing.T) {
@@ -33,12 +34,14 @@ func assertECDSAsaltedKey(t *testing.T, privHex string) {
 	saltAddr, err := ethereum.AddrFromSignature(msg, signature)
 	qt.Assert(t, err, qt.IsNil)
 
-	signingKeys := ethereum.NewSignKeys()
-	signingKeys.AddAuthKey(saltAddr)
-
-	ok, _, err := signingKeys.VerifySender(msg, signature)
-	qt.Assert(t, err, qt.IsNil)
+	// the signer must be the root key plus the salt, mod the curve order
+	root, ok := new(big.Int).SetString(privHex, 16)
 	qt.Assert(t, ok, qt.IsTrue)
+	saltedPriv := root.Add(root, new(big.Int).SetBytes(salt[:]))
+	saltedPriv.Mod(saltedPriv, ethcrypto.S256().Params().N)
+	want := ethereum.NewSignKeys()
+	qt.Assert(t, want.AddHexKey(fmt.Sprintf("%064x", saltedPriv)), qt.IsNil)
+	qt.Assert(t, saltAddr, qt.Equals, want.Address())
 }
 
 func TestBlindsaltedKey(t *testing.T) {

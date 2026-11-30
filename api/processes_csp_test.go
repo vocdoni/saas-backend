@@ -17,8 +17,8 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/crypto/ethereum"
 )
 
 // verifyProcessCSP completes the OTP challenge for a mid-challenge process auth token and
@@ -280,7 +280,7 @@ func TestProcessCSP(t *testing.T) {
 
 	// once the vote is mined, hasVoted flips to true (and stays, now from the cached flag)
 	testCastVote(t, testNewVocdoniClient(t), &voter, openElection,
-		testGenerateVoteProof(openElection, voter.Address().Bytes(), sign0.Signature, 1), []byte("[\"1\"]"))
+		testGenerateVoteProof(openElection, voter.Address().Bytes(), sign0.Signature, 1), []byte(`{"votes":[1]}`))
 	assertParticipant(true, true)
 	// the found vote is cached on the row: a chain that cannot be asked no longer matters
 	failVoteLookup(signInfo.Consumed[0].Nullifier)

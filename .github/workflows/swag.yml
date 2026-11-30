@@ -11,6 +11,10 @@ on:
       - 'db/**/*'
       - 'scripts/generate-swagger.sh'
 
+env:
+  # sequencer-private: fetch the private module directly, not through the public proxy and sumdb
+  GOPRIVATE: github.com/vocdoni/vocdoni-sequencer
+
 jobs:
   api-swagger:
     name: Generate swagger.yaml
@@ -21,8 +25,19 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: false
+      # sequencer-private: read-only deploy key of the private vocdoni-sequencer module, with GOPRIVATE
+      # above. Fork PRs get no secrets, so they cannot build until the module is published.
+      - name: Configure vocdoni-sequencer access
+        env:
+          DEPLOY_KEY: ${{ secrets.VOCDONI_SEQUENCER_DEPLOY_KEY }}
+        run: ./scripts/sequencer-access.sh
       - name: Make swagger.yaml
         run: ./scripts/generate-swagger.sh
+
+      # sequencer-private: the steps below run third-party actions and need no module access
+      - name: Drop vocdoni-sequencer access
+        if: always()
+        run: rm -f "$RUNNER_TEMP/vocdoni-sequencer-key"
 
       - name: Publish Artifact
         uses: actions/upload-artifact@v7

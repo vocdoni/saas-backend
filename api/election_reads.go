@@ -7,7 +7,7 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/vocdoni/saas-backend/internal"
-	dvoteapi "go.vocdoni.io/dvote/api"
+	dvoteapi "github.com/vocdoni/vocdoni-sequencer/api"
 	"golang.org/x/sync/singleflight"
 )
 

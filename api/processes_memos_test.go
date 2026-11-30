@@ -9,7 +9,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/csp/handlers"
 	"github.com/vocdoni/saas-backend/db"
-	"go.vocdoni.io/dvote/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 	"go.vocdoni.io/proto/build/go/models"
 )
 

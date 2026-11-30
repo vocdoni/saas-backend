@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 const (

@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/twilio/twilio-go/client"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // signatureHeader carries Twilio's HMAC of the callback URL and form parameters.

@@ -10,7 +10,7 @@ import (
 	"github.com/vocdoni/saas-backend/notifications/mailtemplates"
 	"github.com/vocdoni/saas-backend/notifications/smtp"
 	"github.com/vocdoni/saas-backend/test"
-	"go.vocdoni.io/dvote/util"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 )
 
 const (

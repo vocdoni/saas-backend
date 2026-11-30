@@ -16,7 +16,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/notifications/mailtemplates"
-	"go.vocdoni.io/dvote/util"
+	"github.com/vocdoni/vocdoni-sequencer/util"
 )
 
 // These consts define the keywords for query (?param=), url (/url/param/) and POST params.

@@ -14,7 +14,7 @@ import (
 	stripewebhook "github.com/stripe/stripe-go/v87/webhook"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
-	"go.vocdoni.io/dvote/log"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 )
 
 // Client wraps the Stripe API client with additional functionality

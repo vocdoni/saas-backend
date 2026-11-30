@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"math/big"
 
-	"go.vocdoni.io/dvote/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
 )
 
 // nonceSize is the fixed size of the nonce used to calculate the private key

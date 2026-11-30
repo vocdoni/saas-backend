@@ -11,6 +11,8 @@ services:
       context: ./
       dockerfile: dev.dockerfile
       target: api
+      ssh:
+        - default # sequencer-private: your ssh-agent, see the README
     image: saas-backend-api
 
     ports:
@@ -69,6 +71,8 @@ services:
       context: ./
       dockerfile: dev.dockerfile
       target: localsmtp
+      ssh:
+        - default # sequencer-private: your ssh-agent, see the README
     image: saas-backend-localsmtp
     env_file:
       - .env

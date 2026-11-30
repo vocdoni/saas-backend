@@ -13,11 +13,11 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/vocdoni-sequencer/apiclient"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/types"
+	"github.com/vocdoni/vocdoni-sequencer/vochain/state"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/apiclient"
-	"go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/types"
-	"go.vocdoni.io/dvote/vochain/state"
 	"go.vocdoni.io/proto/build/go/models"
 	"google.golang.org/protobuf/proto"
 )
@@ -173,13 +173,13 @@ func TestRelayVote(t *testing.T) {
 	proof := f.proofFor(t, processID)
 
 	// relay the vote and assert the chain counted it
-	votesBefore, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesBefore, err := electionVoteCount(f.client, processID.Bytes())
 	c.Assert(err, qt.IsNil)
 
-	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte("[\"1\"]"), nil)
+	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil)
 	c.Assert(nullifier, qt.Not(qt.HasLen), 0)
 
-	votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesAfter, err := electionVoteCount(f.client, processID.Bytes())
 	c.Assert(err, qt.IsNil)
 	c.Assert(votesAfter, qt.Equals, votesBefore+1, qt.Commentf("expected 1 more vote, got %d", votesAfter))
 
@@ -237,14 +237,14 @@ func TestRelayVotesBatch(t *testing.T) {
 	f := setupRelayVoting(t, questions)
 
 	req := &apicommon.RelayVotesRequest{Votes: make([]apicommon.RelayVoteRequest, questions)}
-	votesBefore := make([]uint32, questions)
+	votesBefore := make([]uint64, questions)
 	for i, processID := range f.processIDs {
 		var err error
-		votesBefore[i], err = f.client.ElectionVoteCount(processID.Bytes())
+		votesBefore[i], err = electionVoteCount(f.client, processID.Bytes())
 		c.Assert(err, qt.IsNil)
 		proof := f.proofFor(t, processID)
 		req.Votes[i] = apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 
@@ -278,7 +278,7 @@ func TestRelayVotesBatch(t *testing.T) {
 
 	// every question got its vote, and every relayed envelope was metered
 	for i, processID := range f.processIDs {
-		votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+		votesAfter, err := electionVoteCount(f.client, processID.Bytes())
 		c.Assert(err, qt.IsNil)
 		c.Assert(votesAfter, qt.Equals, votesBefore[i]+1, qt.Commentf("process %d was not voted", i))
 	}
@@ -318,7 +318,7 @@ func TestRelayVotesRejectsBatch(t *testing.T) {
 	c.Assert(voter.Generate(), qt.IsNil)
 	voteFor := func(processID internal.HexBytes) apicommon.RelayVoteRequest {
 		return apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, voter, processID, nil, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, voter, processID, nil, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 	// a well-formed SignedTx that is not a vote
@@ -387,20 +387,20 @@ func TestRelayVoteReRelay(t *testing.T) {
 	c := qt.New(t)
 	f := setupRelayVoting(t, 1)
 	processID := f.processIDs[0]
-	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte("[\"1\"]"), nil)
+	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte(`{"votes":[1]}`), nil)
 	relay := func() apicommon.JobResponse {
 		return enqueueAndPollJob(t, http.MethodPost, "", &apicommon.RelayVoteRequest{TxPayload: stx}, "vote")
 	}
 
 	first := relay()
 	c.Assert(first.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("error: %s", first.Errors))
-	votes, err := f.client.ElectionVoteCount(processID.Bytes())
+	votes, err := electionVoteCount(f.client, processID.Bytes())
 	c.Assert(err, qt.IsNil)
 
 	again := relay()
 	c.Assert(again.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("error: %s", again.Errors))
 	c.Assert(again.Result.VoteID, qt.DeepEquals, first.Result.VoteID)
-	votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesAfter, err := electionVoteCount(f.client, processID.Bytes())
 	c.Assert(err, qt.IsNil)
 	c.Assert(votesAfter, qt.Equals, votes)
 

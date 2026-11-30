@@ -5,8 +5,8 @@ import (
 	"fmt"
 
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/vocdoni-sequencer/log"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.vocdoni.io/dvote/log"
 )
 
 // censusObjectIDs converts census ids from their hex form to the ObjectID form votingProcesses

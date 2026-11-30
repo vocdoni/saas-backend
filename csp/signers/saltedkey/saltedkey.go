@@ -10,8 +10,8 @@ import (
 
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	blind "github.com/vocdoni/go-blindsecp256k1"
-	vocdonicrypto "go.vocdoni.io/dvote/crypto/ethereum"
-	"go.vocdoni.io/dvote/crypto/saltedkey"
+	vocdonicrypto "github.com/vocdoni/vocdoni-sequencer/crypto/ethereum"
+	"github.com/vocdoni/vocdoni-sequencer/crypto/saltedkey"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 // V2Salt derives the OFF_CHAIN_CA_V2 salt for a process and CSP-authorized vote weight,
 // matching the Vochain verifier: keccak256(processID || weight-as-32-byte-big-endian)[:20].
 // Binding the weight into the salt is what makes weighted blind-CSP votes unforgeable. It
-// delegates to dvote's saltedkey.Salt so the derivation stays identical to the node.
+// delegates to the sequencer module's saltedkey.Salt so the derivation stays identical to the node.
 func V2Salt(processID, voteWeight []byte) ([SaltSize]byte, error) {
 	var out [SaltSize]byte
 	s, err := saltedkey.Salt(processID, voteWeight)

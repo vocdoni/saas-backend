@@ -21,7 +21,10 @@ jobs:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
     # Runs for a dispatch, a pull_request, or a `/integration` comment on a pull
     # request. An unrelated comment is skipped here, which skips the test job too.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/integration'))
+    # Disabled: the build no longer uses go.vocdoni.io/dvote, so a replace of it tests nothing. The
+    # follow-up PR retargeting /integration at vocdoni-sequencer restores the condition below:
+    # github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/integration'))
+    if: false
     permissions:
       contents: read
       pull-requests: write
