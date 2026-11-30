@@ -161,7 +161,7 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		a.runQueuedStatusChange(&queuedStatusChange{
 			jobID: jobID, targets: targets, status: status, statusRequester: statusRequester{userID: requester},
 			org: orgAddress, orgSigner: signer,
-			waiter: a.orgTxLocks.enqueue(orgAddress), release: release, backoff: time.Millisecond,
+			waiter: a.orgTxLocks.enqueueStatusChange(orgAddress), release: release, backoff: time.Millisecond,
 		})
 		job := pollJob(t, jobID)
 		a.statusChangeSlots.mu.Lock()

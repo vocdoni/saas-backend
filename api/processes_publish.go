@@ -1567,7 +1567,7 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 	// the place in the organization's lock queue is taken before answering, so changes sent one
 	// after another are applied in that order
 	a.heldTxJobs.hold(jobID)
-	waiter := a.orgTxLocks.enqueue(org.Address)
+	waiter := a.orgTxLocks.enqueueStatusChange(org.Address)
 	go a.runQueuedStatusChange(&queuedStatusChange{
 		jobID:           jobID,
 		targets:         published,

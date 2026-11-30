@@ -13,17 +13,17 @@ import (
 	"go.vocdoni.io/dvote/log"
 )
 
-// orgTxQueue is the state of one organization's lock: whether someone holds it and who waits for
-// it: priority waiters first, then the rest, each in arrival order. A waiter is only queued while
-// the lock is held, so waiters imply held. (Not to be confused with API.orgTxQueue, the tx task queue.)
-type orgTxQueue struct {
+// orgTxLockState is the state of one organization's lock: whether someone holds it and who waits
+// for it, in the order they will be served. A waiter is only queued while the lock is held, so
+// waiters imply held.
+type orgTxLockState struct {
 	held    bool
 	waiters []*orgTxWaiter
 }
 
 // handOff passes the held lock to the first waiter, or frees it when nobody waits. The caller
 // holds orgTxMutex.mu.
-func (q *orgTxQueue) handOff() {
+func (q *orgTxLockState) handOff() {
 	if len(q.waiters) == 0 {
 		q.held = false
 		return
@@ -38,7 +38,7 @@ func (q *orgTxQueue) handOff() {
 // submit completes.
 type orgTxLock struct {
 	o    *orgTxMutex
-	q    *orgTxQueue
+	q    *orgTxLockState
 	once sync.Once
 }
 
@@ -59,61 +59,76 @@ func (l *orgTxLock) Unlock() {
 // need a distributed lock, matching the single-instance assumption of db.keysLock. The
 // locks map grows unbounded; an org count high enough to matter is not realistic here.
 //
-// Waiters are served in arrival order, except that a waiter with a deadline (lockCtx) goes ahead
-// of every waiter without one, so a request waits at most for the current holder. It can give
-// up: a worker holds the lock through tx mining (minutes), and a request blocked that long would
-// hold a router slot with no way to answer the caller.
+// Waiters are served in arrival order, except that a deadline waiter (lockCtx) goes ahead of the
+// queued status changes (enqueueStatusChange), so a pile of them cannot push a publish or end date
+// change past its deadline. It still waits behind the holder and every earlier plain or deadline
+// waiter, and gives up after orgTxLockTimeout: a worker holds the lock through tx mining (minutes).
 type orgTxMutex struct {
 	mu    sync.Mutex
-	locks map[common.Address]*orgTxQueue
+	locks map[common.Address]*orgTxLockState
 }
 
 func newOrgTxMutex() *orgTxMutex {
-	return &orgTxMutex{locks: make(map[common.Address]*orgTxQueue)}
+	return &orgTxMutex{locks: make(map[common.Address]*orgTxLockState)}
 }
 
 // queue returns addr's lock state, creating it on first use. The caller holds o.mu.
-func (o *orgTxMutex) queue(addr common.Address) *orgTxQueue {
+func (o *orgTxMutex) queue(addr common.Address) *orgTxLockState {
 	q, ok := o.locks[addr]
 	if !ok {
-		q = &orgTxQueue{}
+		q = &orgTxLockState{}
 		o.locks[addr] = q
 	}
 	return q
 }
 
+// orgTxWaiterKind picks where a waiter joins its organization's lock queue.
+type orgTxWaiterKind uint8
+
+const (
+	// waiterPlain (lock) joins at the end of the line.
+	waiterPlain orgTxWaiterKind = iota + 1
+	// waiterDeadline (lockCtx, lockOrBusy) joins just before the first queued status change.
+	waiterDeadline
+	// waiterStatusChange (enqueueStatusChange) joins at the end of the line.
+	waiterStatusChange
+)
+
 // orgTxWaiter is a place in an organization's lock queue, fixed when it was taken. wait or
 // waitCtx is called once per waiter.
 type orgTxWaiter struct {
-	o        *orgTxMutex
-	q        *orgTxQueue
-	granted  chan struct{}
-	priority bool
+	o       *orgTxMutex
+	q       *orgTxLockState
+	granted chan struct{}
+	kind    orgTxWaiterKind
 }
 
-// enqueue takes a place in addr's lock queue without blocking: the lock is granted at once when
-// it is free and nobody waits, otherwise the waiter is served after everyone already queued.
+// enqueue takes a plain place in addr's lock queue without blocking: the lock is granted at once
+// when it is free and nobody waits, otherwise the waiter is served after everyone already queued.
 func (o *orgTxMutex) enqueue(addr common.Address) *orgTxWaiter {
-	return o.join(addr, false)
+	return o.join(addr, waiterPlain)
 }
 
-// join is enqueue, except that a priority waiter is served before every non-priority one.
-//
-//nolint:revive // flag-parameter: priority picks the place in line, the waiter behaves the same
-func (o *orgTxMutex) join(addr common.Address, priority bool) *orgTxWaiter {
+// enqueueStatusChange is enqueue for a queued status change, which later deadline waiters overtake.
+func (o *orgTxMutex) enqueueStatusChange(addr common.Address) *orgTxWaiter {
+	return o.join(addr, waiterStatusChange)
+}
+
+// join takes a place of the given kind in addr's lock queue; see orgTxWaiterKind.
+func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaiter {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	q := o.queue(addr)
-	w := &orgTxWaiter{o: o, q: q, granted: make(chan struct{}), priority: priority}
+	w := &orgTxWaiter{o: o, q: q, granted: make(chan struct{}), kind: kind}
 	if !q.held && len(q.waiters) == 0 {
 		q.held = true
 		close(w.granted)
 		return w
 	}
 	at := len(q.waiters)
-	if priority {
-		// priority waiters are a prefix of the line: take the place after the last one
-		if i := slices.IndexFunc(q.waiters, func(x *orgTxWaiter) bool { return !x.priority }); i >= 0 {
+	if kind == waiterDeadline {
+		// before the first status change only, so plain and earlier deadline waiters keep their turn
+		if i := slices.IndexFunc(q.waiters, func(x *orgTxWaiter) bool { return x.kind == waiterStatusChange }); i >= 0 {
 			at = i
 		}
 	}
@@ -185,11 +200,11 @@ func (o *orgTxMutex) tryLock(addr common.Address) (*orgTxLock, bool) {
 var orgTxLockTimeout = 10 * time.Second
 
 // lockCtx acquires the lock for addr, waiting at most orgTxLockTimeout and no longer than
-// the request context allows, ahead of every lock or enqueue waiter. It returns
+// the request context allows, ahead of queued status changes (see orgTxMutex). It returns
 // errors.ErrOrgTxBusy (503) when the wait ran out — before any job is created, so a refused
 // request leaves nothing behind.
 func (o *orgTxMutex) lockCtx(ctx context.Context, addr common.Address) (*orgTxLock, error) {
-	return o.join(addr, true).waitCtx(ctx, orgTxLockTimeout)
+	return o.join(addr, waiterDeadline).waitCtx(ctx, orgTxLockTimeout)
 }
 
 // lockOrBusy is lockCtx for the locks that guard a check and the write it allows rather than a

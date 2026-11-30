@@ -216,8 +216,8 @@ func awaitQueuedWaiters(t *testing.T, o *orgTxMutex, addr common.Address, n int)
 	}
 }
 
-// TestOrgTxMutexFIFO pins that an organization's tx lock is granted in arrival order among lock and
-// enqueue waiters, that a lockCtx waiter goes ahead of them, and that tryLock never overtakes one.
+// TestOrgTxMutexFIFO pins that, with no status change queued, an organization's tx lock is granted
+// in arrival order across lock, lockCtx and enqueue waiters, and that tryLock never overtakes one.
 func TestOrgTxMutexFIFO(t *testing.T) {
 	c := qt.New(t)
 	locks := newOrgTxMutex()
@@ -251,8 +251,8 @@ func TestOrgTxMutexFIFO(t *testing.T) {
 	c.Assert(ok, qt.IsFalse)
 
 	held.Unlock()
-	c.Assert(<-order, qt.Equals, "lockCtx")
 	c.Assert(<-order, qt.Equals, "lock")
+	c.Assert(<-order, qt.Equals, "lockCtx")
 	l := third.wait()
 	_, ok = locks.tryLock(addr)
 	c.Assert(ok, qt.IsFalse)
@@ -350,38 +350,32 @@ func TestOrgTxWaiterAbandoned(t *testing.T) {
 	l.Unlock()
 }
 
-// TestOrgTxMutexPriority pins that deadline waiters (lockCtx) go ahead of every lock or enqueue
-// waiter in arrival order among themselves, and that one timing out leaves the line intact.
+// TestOrgTxMutexPriority pins that deadline waiters (lockCtx) go ahead of queued status changes
+// only: never ahead of an earlier plain or deadline waiter, and one timing out leaves the line intact.
 func TestOrgTxMutexPriority(t *testing.T) {
 	c := qt.New(t)
 	locks := newOrgTxMutex()
 	addr := common.Address{0xef}
 
-	restore := orgTxLockTimeout
-	orgTxLockTimeout = time.Minute
-	defer func() { orgTxLockTimeout = restore }()
-
 	held := locks.lock(addr)
-	first, second := locks.enqueue(addr), locks.enqueue(addr)
-	p1, p2 := locks.join(addr, true), locks.join(addr, true)
-	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{p1, p2, first, second}), qt.IsTrue)
+	plain := locks.enqueue(addr)
+	s1, s2 := locks.enqueueStatusChange(addr), locks.enqueueStatusChange(addr)
+	d1, d2 := locks.join(addr, waiterDeadline), locks.join(addr, waiterDeadline)
+	late := locks.enqueue(addr)
+	want := []*orgTxWaiter{plain, d1, d2, s1, s2, late}
+	c.Assert(slices.Equal(locks.queue(addr).waiters, want), qt.IsTrue)
 
-	// the holder finishes first, then the deadline waiters in their order, then the rest in theirs
+	// a deadline waiter that times out is removed and the rest keep their order
+	_, err := locks.join(addr, waiterDeadline).waitCtx(context.Background(), 10*time.Millisecond)
+	c.Assert(err, qt.ErrorIs, errors.ErrOrgTxBusy)
+	c.Assert(slices.Equal(locks.queue(addr).waiters, want), qt.IsTrue)
+
 	held.Unlock()
-	for _, w := range []*orgTxWaiter{p1, p2, first} {
+	for _, w := range want {
 		l, err := w.waitCtx(context.Background(), 5*time.Second)
 		c.Assert(err, qt.IsNil)
 		l.Unlock()
 	}
-	l := second.wait()
-
-	// a priority waiter that times out is removed; the next release goes to the waiter behind it
-	next := locks.enqueue(addr)
-	_, err := locks.join(addr, true).waitCtx(context.Background(), 10*time.Millisecond)
-	c.Assert(err, qt.ErrorIs, errors.ErrOrgTxBusy)
-	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{next}), qt.IsTrue)
-	l.Unlock()
-	next.wait().Unlock()
 	free, ok := locks.tryLock(addr)
 	c.Assert(ok, qt.IsTrue)
 	free.Unlock()
