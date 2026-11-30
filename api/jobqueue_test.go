@@ -351,7 +351,8 @@ func TestOrgTxWaiterAbandoned(t *testing.T) {
 }
 
 // TestOrgTxMutexPriority pins that deadline waiters (lockCtx) go ahead of queued status changes
-// only: never ahead of a plain or deadline waiter already queued, and one timing out leaves the line intact.
+// only, each at most once: never ahead of a plain or deadline waiter already queued, and one timing
+// out leaves the line intact.
 func TestOrgTxMutexPriority(t *testing.T) {
 	c := qt.New(t)
 	locks := newOrgTxMutex()
@@ -362,10 +363,10 @@ func TestOrgTxMutexPriority(t *testing.T) {
 	s1, s2 := locks.enqueueStatusChange(addr), locks.enqueueStatusChange(addr)
 	d1, d2 := locks.join(addr, waiterDeadline), locks.join(addr, waiterDeadline)
 	late := locks.enqueue(addr)
-	want := []*orgTxWaiter{plain, d1, d2, s1, s2, late}
+	want := []*orgTxWaiter{plain, d1, s1, s2, d2, late}
 	c.Assert(slices.Equal(locks.queue(addr).waiters, want), qt.IsTrue)
 
-	// a deadline waiter goes after the last plain or deadline waiter, even one behind a status change
+	// a deadline waiter goes after the last plain or deadline waiter and every status change passed once
 	for _, tc := range []struct {
 		name  string
 		kinds []orgTxWaiterKind
@@ -374,6 +375,7 @@ func TestOrgTxMutexPriority(t *testing.T) {
 		{"status changes only", []orgTxWaiterKind{waiterStatusChange, waiterStatusChange}, []int{-1, 0, 1}},
 		{"plain then status change", []orgTxWaiterKind{waiterPlain, waiterStatusChange}, []int{0, -1, 1}},
 		{"plain behind a status change", []orgTxWaiterKind{waiterStatusChange, waiterPlain, waiterStatusChange}, []int{0, 1, -1, 2}},
+		{"status changes already passed", []orgTxWaiterKind{waiterStatusChange, waiterStatusChange, waiterDeadline}, []int{2, 0, 1, -1}},
 	} {
 		l := newOrgTxMutex()
 		a := common.Address{0xee}
@@ -408,4 +410,17 @@ func TestOrgTxMutexPriority(t *testing.T) {
 	free, ok := locks.tryLock(addr)
 	c.Assert(ok, qt.IsTrue)
 	free.Unlock()
+
+	// a status change passed once keeps its place after that deadline waiter is served
+	held = locks.lock(addr)
+	s := locks.enqueueStatusChange(addr)
+	d := locks.join(addr, waiterDeadline)
+	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{d, s}), qt.IsTrue)
+	held.Unlock()
+	dl := d.wait()
+	again := locks.join(addr, waiterDeadline)
+	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{s, again}), qt.IsTrue)
+	dl.Unlock()
+	s.wait().Unlock()
+	again.wait().Unlock()
 }

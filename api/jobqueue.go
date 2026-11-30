@@ -60,10 +60,10 @@ func (l *orgTxLock) Unlock() {
 // locks map grows unbounded; an org count high enough to matter is not realistic here.
 //
 // Waiters are served in arrival order, except that a deadline waiter (lockCtx) goes ahead of the
-// queued status changes (enqueueStatusChange), so a pile of them cannot push a publish or end date
-// change past its deadline. It still waits behind the holder and every plain or deadline waiter
-// already queued, even one sitting behind a status change, and gives up after orgTxLockTimeout: a
-// worker holds the lock through tx mining (minutes).
+// queued status changes (enqueueStatusChange), each of which can be passed at most once, so a pile
+// of them cannot push a publish or end date change past its deadline nor be starved by deadline
+// waiters. It still waits behind the holder and every plain or deadline waiter already queued, and
+// gives up after orgTxLockTimeout: a worker holds the lock through tx mining (minutes).
 type orgTxMutex struct {
 	mu    sync.Mutex
 	locks map[common.Address]*orgTxLockState
@@ -89,7 +89,8 @@ type orgTxWaiterKind uint8
 const (
 	// waiterPlain (lock) joins at the end of the line.
 	waiterPlain orgTxWaiterKind = iota + 1
-	// waiterDeadline (lockCtx, lockOrBusy) joins after the last non-status-change waiter.
+	// waiterDeadline (lockCtx, lockOrBusy) joins after the last non-status-change waiter, passing
+	// only status changes no deadline waiter has passed yet.
 	waiterDeadline
 	// waiterStatusChange (enqueueStatusChange) joins at the end of the line.
 	waiterStatusChange
@@ -102,6 +103,8 @@ type orgTxWaiter struct {
 	q       *orgTxLockState
 	granted chan struct{}
 	kind    orgTxWaiterKind
+	// overtaken marks a status change a deadline waiter already went ahead of; guarded by o.mu.
+	overtaken bool
 }
 
 // enqueue takes a plain place in addr's lock queue without blocking: the lock is granted at once
@@ -110,7 +113,7 @@ func (o *orgTxMutex) enqueue(addr common.Address) *orgTxWaiter {
 	return o.join(addr, waiterPlain)
 }
 
-// enqueueStatusChange is enqueue for a queued status change, which later deadline waiters overtake.
+// enqueueStatusChange is enqueue for a queued status change, which one later deadline waiter may overtake.
 func (o *orgTxMutex) enqueueStatusChange(addr common.Address) *orgTxWaiter {
 	return o.join(addr, waiterStatusChange)
 }
@@ -128,12 +131,16 @@ func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaite
 	}
 	at := len(q.waiters)
 	if kind == waiterDeadline {
-		// right after the last plain or deadline waiter (at the front if none): it overtakes status changes only
+		// behind every plain or deadline waiter and every status change already passed once, so
+		// a stream of deadline waiters cannot starve a status change
 		at = 0
 		for i, x := range q.waiters {
-			if x.kind != waiterStatusChange {
+			if x.kind != waiterStatusChange || x.overtaken {
 				at = i + 1
 			}
+		}
+		for _, x := range q.waiters[at:] {
+			x.overtaken = true
 		}
 	}
 	q.waiters = slices.Insert(q.waiters, at, w)
