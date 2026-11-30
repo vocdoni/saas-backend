@@ -13,7 +13,7 @@ authenticates voters and signs their ballots.
 ## Commands
 
 ```bash
-make test        # go test -v ./...  (spins up MongoDB + Voconed via testcontainers — needs Docker)
+make test        # go test -v ./...  (MongoDB + Postgres via testcontainers, in-process vocone — needs Docker)
 make lint        # golangci-lint run
 make swagger     # regenerate docs/swagger.yaml from swag annotations (run after changing API handlers/types)
 
@@ -23,7 +23,7 @@ make swagger     # regenerate docs/swagger.yaml from swag annotations (run after
 go test -run TestName ./api/
 go test -v ./db/
 # The api package is the slow one (~7 min for the whole suite) because every test
-# publishes real elections against the Voconed container — always narrow with -run.
+# publishes real elections against the in-process vocone — always narrow with -run.
 
 # Local dev stack (API + MongoDB + mongo-express on :8081)
 cp example.env .env   # then edit secrets
@@ -33,9 +33,15 @@ docker compose up
 #   --profile local-smtp   fake SMTP capture server
 ```
 
-- **Tests require Docker.** `TestMain` starts ephemeral MongoDB (`mongo:7`) and Voconed
-  containers via `testcontainers-go`, each test run using a random database name (`test.RandomDatabaseName()`).
-  There are no unit-test-only mocks for the DB — integration tests hit a real containerized Mongo.
+- **Tests require Docker.** `TestMain` starts an ephemeral MongoDB (`mongo:7`) container via
+  `testcontainers-go`, each test run using a random database name (`test.RandomDatabaseName()`), and
+  `test.SharedVoconed()` runs the vocdoni-sequencer vocone in process (Pebble state, its indexer in a
+  Postgres 17 container). There are no unit-test-only mocks for the DB — integration tests hit a real containerized Mongo.
+<!-- sequencer-private: drop the access half of this bullet once the module is public -->
+- **The chain client is the Go module `github.com/vocdoni/vocdoni-sequencer`**, private until it is
+  published: `go` commands need `GOPRIVATE=github.com/vocdoni/vocdoni-sequencer` and git credentials
+  for it (README, "Access to vocdoni-sequencer"). Pin an exact commit; never `go get …@latest` or
+  `go get -u` on it, the public proxy lists old tags of another module under that path.
 - After editing any API handler, route, or `apicommon` request/response type, run `make swagger`
   so `docs/swagger.yaml` stays in sync (it is generated from `//` swag annotations on `api/api.go` and handlers).
   Gotcha: `scripts/generate-swagger.sh` deletes `docs/swagger.yaml` before regenerating and calls
@@ -229,6 +235,10 @@ step and the `stage`/`release*` Docker conditions never fire. The branch flow is
 `main → stage → lts` (`lts` is production), and promotion PRs (head branch `main`) skip commit
 linting. `.github/workflows/swag.yml` regenerates `docs/swagger.yaml` on PRs (posting the diff as a
 comment) and, on pushes to `stage`, commits the regenerated spec and deploys the Swagger UI.
+**`/integration` is disabled** (its `resolve` job is `if: false`): it pins vocdoni-node through a
+`go.vocdoni.io/dvote` replace, and the build now uses vocdoni-sequencer. Do not post or suggest it
+until the follow-up PR retargets it at vocdoni-sequencer; the rest of this section describes it as it
+will work again then.
 `.github/workflows/integration.yml` tests against an unmerged vocdoni-node: a writer's PR comment
 `/integration vocdoni-node=<ref>` (SHA, branch, tag or PR number, bare `<N>` or `#<N>`) swaps
 `go.vocdoni.io/dvote` for that commit (a `go.mod` replace) and runs the suite against it. A SHA runs

@@ -240,6 +240,10 @@ docker compose down -v
 
 ### Testing against an unmerged vocdoni-node
 
+> **Disabled.** The build now uses vocdoni-sequencer instead of `go.vocdoni.io/dvote`, so a dvote
+> replace no longer changes what is tested. `/integration` comments get no run until a follow-up PR
+> retargets the workflow at vocdoni-sequencer.
+
 Comment on a pull request to run the test suite with `go.vocdoni.io/dvote` replaced by a
 vocdoni-node commit (a `go.mod` replace, so the in-process vocone runs that code too):
 
