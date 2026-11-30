@@ -1,6 +1,6 @@
 # Build against vocdoni-sequencer instead of vocdoni-node: design
 
-Status: audited (2026-11-30, REWORK folded in)   Class: architectural
+Status: approved (2026-11-30)   Class: architectural
 Owner decisions so far:
 - 2026-11-30: finish #846 first (rebased on main, stacked base for this work).
 - 2026-11-30: replace dvote with the vocdoni-sequencer module itself, not with a hand-written
