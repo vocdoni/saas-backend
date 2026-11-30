@@ -1840,6 +1840,8 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		return
 	}
 
+	// the re-checks below run under the lock so they see the state at this change's turn (any
+	// earlier would be stale); the price is a few DB reads per turn
 	if denied := a.statusChangeDenied(sc); denied != "" {
 		entries := make([]db.QuestionJobResult, len(sc.targets))
 		for i := range sc.targets {
