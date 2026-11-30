@@ -37,6 +37,11 @@ func New(privateKey string, apiEndpoint string) (*Account, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
+	// apiclient keeps a client without a chain ID when /chain/info answers 503, and every tx is
+	// signed for the chain ID read here
+	if apiClient.ChainID() == "" {
+		return nil, fmt.Errorf("the node at %s did not report its chain ID", apiEndpoint)
+	}
 	if err := apiClient.SetAccount(privateKey); err != nil {
 		return nil, fmt.Errorf("failed to set account: %w", err)
 	}

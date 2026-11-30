@@ -29,12 +29,19 @@ func SetNodeToken(token string) error {
 	return nil
 }
 
-// NewAPIClient returns a node API client that presents the node token, when one is set.
+// NewAPIClient returns a node API client that presents the node token, when one is set. The token
+// is sent over plaintext http too, like setNodeAuth does: the operator chose the endpoint.
 func NewAPIClient(apiEndpoint string) (*apiclient.HTTPclient, error) {
-	if t := nodeToken.Load(); t != nil {
-		return apiclient.NewWithBearer(apiEndpoint, t)
+	t := nodeToken.Load()
+	if t == nil {
+		return apiclient.New(apiEndpoint)
 	}
-	return apiclient.New(apiEndpoint)
+	cli, err := apiclient.NewWithBearer(apiEndpoint, t)
+	if err != nil {
+		return nil, err
+	}
+	cli.AllowInsecureBearer(true)
+	return cli, nil
 }
 
 // setNodeAuth adds the node token to a request sent outside apiclient.
