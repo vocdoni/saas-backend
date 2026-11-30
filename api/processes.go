@@ -259,21 +259,22 @@ func (a *API) buildQuestions(
 		if err != nil {
 			return nil, errors.ErrInvalidData.Withf("question %d: %v", i, err)
 		}
-		// a memo is gated to a single "open" choice per question: at most one choice may set
-		// openValue, since the memo resolution correlates each vote package against it.
+		// a multichoice voter marks one open choice per written-in name, so maxChoices bounds the
+		// names on chain; the other layouts keep a single open choice per question.
 		open := 0
 		for _, c := range q.Choices {
 			if c.OpenValue {
 				open++
 			}
 		}
-		if open > 1 {
-			return nil, errors.ErrInvalidData.Withf("question %d: at most one choice can have openValue", i)
+		if open > 1 && shape.Type != db.VotingTypeMultiChoice {
+			return nil, errors.ErrInvalidData.Withf(
+				"question %d: only a multichoice question can have more than one openValue choice", i)
 		}
 		// openValue only where "the vote selected the open choice" is well-defined (see
 		// account.OpenChoiceMatcher): ranked ranks every choice on every ballot, and an unnamed
 		// raw protocol has no defined package layout to correlate against.
-		if open == 1 {
+		if open > 0 {
 			switch shape.Type {
 			case db.VotingTypeSingleChoice, db.VotingTypeMultiChoice, db.VotingTypeCumulative:
 			default:
@@ -1083,7 +1084,7 @@ func questionResultsFromElection(e *dvoteapi.Election) db.QuestionResults {
 }
 
 // resolveQuestionMemos returns the free-text voter memos cast alongside a published question's
-// open-value choice, or nil when the question has no open choice / no election. The per-ballot-type
+// open-value choices, or nil when the question has none / no election. The per-ballot-type
 // correlation lives in account.OpenChoiceMatcher; buildQuestions only accepts openValue on the types
 // it supports. Best-effort: a chain error yields nil (logged), never fails the read. Manager-gated
 // by the caller (see withMemos).
