@@ -9,16 +9,20 @@ ENV CGO_ENABLED=1 \
 
 RUN apt-get update && \
     apt-get install --no-install-recommends -y \
-      libc6-dev libomp-dev openmpi-common libgomp1 ca-certificates curl && \
+      libc6-dev ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 
 COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go-cache go mod download
+# sequencer-private: vocdoni-sequencer is private until it is published. The token is a BuildKit
+# secret passed to git through the environment of this RUN only, so no layer stores it.
+ENV GOPRIVATE=github.com/vocdoni/vocdoni-sequencer
+RUN --mount=type=cache,target=/go-cache --mount=type=secret,id=seq_token,required=true \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/seq_token)@github.com/vocdoni/vocdoni-sequencer.insteadOf" \
+    GIT_CONFIG_VALUE_0=https://github.com/vocdoni/vocdoni-sequencer \
+    go mod download
 
 COPY . .
-
-ENV WASMER_PATH=/go/pkg/mod/github.com/wasmerio/wasmer-go@v1.0.4/wasmer/packaged/lib/linux-amd64
-ENV LD_LIBRARY_PATH=${WASMER_PATH}
 
 # API target
 FROM base AS api
