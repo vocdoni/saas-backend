@@ -419,6 +419,7 @@ func TestRelayVotesRejectsOutOfProtocolVote(t *testing.T) {
 			requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, "", &apicommon.RelayVotesRequest{
 				Votes: []apicommon.RelayVoteRequest{voteFor(questionA, `{"votes":[1,1,0]}`), voteFor(questionB, tc.pkg)},
 			}, "votes")
+			requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, "", new(voteFor(questionB, tc.pkg)), "vote")
 		})
 	}
 	jobs, _, err := testDB.Jobs(orgAddress, 1, 10, nil)

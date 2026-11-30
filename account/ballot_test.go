@@ -609,12 +609,14 @@ func TestCheckVoteValues(t *testing.T) {
 		{
 			"huge exponent is over budget without computing it",
 			&db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostExponent: math.MaxUint32},
-			[]int{math.MaxInt, 0}, true,
+			[]int{math.MaxInt, 0},
+			true,
 		},
 		{
 			"huge exponent still takes 0 and 1",
 			&db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostExponent: math.MaxUint32},
-			[]int{1, 0}, false,
+			[]int{1, 0},
+			false,
 		},
 	} {
 		c.Run(tc.name, func(c *qt.C) {

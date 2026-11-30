@@ -337,6 +337,22 @@ func TestVotingProcessAuthoringErrors(t *testing.T) {
 		t, http.MethodPost, adminToken, multiTwoOpen, processesCreateEndpoint)
 	c.Assert(multiCreated.ProcessID, qt.Not(qt.Equals), "")
 
+	// the rule keys on the resolved shape: a raw protocol that is a multichoice takes several open
+	// choices, and one that is a singlechoice does not
+	rawMultiTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	rawMultiTwoOpen.Questions[1].Type, rawMultiTwoOpen.Questions[1].TypeSetup = "", db.QuestionTypeSetup{}
+	rawMultiTwoOpen.Questions[1].BallotProtocol = &db.BallotProtocol{MaxCount: 2, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2}
+	rawMultiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
+	rawMultiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, rawMultiTwoOpen, processesCreateEndpoint)
+	c.Assert(rawMultiCreated.ProcessID, qt.Not(qt.Equals), "")
+
+	rawSingleTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	rawSingleTwoOpen.Questions[0].Type, rawSingleTwoOpen.Questions[0].TypeSetup = "", db.QuestionTypeSetup{}
+	rawSingleTwoOpen.Questions[0].BallotProtocol = &db.BallotProtocol{MaxCount: 1, MaxValue: 1}
+	rawSingleTwoOpen.Questions[0].Choices = twoOpen.Questions[0].Choices
+	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, adminToken, rawSingleTwoOpen, processesCreateEndpoint)
+
 	// ranked needs at least two choices to rank -> 400
 	rankedTooFew := newVotingProcessRequest(orgAddress, ids)
 	rankedTooFew.Questions[0].Type = db.VotingTypeRanked
