@@ -1327,8 +1327,9 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	targets := selectStatusTargets(questions, req.Questions)
-	a.enqueueStatusChange(w, vp, targets, status)
+	a.enqueueStatusChange(w, &statusChangeRequest{
+		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status,
+	})
 }
 
 // setVotingProcessQuestionStatusHandler changes the on-chain status of one question.
@@ -1379,7 +1380,7 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	a.enqueueStatusChange(w, vp, targets, status)
+	a.enqueueStatusChange(w, &statusChangeRequest{vp: vp, targets: targets, status: status})
 }
 
 // authorizeStatusChange loads the process + questions and checks the caller's role.
@@ -1428,6 +1429,13 @@ func selectStatusTargets(
 	return targets
 }
 
+// statusChangeRequest is an authorized status change of some of a process's questions.
+type statusChangeRequest struct {
+	vp      *db.VotingProcess
+	targets []db.VotingProcessQuestion
+	status  models.ProcessStatus
+}
+
 // enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
 // on the tx worker pool, serialized under the org lock, and updates the stored status. A busy
 // organization never refuses it: the job stays pending in the lock queue until its turn, and only
@@ -1440,9 +1448,8 @@ func selectStatusTargets(
 // forever. A question in a terminal status (ENDED/CANCELED/RESULTS) that is asked for a
 // different one is an invalid transition and rejects the whole batch with 400 before
 // anything is submitted.
-func (a *API) enqueueStatusChange(
-	w http.ResponseWriter, vp *db.VotingProcess, targets []db.VotingProcessQuestion, status models.ProcessStatus,
-) {
+func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeRequest) {
+	vp, targets, status := req.vp, req.targets, req.status
 	published := make([]db.VotingProcessQuestion, 0, len(targets))
 	for i := range targets {
 		if len(targets[i].UpstreamID) > 0 {
