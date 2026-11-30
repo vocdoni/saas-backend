@@ -5737,6 +5737,7 @@ paths:
         Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
         non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
         temporarily unavailable") while the service has anonymous voting off.
+        The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
         data (handlers.SignRefusalData) is present only when elections are refused (401, data.ballots lists
         every refused one), the voter is (401/404 not_in_census, 401 zero_weight) or the switch is off
         (400 unavailable), as data.reason.
@@ -5811,6 +5812,7 @@ paths:
         no round-1 point was issued; the other signing codes as usual). Public endpoint. Rejected
         (400) for a non-anonymous process — use the sign endpoints there. Refused (400, "anonymous
         voting is temporarily unavailable") while the service has anonymous voting off.
+        The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
         data (handlers.SignRefusalData) is present only when ballots are refused (401, data.ballots lists
         every refused one), the voter is (401/404 not_in_census, 401 zero_weight) or the switch is off
         (400 unavailable), as data.reason.
@@ -6927,6 +6929,7 @@ paths:
         and consumes the per-election signing slot (a question cannot be signed twice).
         Body: authToken, electionId (the question's on-chain election id) and payload (the voter
         address). tokenR is unused.
+        The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
         data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
         or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
       parameters:
@@ -7006,6 +7009,7 @@ paths:
         already succeeded, and every signature, re-signs included, counts toward the election's
         limit (MaxCSPSignaturesPerElection, 10 in total) — past it the election is permanently
         locked for the voter.
+        The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
         data (handlers.SignRefusalData) is present only when ballots are refused (401, data.ballots lists
         every refused one) or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
       parameters:

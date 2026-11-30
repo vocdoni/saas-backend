@@ -360,6 +360,7 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 //	@Description	and consumes the per-election signing slot (a question cannot be signed twice).
 //	@Description	Body: authToken, electionId (the question's on-chain election id) and payload (the voter
 //	@Description	address). tokenR is unused.
+//	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
 //	@Description	or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
 //	@Tags			processes
@@ -636,6 +637,7 @@ type authorizedBallot struct {
 //	@Description	already succeeded, and every signature, re-signs included, counts toward the election's
 //	@Description	limit (MaxCSPSignaturesPerElection, 10 in total) — past it the election is permanently
 //	@Description	locked for the voter.
+//	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when ballots are refused (401, data.ballots lists
 //	@Description	every refused one) or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
 //	@Tags			processes
@@ -767,6 +769,7 @@ type blindBallotAuth struct {
 //	@Description	Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
 //	@Description	non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
 //	@Description	temporarily unavailable") while the service has anonymous voting off.
+//	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when elections are refused (401, data.ballots lists
 //	@Description	every refused one), the voter is (401/404 not_in_census, 401 zero_weight) or the switch is off
 //	@Description	(400 unavailable), as data.reason.
@@ -867,6 +870,7 @@ func (c *CSPHandlers) ProcessBlindPointHandler(w http.ResponseWriter, r *http.Re
 //	@Description	no round-1 point was issued; the other signing codes as usual). Public endpoint. Rejected
 //	@Description	(400) for a non-anonymous process — use the sign endpoints there. Refused (400, "anonymous
 //	@Description	voting is temporarily unavailable") while the service has anonymous voting off.
+//	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when ballots are refused (401, data.ballots lists
 //	@Description	every refused one), the voter is (401/404 not_in_census, 401 zero_weight) or the switch is off
 //	@Description	(400 unavailable), as data.reason.
