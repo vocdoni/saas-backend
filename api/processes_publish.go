@@ -1577,6 +1577,7 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		orgSigner:       orgSigner,
 		waiter:          waiter,
 		release:         release,
+		backoff:         statusChangeEnqueueBackoff,
 	})
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
 }
@@ -1716,10 +1717,10 @@ var (
 	statusChangeEnqueueBackoff = time.Second
 )
 
-// retryEnqueue calls enqueue until it reports true, retrying with backoff up to
+// retryEnqueue calls enqueue until it reports true, retrying after backoff doubled each time up to
 // statusChangeEnqueueRetries times, and reports whether it succeeded. The caller keeps the org tx
 // lock and its job held meanwhile, so no later change overtakes it and the job is not swept.
-func retryEnqueue(enqueue func() bool) bool {
+func retryEnqueue(backoff time.Duration, enqueue func() bool) bool {
 	for retry := 0; ; retry++ {
 		if enqueue() {
 			return true
@@ -1727,7 +1728,7 @@ func retryEnqueue(enqueue func() bool) bool {
 		if retry == statusChangeEnqueueRetries {
 			return false
 		}
-		time.Sleep(statusChangeEnqueueBackoff << retry)
+		time.Sleep(backoff << retry)
 	}
 }
 
@@ -1740,7 +1741,8 @@ type queuedStatusChange struct {
 	org       common.Address
 	orgSigner *ethereum.SignKeys
 	waiter    *orgTxWaiter
-	release   func() // frees the process and organization slots; once-only
+	release   func()        // frees the process and organization slots; once-only
+	backoff   time.Duration // statusChangeEnqueueBackoff when queued, so tests can change it race-free
 }
 
 // runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
@@ -1749,9 +1751,23 @@ type queuedStatusChange struct {
 func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	defer a.heldTxJobs.release(sc.jobID)
 	statusStr := sc.status.String()
-	// record writes the outcome and frees the slots, whatever the write's result
+	var entries []db.QuestionJobResult // once built, a panic records them instead of losing them
+	// record writes the outcome and frees the slots, whatever the write's result. Only a panic
+	// (here or in the tx worker) passes a nil result.
 	record := func(result *db.JobResult, runErr error) {
 		sc.release()
+		if result == nil {
+			runErr = fmt.Errorf("internal error")
+			if entries != nil {
+				for i := range entries {
+					if entries[i].Status != db.JobStatusCompleted && entries[i].Status != db.JobStatusFailed {
+						entries[i].Status, entries[i].Error = db.JobStatusFailed, "internal error"
+					}
+					entries[i].QuestionID = sc.targets[i].ID.Hex() // unset if the panic came while building it
+				}
+				result = &db.JobResult{Status: statusStr, Questions: entries}
+			}
+		}
 		jobStatus, errMsg := db.JobStatusCompleted, ""
 		if runErr != nil {
 			jobStatus, errMsg = db.JobStatusFailed, runErr.Error()
@@ -1776,7 +1792,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		sc.release()
 		if r := recover(); r != nil {
 			log.Errorw(fmt.Errorf("status change %s panicked: %v", sc.jobID, r), "status change panicked")
-			record(nil, fmt.Errorf("internal error"))
+			record(nil, nil)
 		}
 	}()
 	orgLock = sc.waiter.wait()
@@ -1791,7 +1807,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		return
 	}
 	targets := make([]db.VotingProcessQuestion, len(sc.targets))
-	entries := make([]db.QuestionJobResult, len(sc.targets))
+	entries = make([]db.QuestionJobResult, len(sc.targets))
 	toSubmit := make([]int, 0, len(sc.targets))
 	failed := 0
 	for i := range sc.targets {
@@ -1825,7 +1841,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 	if len(toSubmit) == 0 {
 		var err error
 		if failed > 0 {
-			err = fmt.Errorf("%d of %d questions failed to change status", failed, len(entries))
+			err = statusChangeFailed(failed, len(entries))
 		}
 		orgLock.Unlock()
 		record(&db.JobResult{Status: statusStr, Questions: entries}, err)
@@ -1844,11 +1860,11 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		}
 		result := &db.JobResult{Status: statusStr, Questions: entries}
 		if failed > 0 {
-			return result, fmt.Errorf("%d of %d questions failed to change status", failed, len(entries))
+			return result, statusChangeFailed(failed, len(entries))
 		}
 		return result, nil
 	}
-	if !retryEnqueue(func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
+	if !retryEnqueue(sc.backoff, func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
 		for _, i := range toSubmit {
 			entries[i].Status = db.JobStatusFailed
 			entries[i].Error = "tx queue full"
@@ -1858,6 +1874,12 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		return
 	}
 	handedOff = true
+}
+
+// statusChangeFailed is the job error of a status change some of whose targets failed, out of all
+// its targets (no-ops and those failed before submitting included).
+func statusChangeFailed(failed, total int) error {
+	return fmt.Errorf("%d of %d questions failed to change status", failed, total)
 }
 
 // statusChangeUnauthorized is the error of a queued status change whose requester lost the right.

@@ -98,16 +98,12 @@ func TestStatusChangeSlots(t *testing.T) {
 // statusChangeEnqueueRetries times before giving up, and stops at the first success.
 func TestRetryEnqueue(t *testing.T) {
 	c := qt.New(t)
-	backoff := statusChangeEnqueueBackoff
-	statusChangeEnqueueBackoff = time.Millisecond
-	t.Cleanup(func() { statusChangeEnqueueBackoff = backoff })
-
 	calls := 0
-	c.Assert(retryEnqueue(func() bool { calls++; return calls == 3 }), qt.IsTrue)
+	c.Assert(retryEnqueue(time.Millisecond, func() bool { calls++; return calls == 3 }), qt.IsTrue)
 	c.Assert(calls, qt.Equals, 3)
 
 	calls = 0
-	c.Assert(retryEnqueue(func() bool { calls++; return false }), qt.IsFalse)
+	c.Assert(retryEnqueue(time.Millisecond, func() bool { calls++; return false }), qt.IsFalse)
 	c.Assert(calls, qt.Equals, statusChangeEnqueueRetries+1)
 }
 
@@ -165,7 +161,7 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 		a.runQueuedStatusChange(&queuedStatusChange{
 			jobID: jobID, targets: targets, status: status, statusRequester: statusRequester{userID: requester},
 			org: orgAddress, orgSigner: signer,
-			waiter: a.orgTxLocks.enqueue(orgAddress), release: release,
+			waiter: a.orgTxLocks.enqueue(orgAddress), release: release, backoff: time.Millisecond,
 		})
 		job := pollJob(t, jobID)
 		a.statusChangeSlots.mu.Lock()
@@ -210,9 +206,6 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	c.Assert(testDB.UpdateOrganizationUserRole(orgAddress, requester, db.AdminRole), qt.IsNil)
 
 	// a tx queue still full after the retries fails the job
-	backoff := statusChangeEnqueueBackoff
-	statusChangeEnqueueBackoff = time.Millisecond
-	defer func() { statusChangeEnqueueBackoff = backoff }()
 	job = run(full(), questions, models.ProcessStatus_PAUSED)
 	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
 	c.Assert(job.Errors, qt.DeepEquals, []string{"tx queue full"})
@@ -424,6 +417,7 @@ func TestStatusChangeNoOpRereadsStatus(t *testing.T) {
 	vp, _, err := testDB.ProcessWithQuestions(oid)
 	c.Assert(err, qt.IsNil)
 	requester := requestAndParse[apicommon.UserInfo](t, http.MethodGet, token, nil, usersMeEndpoint).ID
+	// read by enqueueStatusChange below, on this goroutine
 	backoff := statusChangeEnqueueBackoff
 	statusChangeEnqueueBackoff = time.Millisecond
 	defer func() { statusChangeEnqueueBackoff = backoff }()
