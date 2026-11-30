@@ -271,7 +271,7 @@ func (a *API) buildQuestions(
 			return nil, errors.ErrInvalidData.Withf(
 				"question %d: only a multichoice question can have more than one openValue choice", i)
 		}
-		// openValue only where "the vote selected the open choice" is well-defined (see
+		// openValue only where "the vote selected an open choice" is well-defined (see
 		// account.OpenChoiceMatcher): ranked ranks every choice on every ballot, and an unnamed
 		// raw protocol has no defined package layout to correlate against.
 		if open > 0 {

@@ -200,10 +200,15 @@ func CheckVoteValues(bp *db.BallotProtocol, votes []int) error {
 		cost, maxCost := new(big.Int), new(big.Int).SetUint64(uint64(bp.MaxTotalCost))
 		exp := new(big.Int).SetUint64(uint64(bp.CostExponent))
 		for _, v := range votes {
+			// v^exp >= 2^32 already exceeds any uint32 budget; computing it would let an untrusted
+			// value and a large costExponent exhaust memory.
+			if uint64(v) >= 2 && bp.CostExponent >= 32 {
+				return fmt.Errorf("vote value %d costs more than the question allows (%d)", v, bp.MaxTotalCost)
+			}
 			cost.Add(cost, new(big.Int).Exp(new(big.Int).SetUint64(uint64(v)), exp, nil))
-		}
-		if cost.Cmp(maxCost) > 0 {
-			return fmt.Errorf("vote costs %s, the question allows at most %d", cost, bp.MaxTotalCost)
+			if cost.Cmp(maxCost) > 0 {
+				return fmt.Errorf("vote costs %s, the question allows at most %d", cost, bp.MaxTotalCost)
+			}
 		}
 	}
 	return nil

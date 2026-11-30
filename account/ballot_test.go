@@ -606,6 +606,16 @@ func TestCheckVoteValues(t *testing.T) {
 		{"quadratic over budget", quadratic, []int{2, 1, 0}, true},
 		{"weighted cost is not checked", &db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostFromWeight: true}, []int{5, 5}, false},
 		{"maxCount 0 falls back to the chain default", &db.BallotProtocol{}, []int{1, 2, 3}, false},
+		{
+			"huge exponent is over budget without computing it",
+			&db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostExponent: math.MaxUint32},
+			[]int{math.MaxInt, 0}, true,
+		},
+		{
+			"huge exponent still takes 0 and 1",
+			&db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostExponent: math.MaxUint32},
+			[]int{1, 0}, false,
+		},
 	} {
 		c.Run(tc.name, func(c *qt.C) {
 			err := CheckVoteValues(tc.bp, tc.votes)
