@@ -1579,6 +1579,8 @@ type statusChangeSlots struct {
 // acquire takes a slot of processID and one of org together, or returns the error of the cap that
 // is full. A noOp change (all its targets already in the requested status) is counted but skips
 // the process cap. The returned release frees both slots; calling it again is a no-op.
+//
+//nolint:revive // flag-parameter: noOp picks the caps that apply, it does not switch behaviour
 func (s *statusChangeSlots) acquire(
 	processID bson.ObjectID, org common.Address, noOp bool,
 ) (release func(), refused *errors.Error) {
