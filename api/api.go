@@ -187,6 +187,8 @@ type API struct {
 	relayTxQueue *txQueue
 	orgTxLocks   *orgTxMutex
 	heldTxJobs   *heldTxJobs
+	// statusChangeSlots caps the status changes queued or running per process
+	statusChangeSlots statusChangeSlots
 	// walletLocks serializes charges against one integrator's prepaid wallet
 	walletLocks *orgTxMutex
 	// censusGrowthLocks makes the pay-per-process growth check and the census write it

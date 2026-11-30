@@ -6838,7 +6838,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Organization transaction in progress (50303), or tx queue full
+          description: Too many pending status changes for this process (50303), retry
+            after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6874,7 +6875,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Organization transaction in progress (50303), or tx queue full
+          description: Too many pending status changes for this process (50303), retry
+            after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
