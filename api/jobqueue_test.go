@@ -423,9 +423,24 @@ func TestOrgTxMutexPriority(t *testing.T) {
 		w.wait().Unlock()
 	}
 
-	// a status change passed once keeps its place after that deadline waiter is served
+	// a deadline waiter queued behind status changes another one unmarked by giving up passes them
 	held = locks.lock(addr)
 	s := locks.enqueueStatusChange(addr)
+	dGone := locks.join(addr, waiterDeadline)
+	d2 = locks.join(addr, waiterDeadline)
+	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{dGone, s, d2}), qt.IsTrue)
+	_, err = dGone.waitCtx(context.Background(), time.Millisecond)
+	c.Assert(err, qt.ErrorIs, errors.ErrOrgTxBusy)
+	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{d2, s}), qt.IsTrue)
+	c.Assert(s.overtaken, qt.IsTrue)
+	c.Assert(slices.Equal(d2.passed, []*orgTxWaiter{s}), qt.IsTrue)
+	held.Unlock()
+	d2.wait().Unlock()
+	s.wait().Unlock()
+
+	// a status change passed once keeps its place after that deadline waiter is served
+	held = locks.lock(addr)
+	s = locks.enqueueStatusChange(addr)
 	d := locks.join(addr, waiterDeadline)
 	c.Assert(slices.Equal(locks.queue(addr).waiters, []*orgTxWaiter{d, s}), qt.IsTrue)
 	held.Unlock()

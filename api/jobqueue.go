@@ -29,6 +29,7 @@ func (q *orgTxLockState) handOff() {
 		return
 	}
 	next := q.waiters[0]
+	q.waiters[0] = nil // the backing array would keep the granted waiter reachable
 	q.waiters = q.waiters[1:]
 	close(next.granted)
 }
@@ -120,6 +121,27 @@ func (o *orgTxMutex) enqueueStatusChange(addr common.Address) *orgTxWaiter {
 	return o.join(addr, waiterStatusChange)
 }
 
+// advanceDeadlineWaiters moves each deadline waiter, in queue order, to where it would join now:
+// after the last plain or deadline waiter and every status change already passed once, marking the
+// status changes it passes. A deadline waiter never moves back, nor past another. The caller holds mu.
+func (q *orgTxLockState) advanceDeadlineWaiters() {
+	at := 0
+	for i := range len(q.waiters) {
+		x := q.waiters[i]
+		if x.kind == waiterDeadline && at < i {
+			for _, sc := range q.waiters[at:i] {
+				sc.overtaken = true
+				x.passed = append(x.passed, sc)
+			}
+			copy(q.waiters[at+1:i+1], q.waiters[at:i])
+			q.waiters[at] = x
+		}
+		if x.kind != waiterStatusChange || x.overtaken {
+			at = i + 1
+		}
+	}
+}
+
 // join takes a place of the given kind in addr's lock queue; see orgTxWaiterKind.
 func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaiter {
 	o.mu.Lock()
@@ -131,22 +153,10 @@ func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaite
 		close(w.granted)
 		return w
 	}
-	at := len(q.waiters)
+	q.waiters = append(q.waiters, w)
 	if kind == waiterDeadline {
-		// behind every plain or deadline waiter and every status change already passed once, so
-		// a stream of deadline waiters cannot starve a status change
-		at = 0
-		for i, x := range q.waiters {
-			if x.kind != waiterStatusChange || x.overtaken {
-				at = i + 1
-			}
-		}
-		for _, x := range q.waiters[at:] {
-			x.overtaken = true
-			w.passed = append(w.passed, x)
-		}
+		q.advanceDeadlineWaiters()
 	}
-	q.waiters = slices.Insert(q.waiters, at, w)
 	return w
 }
 
@@ -183,10 +193,12 @@ func (w *orgTxWaiter) waitCtx(ctx context.Context, timeout time.Duration) (*orgT
 	default:
 	}
 	w.q.waiters = slices.DeleteFunc(w.q.waiters, func(x *orgTxWaiter) bool { return x == w })
-	// nothing went ahead of the status changes this waiter marked, so they can be passed again
+	// nothing went ahead of the status changes this waiter marked, so they can be passed again,
+	// also by the deadline waiters already queued behind them
 	for _, x := range w.passed {
 		x.overtaken = false
 	}
+	w.q.advanceDeadlineWaiters()
 	if cause != nil {
 		return nil, errors.ErrOrgTxBusy.WithErr(cause)
 	}
