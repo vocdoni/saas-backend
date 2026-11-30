@@ -1616,6 +1616,29 @@ func (s *statusChangeSlots) pending(processID bson.ObjectID) int {
 	return s.inUse[processID]
 }
 
+// statusChangeEnqueueRetries bounds how often a status change whose turn finds the tx queue full
+// tries again, after statusChangeEnqueueBackoff doubled on each retry (1s, 2s, 4s). Vars so tests
+// can shorten them.
+var (
+	statusChangeEnqueueRetries = 3
+	statusChangeEnqueueBackoff = time.Second
+)
+
+// retryEnqueue calls enqueue until it reports true, retrying with backoff up to
+// statusChangeEnqueueRetries times, and reports whether it succeeded. The caller keeps the org tx
+// lock and its job held meanwhile, so no later change overtakes it and the job is not swept.
+func retryEnqueue(enqueue func() bool) bool {
+	for retry := 0; ; retry++ {
+		if enqueue() {
+			return true
+		}
+		if retry == statusChangeEnqueueRetries {
+			return false
+		}
+		time.Sleep(statusChangeEnqueueBackoff << retry)
+	}
+}
+
 // queuedStatusChange is an accepted status change waiting for its organization's tx lock.
 type queuedStatusChange struct {
 	jobID     string
@@ -1731,7 +1754,7 @@ func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
 		}
 		return result, nil
 	}
-	if !a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) {
+	if !retryEnqueue(func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
 		orgLock.Unlock()
 		record(nil, fmt.Errorf("tx queue full"))
 		return

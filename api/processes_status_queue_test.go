@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	qt "github.com/frankban/quicktest"
@@ -70,6 +71,23 @@ func TestStatusChangeSlots(t *testing.T) {
 	}
 	c.Assert(slots.inUse, qt.HasLen, 0)
 	c.Assert(slots.orgInUse, qt.HasLen, 0)
+}
+
+// TestRetryEnqueue pins that a status change whose turn finds the tx queue full tries again
+// statusChangeEnqueueRetries times before giving up, and stops at the first success.
+func TestRetryEnqueue(t *testing.T) {
+	c := qt.New(t)
+	backoff := statusChangeEnqueueBackoff
+	statusChangeEnqueueBackoff = time.Millisecond
+	t.Cleanup(func() { statusChangeEnqueueBackoff = backoff })
+
+	calls := 0
+	c.Assert(retryEnqueue(func() bool { calls++; return calls == 3 }), qt.IsTrue)
+	c.Assert(calls, qt.Equals, 3)
+
+	calls = 0
+	c.Assert(retryEnqueue(func() bool { calls++; return false }), qt.IsFalse)
+	c.Assert(calls, qt.Equals, statusChangeEnqueueRetries+1)
 }
 
 // fakePublishedProcess creates a two-question process and marks its questions published READY
@@ -169,7 +187,10 @@ func TestQueuedStatusChangeFreesItsSlot(t *testing.T) {
 	}
 	c.Assert(testDB.UpdateOrganizationUserRole(orgAddress, requester, db.AdminRole), qt.IsNil)
 
-	// a full tx queue fails the job
+	// a tx queue still full after the retries fails the job
+	backoff := statusChangeEnqueueBackoff
+	statusChangeEnqueueBackoff = time.Millisecond
+	defer func() { statusChangeEnqueueBackoff = backoff }()
 	job = run(full(), questions, models.ProcessStatus_PAUSED)
 	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
 	c.Assert(job.Errors, qt.DeepEquals, []string{"tx queue full"})
