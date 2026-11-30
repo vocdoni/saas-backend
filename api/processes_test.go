@@ -330,23 +330,7 @@ func TestVotingProcessAuthoringErrors(t *testing.T) {
 	cumulativeTwoOpen.Questions[0].Choices = twoOpen.Questions[0].Choices
 	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, adminToken, cumulativeTwoOpen, processesCreateEndpoint)
 
-	// two openValue choices on multichoice -> accepted, one per written-in name
-	multiTwoOpen := newVotingProcessRequest(orgAddress, ids)
-	multiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
-	multiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
-		t, http.MethodPost, adminToken, multiTwoOpen, processesCreateEndpoint)
-	c.Assert(multiCreated.ProcessID, qt.Not(qt.Equals), "")
-
-	// the rule keys on the resolved shape: a raw protocol that is a multichoice takes several open
-	// choices, and one that is a singlechoice does not
-	rawMultiTwoOpen := newVotingProcessRequest(orgAddress, ids)
-	rawMultiTwoOpen.Questions[1].Type, rawMultiTwoOpen.Questions[1].TypeSetup = "", db.QuestionTypeSetup{}
-	rawMultiTwoOpen.Questions[1].BallotProtocol = &db.BallotProtocol{MaxCount: 2, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2}
-	rawMultiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
-	rawMultiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
-		t, http.MethodPost, adminToken, rawMultiTwoOpen, processesCreateEndpoint)
-	c.Assert(rawMultiCreated.ProcessID, qt.Not(qt.Equals), "")
-
+	// a raw protocol that resolves to singlechoice takes a single open choice too: the rule keys on the resolved shape
 	rawSingleTwoOpen := newVotingProcessRequest(orgAddress, ids)
 	rawSingleTwoOpen.Questions[0].Type, rawSingleTwoOpen.Questions[0].TypeSetup = "", db.QuestionTypeSetup{}
 	rawSingleTwoOpen.Questions[0].BallotProtocol = &db.BallotProtocol{MaxCount: 1, MaxValue: 1}
@@ -406,6 +390,23 @@ func TestVotingProcessAuthoringErrors(t *testing.T) {
 	count, err := testDB.CountVotingProcesses(orgAddress, db.AllProcesses)
 	qt.Assert(t, err, qt.IsNil)
 	qt.Assert(t, count, qt.Equals, int64(0))
+
+	// the creates below succeed, so they run after the no-orphaned-draft check above
+	// two openValue choices on multichoice -> accepted, one per written-in name
+	multiTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	multiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
+	multiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, multiTwoOpen, processesCreateEndpoint)
+	c.Assert(multiCreated.ProcessID, qt.Not(qt.Equals), "")
+
+	// a raw protocol that resolves to multichoice takes several open choices too
+	rawMultiTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	rawMultiTwoOpen.Questions[1].Type, rawMultiTwoOpen.Questions[1].TypeSetup = "", db.QuestionTypeSetup{}
+	rawMultiTwoOpen.Questions[1].BallotProtocol = &db.BallotProtocol{MaxCount: 2, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2}
+	rawMultiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
+	rawMultiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, rawMultiTwoOpen, processesCreateEndpoint)
+	c.Assert(rawMultiCreated.ProcessID, qt.Not(qt.Equals), "")
 
 	// a raw ballotProtocol override satisfies the ballot-shape requirement even without a type,
 	// and the type is inferred back from it: one field valued 0..1 over two choices is a
