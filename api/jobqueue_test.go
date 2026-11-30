@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	stderrors "errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -192,4 +193,136 @@ func TestPublishWorkerStopsWithoutClaim(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(vp.PublishInProgress(), qt.IsTrue)
 	c.Assert(vp.Published, qt.IsFalse)
+}
+
+// queuedWaiters returns how many waiters addr's tx lock has.
+func queuedWaiters(o *orgTxMutex, addr common.Address) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.queue(addr).waiters)
+}
+
+// awaitQueuedWaiters blocks until addr's tx lock has n waiters, so a test knows a goroutine has
+// taken its place in line before it goes on.
+func awaitQueuedWaiters(t *testing.T, o *orgTxMutex, addr common.Address, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for queuedWaiters(o, addr) != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("got %d waiters, want %d", queuedWaiters(o, addr), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestOrgTxMutexFIFO pins that an organization's tx lock is granted in arrival order across lock,
+// lockCtx and enqueue, and that tryLock never overtakes a queued waiter.
+func TestOrgTxMutexFIFO(t *testing.T) {
+	c := qt.New(t)
+	locks := newOrgTxMutex()
+	addr := common.Address{0xdd}
+
+	restore := orgTxLockTimeout
+	orgTxLockTimeout = time.Minute
+	defer func() { orgTxLockTimeout = restore }()
+
+	held := locks.lock(addr)
+	order := make(chan string, 3)
+	go func() {
+		l := locks.lock(addr)
+		order <- "lock"
+		l.Unlock()
+	}()
+	awaitQueuedWaiters(t, locks, addr, 1)
+	go func() {
+		l, err := locks.lockCtx(context.Background(), addr)
+		if err != nil {
+			order <- err.Error()
+			return
+		}
+		order <- "lockCtx"
+		l.Unlock()
+	}()
+	awaitQueuedWaiters(t, locks, addr, 2)
+	// the place is fixed by enqueue, before anyone waits on it
+	third := locks.enqueue(addr)
+	_, ok := locks.tryLock(addr)
+	c.Assert(ok, qt.IsFalse)
+
+	held.Unlock()
+	c.Assert(<-order, qt.Equals, "lock")
+	c.Assert(<-order, qt.Equals, "lockCtx")
+	l := third.wait()
+	_, ok = locks.tryLock(addr)
+	c.Assert(ok, qt.IsFalse)
+	l.Unlock()
+	got, ok := locks.tryLock(addr)
+	c.Assert(ok, qt.IsTrue)
+	got.Unlock()
+}
+
+// TestOrgTxMutexGiveUp pins that a waiter that gives up leaves the line without consuming a grant,
+// that one granted while giving up keeps the lock, and that a second Unlock grants nobody else.
+func TestOrgTxMutexGiveUp(t *testing.T) {
+	c := qt.New(t)
+	locks := newOrgTxMutex()
+	addr := common.Address{0xee}
+
+	restore := orgTxLockTimeout
+	orgTxLockTimeout = 20 * time.Millisecond
+	defer func() { orgTxLockTimeout = restore }()
+
+	// a timed-out lockCtx is removed, and the next release goes to the waiter behind it
+	held := locks.lock(addr)
+	_, err := locks.lockCtx(context.Background(), addr)
+	c.Assert(err, qt.ErrorIs, errors.ErrOrgTxBusy)
+	c.Assert(queuedWaiters(locks, addr), qt.Equals, 0)
+	next := locks.enqueue(addr)
+	held.Unlock()
+	l, err := next.waitCtx(context.Background(), 5*time.Second)
+	c.Assert(err, qt.IsNil)
+
+	// a second Unlock of the same hold grants only the first waiter
+	first := locks.enqueue(addr)
+	second := locks.enqueue(addr)
+	l.Unlock()
+	l.Unlock()
+	<-first.granted
+	select {
+	case <-second.granted:
+		c.Fatal("a second Unlock granted the lock to another waiter")
+	default:
+	}
+	first.wait().Unlock()
+	second.wait().Unlock()
+
+	// a waiter granted while it gives up keeps the lock. The test holds mu, so the waiter's
+	// canceled context makes it give up and block on mu, and the grant (held's Unlock, done here
+	// under mu) lands before it can leave the line; either way it must end up holding the lock.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 100 {
+		held := locks.lock(addr)
+		w := locks.enqueue(addr)
+		res := make(chan *orgTxLock, 1)
+		locks.mu.Lock()
+		go func() {
+			l, err := w.waitCtx(canceled, time.Hour)
+			if err != nil {
+				l = nil
+			}
+			res <- l
+		}()
+		runtime.Gosched()
+		held.once.Do(locks.queue(addr).handOff)
+		locks.mu.Unlock()
+		got := <-res
+		c.Assert(got, qt.Not(qt.IsNil))
+		_, ok := locks.tryLock(addr)
+		c.Assert(ok, qt.IsFalse)
+		got.Unlock()
+		free, ok := locks.tryLock(addr)
+		c.Assert(ok, qt.IsTrue)
+		free.Unlock()
+	}
 }
