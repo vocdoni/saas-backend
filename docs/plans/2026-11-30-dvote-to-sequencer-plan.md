@@ -1605,3 +1605,34 @@ Step 2: commit
 | `apiclient.PollInterval` / `DefaultRetries` | `$DV/apiclient/helpers.go:26` `DefaultMinerTargetBlockTime/2`, `client.go:34 = 3` | `$SEQ/apiclient/helpers.go:22` `types.DefaultBlockTime/2` (`types/consts.go:11` 10 s), `client.go:39 = 3` | confirmed (5 s and 3 in both) |
 | `electionprice` JSON, `SetBasePrice`, `SetCapacity` | `$DV/…/electionprice.go` `Calculator`/`Factors`, `:222,230` | `$SEQ/…/electionprice.go:125-131`, `:241,249` | confirmed (struct tags identical; setters identical) |
 | `electionprice.Price` | `$DV:164` | `$SEQ:157` | differs in text (FMA rule above); same result on amd64 |
+
+## Pre-flight amendments
+The pre-flight audit (2026-11-30) amended this plan: CI caches are off under `sequencer-private`
+(owner decision), token-leak checks grep inside the containers, and the Merge and release steps
+3 and 5-8 are replaced by:
+
+```
+3. Merge order: #846 (`feature/remove-zk-stuff`) merges first. Then rebase this branch on `main`
+   (`git -c commit.gpgsign=false rebase main`), re-run task 1 step 7's lint with `--new-from-rev main`,
+   retarget the PR to `main`, and merge it once CI is green (lint, test with the full `api` suite, swag).
+   The `/integration` retarget follows as its own PR.
+5. Owner OK required before: the F1 cache decision, creating the secret, each push, opening the PR,
+   the merge, the deploy of the new image, and the later commit that removes every
+   `sequencer-private` piece. That commit also restores the caches (F1), and the owner revokes the
+   token and deletes `secrets.SEQUENCER_READ_TOKEN` with it.
+6. After the merge, before any deploy:
+   a. note the digest of the image DEV runs now (`docker inspect --format '{{index .RepoDigests 0}}'`
+      on the host, or the package page): it is the rollback target;
+   b. watch the `docker-release` job of the merge commit: it is the first run of the BuildKit secret
+      in CI. If it fails, nothing is deployed; fix forward on a branch.
+7. Post-release checks on DEV: the log line `Vocdoni account initialized … chainID=…`; `/ping` 200;
+   one vote relay completes; the "bearer token is not sent" warning appears at most once per client,
+   at startup.
+8. Rollback: if a check in 7 fails, redeploy the digest from 6a and tell the owner before any fix.
+   No data migration or config change shipped, so the old image runs against the same database.
+```
+
+## Gate amendments
+The gate audit added one AC4 row, accepted (ruling R8):
+
+| (new) redirects | dvote `apiclient/client.go` `NewWithURLAndBearer`: plain `http.Client`, follows up to 10 redirects to any host | sequencer `apiclient/client.go:104-131,179` `checkRedirect` refuses another host, another port or an https→http downgrade | confirmed | An endpoint that redirects to another host fails `account.New` at startup. `VOCDONI_VOCDONIAPI` must be the final URL: check the DEV, STG and LTS values before each deploy. |
