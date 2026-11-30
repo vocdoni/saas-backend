@@ -134,24 +134,36 @@ func MaxChoiceValue(choices []db.Choice) uint32 {
 }
 
 // OpenChoiceMatcher returns a predicate reporting whether a decoded vote package (its votes values)
-// selected the question's open-value choice, or nil when the question has no open choice or its
+// selected any of the question's open-value choices, or nil when the question has no open choice or its
 // ballot layout gives "selected" no meaning: ranked ranks every choice on every ballot, and an
 // unnamed protocol has no defined layout. Layouts follow BallotProtocolFromType — singlechoice's
 // single field holds the chosen Choice.Value; multichoice and cumulative carry one field per choice
 // (by position in the choices slice), holding a 0/1 selection flag and a credit amount respectively.
 func OpenChoiceMatcher(qType string, choices []db.Choice) func(votes []int) bool {
-	open := slices.IndexFunc(choices, func(c db.Choice) bool { return c.OpenValue })
-	if open == -1 {
+	var open []int
+	for i := range choices {
+		if choices[i].OpenValue {
+			open = append(open, i)
+		}
+	}
+	if len(open) == 0 {
 		return nil
+	}
+	// anyOpen reports whether the vote marked an open choice; the index guard keeps a short package from panicking.
+	anyOpen := func(votes []int, selected func(i int) bool) bool {
+		return slices.ContainsFunc(open, func(i int) bool { return i < len(votes) && selected(i) })
 	}
 	switch qType {
 	case db.VotingTypeSingleChoice:
-		want := int(choices[open].Value)
-		return func(votes []int) bool { return len(votes) == 1 && votes[0] == want }
+		return func(votes []int) bool {
+			return len(votes) == 1 && slices.ContainsFunc(open, func(i int) bool {
+				return votes[0] == int(choices[i].Value)
+			})
+		}
 	case db.VotingTypeMultiChoice:
-		return func(votes []int) bool { return open < len(votes) && votes[open] == 1 }
+		return func(votes []int) bool { return anyOpen(votes, func(i int) bool { return votes[i] == 1 }) }
 	case db.VotingTypeCumulative:
-		return func(votes []int) bool { return open < len(votes) && votes[open] > 0 }
+		return func(votes []int) bool { return anyOpen(votes, func(i int) bool { return votes[i] > 0 }) }
 	default:
 		return nil
 	}

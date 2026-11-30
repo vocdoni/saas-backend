@@ -210,6 +210,21 @@ func TestOpenChoiceMatcher(t *testing.T) {
 		c.Assert(OpenChoiceMatcher(db.VotingTypeSingleChoice, choices(3)), qt.IsNil)
 	})
 
+	c.Run("multichoice matches any of several open choices", func(c *qt.C) {
+		choices := []db.Choice{
+			{Value: 0},
+			{Value: 1, OpenValue: true},
+			{Value: 2, OpenValue: true},
+		}
+		match := OpenChoiceMatcher(db.VotingTypeMultiChoice, choices)
+		c.Assert(match, qt.Not(qt.IsNil))
+		c.Assert(match([]int{0, 1, 0}), qt.IsTrue)  // first open choice
+		c.Assert(match([]int{0, 0, 1}), qt.IsTrue)  // second open choice
+		c.Assert(match([]int{0, 1, 1}), qt.IsTrue)  // both: still one memo per vote
+		c.Assert(match([]int{1, 0, 0}), qt.IsFalse) // closed choice only
+		c.Assert(match([]int{0, 0}), qt.IsFalse)    // second open index past the end
+	})
+
 	c.Run("singlechoice matches the open choice's value", func(c *qt.C) {
 		choices := []db.Choice{
 			{Value: 1, OpenValue: true},
