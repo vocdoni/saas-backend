@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -11,16 +10,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"github.com/vocdoni/saas-backend/pricing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
@@ -1304,14 +1302,10 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 // setVotingProcessQuestionsStatusHandler changes the on-chain status of many questions.
 //
 //	@Summary		Change status of many questions
-//	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
-//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
-//	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
-//	@Description	A request whose targets already have the status completes at once only when no other change of the
-//	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
-//	@Description	answers 503 50303). One publish or end date change of the organization sent meanwhile can go ahead of it.
-//	@Description	The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
-//	@Description	(after a short retry).
+//	@Description	Sends one SET_PROCESS_STATUS transaction per question that is not already in the status, in one
+//	@Description	batch, and answers 202 at once. The job completes once they are mined (normally within two blocks);
+//	@Description	a dropped transaction fails its entry after up to about 15 minutes, or longer while the organization
+//	@Description	recovers one, so keep polling.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1320,7 +1314,8 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Param			request		body		apicommon.SetQuestionsStatusRequest	true	"Target status + questions"
 //	@Success		202			{object}	apicommon.EnqueuedResponse
 //	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
-//	@Failure		503			{object}	errors.Error	"Too many pending status changes of the process or org (50303), retry after Retry-After"
+//	@Failure		409			{object}	errors.Error	"A previous change of a question is not mined yet (40905); retry in a few seconds"
+//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry later"
 //	@Router			/processes/{processId}/questions/status [put]
 func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -1341,23 +1336,14 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	a.enqueueStatusChange(w, &statusChangeRequest{
-		vp: vp, targets: selectStatusTargets(questions, req.Questions), status: status,
-		statusRequester: statusChangeRequester(r),
-	})
+	a.changeQuestionsStatus(w, r, vp, selectStatusTargets(questions, req.Questions), status)
 }
 
 // setVotingProcessQuestionStatusHandler changes the on-chain status of one question.
 //
 //	@Summary		Change status of one question
-//	@Description	A change is validated again at its turn: its entries can fail if an earlier queued change
-//	@Description	moved the question to a terminal status, or if the caller lost the manager or admin role
-//	@Description	or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
-//	@Description	A request whose targets already have the status completes at once only when no other change of the
-//	@Description	process is pending; otherwise it queues behind them (at most one such extra per process, another
-//	@Description	answers 503 50303). One publish or end date change of the organization sent meanwhile can go ahead of it.
-//	@Description	The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
-//	@Description	(after a short retry).
+//	@Description	Sends the SET_PROCESS_STATUS transaction and answers 202 at once; the job completes once it is
+//	@Description	mined (see the many-questions endpoint).
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1367,7 +1353,8 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Param			request		body		apicommon.SetProcessStatusRequest	true	"Target status"
 //	@Success		202			{object}	apicommon.EnqueuedResponse
 //	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
-//	@Failure		503			{object}	errors.Error	"Too many pending status changes of the process or org (50303), retry after Retry-After"
+//	@Failure		409			{object}	errors.Error	"A previous change of the question is not mined yet (40905); retry in a few seconds"
+//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry later"
 //	@Router			/processes/{processId}/questions/{questionId}/status [put]
 func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -1403,9 +1390,7 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	a.enqueueStatusChange(w, &statusChangeRequest{
-		vp: vp, targets: targets, status: status, statusRequester: statusChangeRequester(r),
-	})
+	a.changeQuestionsStatus(w, r, vp, targets, status)
 }
 
 // authorizeStatusChange loads the process + questions and checks the caller's role.
@@ -1433,25 +1418,6 @@ func (a *API) authorizeStatusChange(
 	return vp, questions, true
 }
 
-// statusRequester identifies who asked for a status change, so their right can be checked again at its turn.
-type statusRequester struct {
-	userID uint64
-	// sessionVersion is the JWT session's version: a credential change since then revoked it
-	sessionVersion uint64
-	apiKeyHash     string // the hash of the API key used, empty for a JWT session
-}
-
-// statusChangeRequester returns the requester of r.
-func statusChangeRequester(r *http.Request) statusRequester {
-	user, _ := apicommon.UserFromContext(r.Context()) // there: authorizeStatusChange checked it
-	// for a JWT session, userFromToken matched the token's version against this one
-	req := statusRequester{userID: user.ID, sessionVersion: user.SessionVersion}
-	if key, ok := apicommon.APIKeyFromContext(r.Context()); ok {
-		req.apiKeyHash = key.Hash
-	}
-	return req
-}
-
 // selectStatusTargets returns the published questions matching the requested ids, or every
 // published question when no ids are given.
 func selectStatusTargets(
@@ -1473,28 +1439,13 @@ func selectStatusTargets(
 	return targets
 }
 
-// statusChangeRequest is an authorized status change of some of a process's questions.
-type statusChangeRequest struct {
-	vp      *db.VotingProcess
-	targets []db.VotingProcessQuestion
-	status  models.ProcessStatus
-	statusRequester
-}
-
-// enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
-// on the tx worker pool, serialized under the org lock, and updates the stored status. A busy
-// organization never refuses it: the job stays pending in the lock queue until its turn, and only
-// the caps on pending changes (statusChangeSlots) answer 503.
-//
-// Each question's outcome is recorded individually in the job result (result.questions): a
-// chain rejection of one question no longer abandons the rest of the batch. A question that
-// is already in the requested status is a successful no-op — the chain would reject the
-// redundant transition, so submitting it would make a retry of a half-applied batch fail
-// forever. A question in a terminal status (ENDED/CANCELED/RESULTS) that is asked for a
-// different one is an invalid transition and rejects the whole batch with 400 before
-// anything is submitted.
-func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeRequest) {
-	vp, targets, status := req.vp, req.targets, req.status
+// changeQuestionsStatus sends a SET_PROCESS_STATUS tx per published target not already in status
+// (a no-op: the chain refuses it), in one ledger batch, and answers 202 with the job. A terminal
+// target refuses the request with 400, one with a change still being applied with 409.
+func (a *API) changeQuestionsStatus(
+	w http.ResponseWriter, r *http.Request, vp *db.VotingProcess,
+	targets []db.VotingProcessQuestion, status models.ProcessStatus,
+) {
 	published := make([]db.VotingProcessQuestion, 0, len(targets))
 	for i := range targets {
 		if len(targets[i].UpstreamID) > 0 {
@@ -1504,6 +1455,31 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 	if len(published) == 0 {
 		errors.ErrMalformedBody.Withf("no published questions to update").Write(w)
 		return
+	}
+	// a target with a change still being confirmed has a stored status about to move: refuse before
+	// judging no-ops, then judge them on a read made after that check
+	ids := make([]bson.ObjectID, len(published))
+	for i := range published {
+		ids[i] = published[i].ID
+	}
+	busy, err := a.db.HasUnappliedOrgTx(ids, false)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	if busy {
+		errors.ErrQuestionChangePending.Write(w)
+		return
+	}
+	fresh, err := a.db.QuestionsByProcess(vp.ID)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	for i := range published {
+		if k := slices.IndexFunc(fresh, func(q db.VotingProcessQuestion) bool { return q.ID == published[i].ID }); k >= 0 {
+			published[i].Status = fresh[k].Status
+		}
 	}
 	// stored uppercase to match the vochain (status.String() is already uppercase).
 	statusStr := status.String()
@@ -1516,39 +1492,17 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
-	// shortcut: no-ops are judged on the stored status, which a failed write in submitStatusChange leaves
-	// behind until the status syncer reconciles it; in that window a no-op completes without a tx.
-	idle := len(toSubmit) == 0 && a.statusChangeSlots.pending(vp.ID) == 0
-	if idle {
-		// a change frees its slot only after writing its statuses, so once pending() is 0 no
-		// earlier change can still write them: re-classify on a read made after that check
-		fresh, loaded := a.reloadStatusTargets(w, vp.ID, published)
-		if !loaded {
-			return
-		}
-		published = fresh
-		if entries, toSubmit, ok = classifyStatusTargets(w, published, statusStr); !ok {
-			return
-		}
+	jobID, err := apicommon.NewJobID()
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
 	}
-	if idle && len(toSubmit) == 0 {
-		// everything is already in the requested status and no earlier change of this process is
-		// still queued to move it: record a completed job without the lock, the queue or the chain.
-		jobID, err := apicommon.NewJobID()
-		if err != nil {
-			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-			return
-		}
-		result := &db.JobResult{Status: statusStr, Questions: entries}
-		if err := a.db.CreateTxJobWithResult(jobID, db.JobTypeSetProcessStatus, org.Address, result); err != nil {
-			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-			return
-		}
-		if err := a.db.SetJobStatus(jobID, db.JobStatusCompleted, result, ""); err != nil {
-			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-			return
-		}
-		apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
+	if len(toSubmit) == 0 {
+		// everything is already in the requested status: an empty batch, which FinishJob completes
+		a.submitLedgerJob(w, r, ledgerJob{
+			jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address,
+			result: &db.JobResult{Status: statusStr, Questions: entries}, batch: orgtx.Batch{Org: org.Address},
+		})
 		return
 	}
 	orgSigner, err := account.OrganizationSigner(a.secret, org.SignerSeedValue(), org.Nonce)
@@ -1556,41 +1510,30 @@ func (a *API) enqueueStatusChange(w http.ResponseWriter, req *statusChangeReques
 		errors.ErrGenericInternalServerError.Withf("could not restore organization signer: %v", err).Write(w)
 		return
 	}
-	// a change that is all no-ops here still queues, to be re-validated after the pending ones
-	release, refused := a.statusChangeSlots.acquire(vp.ID, org.Address, len(toSubmit) == 0)
-	if refused != nil {
-		refused.Write(w)
-		return
+	// prepared before the ledger's lock: building and funding read the chain
+	var txs []orgtx.PreparedTx
+	var funded []*models.Tx
+	for _, i := range toSubmit {
+		q := &published[i]
+		tx, err := a.account.BuildSetProcessStatusTx(q.UpstreamID, status)
+		if err == nil {
+			tx, _, err = a.account.FundTransaction(tx, org.Address)
+		}
+		if err != nil {
+			log.Warnw("could not prepare a status change", "question", q.ID.Hex(), "error", err)
+			entries[i].Status, entries[i].Error = db.JobStatusFailed, "could not prepare the transaction"
+			continue
+		}
+		funded = append(funded, tx)
+		txs = append(txs, orgtx.PreparedTx{
+			Kind: db.OrgTxStatus, JobID: jobID, ProcessID: vp.ID, QuestionID: q.ID, Target: statusStr,
+		})
 	}
-	jobID, err := apicommon.NewJobID()
-	if err != nil {
-		release()
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-		return
-	}
-	if err := a.db.CreateTxJob(jobID, db.JobTypeSetProcessStatus, org.Address); err != nil {
-		release()
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-		return
-	}
-	// the place in the organization's lock queue is taken before answering, so changes sent one
-	// after another are applied in that order
-	a.heldTxJobs.hold(jobID)
-	waiter := a.orgTxLocks.enqueueStatusChange(org.Address)
-	go a.runQueuedStatusChange(&queuedStatusChange{
-		jobID:           jobID,
-		targets:         published,
-		status:          status,
-		statusRequester: req.statusRequester,
-		org:             org.Address,
-		orgSigner:       orgSigner,
-		waiter:          waiter,
-		release:         release,
-		backoff:         statusChangeEnqueueBackoff,
-		retries:         statusChangeEnqueueRetries,
-		lockWait:        statusChangeLockWait,
+	a.submitLedgerJob(w, r, ledgerJob{
+		jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address,
+		result: &db.JobResult{Status: statusStr, Questions: entries},
+		batch:  orgtx.Batch{Org: org.Address, Txs: txs, Sign: a.signAt(orgSigner, funded)},
 	})
-	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
 }
 
 // classifyStatusTargets validates every transition before anything is submitted and sets aside
@@ -1621,413 +1564,6 @@ func classifyStatusTargets(
 		}
 	}
 	return entries, toSubmit, true
-}
-
-// reloadStatusTargets returns a copy of targets carrying their current stored status. It answers
-// and reports false when the process cannot be loaded or a target is gone (404 when deleted).
-func (a *API) reloadStatusTargets(
-	w http.ResponseWriter, processID bson.ObjectID, targets []db.VotingProcessQuestion,
-) ([]db.VotingProcessQuestion, bool) {
-	_, questions, err := a.db.ProcessWithQuestions(processID)
-	if errors.Is(err, db.ErrNotFound) {
-		errors.ErrProcessNotFound.Write(w)
-		return nil, false
-	}
-	if err != nil {
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-		return nil, false
-	}
-	current := make(map[bson.ObjectID]string, len(questions))
-	for i := range questions {
-		current[questions[i].ID] = questions[i].Status
-	}
-	fresh := slices.Clone(targets)
-	for i := range fresh {
-		status, found := current[fresh[i].ID]
-		if !found {
-			errors.ErrProcessNotFound.Withf("question not found").Write(w)
-			return nil, false
-		}
-		fresh[i].Status = status
-	}
-	return fresh, true
-}
-
-// maxPendingStatusChanges caps the status changes of one process queued or running at once.
-const maxPendingStatusChanges = 4
-
-// maxPendingOrgStatusChanges caps those of one organization, so its processes together cannot
-// grow its tx lock queue without bound.
-const maxPendingOrgStatusChanges = 8
-
-var (
-	errProcessStatusChangesFull = errors.ErrOrgTxBusy.Withf("too many pending status changes for this process")
-	errOrgStatusChangesFull     = errors.ErrOrgTxBusy.Withf("too many pending status changes for this organization")
-)
-
-// statusChangeSlots counts, per process and per organization, the status changes queued or
-// running in this service process. The zero value is ready to use.
-type statusChangeSlots struct {
-	mu        sync.Mutex
-	inUse     map[bson.ObjectID]int
-	extraNoOp map[bson.ObjectID]int // the no-op change let past a full process cap, at most one
-	orgInUse  map[common.Address]int
-}
-
-// acquire takes a slot of processID and one of org together, or returns the error of the cap that
-// is full. A noOp change (all its targets already in the requested status) may take one extra slot
-// past a full process cap, so an idempotent retry is not refused. The returned release frees the
-// slots taken; calling it again is a no-op.
-//
-//nolint:revive // flag-parameter: noOp picks the caps that apply, it does not switch behaviour
-func (s *statusChangeSlots) acquire(
-	processID bson.ObjectID, org common.Address, noOp bool,
-) (release func(), refused *errors.Error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	processCounts := s.inUse
-	if s.inUse[processID] >= maxPendingStatusChanges {
-		if !noOp || s.extraNoOp[processID] > 0 {
-			return nil, &errProcessStatusChangesFull
-		}
-		processCounts = s.extraNoOp
-	}
-	if s.orgInUse[org] >= maxPendingOrgStatusChanges {
-		return nil, &errOrgStatusChangesFull
-	}
-	if s.inUse == nil {
-		s.inUse = make(map[bson.ObjectID]int)
-		s.extraNoOp = make(map[bson.ObjectID]int)
-		s.orgInUse = make(map[common.Address]int)
-		processCounts = s.inUse
-	}
-	processCounts[processID]++
-	s.orgInUse[org]++
-	return sync.OnceFunc(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		decrement(processCounts, processID)
-		decrement(s.orgInUse, org)
-	}), nil
-}
-
-// decrement lowers m[k] by one, deleting it at zero so the map does not grow with every key seen.
-func decrement[K comparable](m map[K]int, k K) {
-	if m[k] <= 1 {
-		delete(m, k)
-		return
-	}
-	m[k]--
-}
-
-// pending reports how many status changes of processID are queued or running.
-func (s *statusChangeSlots) pending(processID bson.ObjectID) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.inUse[processID] + s.extraNoOp[processID]
-}
-
-// statusChangeEnqueueRetries bounds how often a status change whose turn finds the tx queue full
-// tries again, after statusChangeEnqueueBackoff doubled on each retry (100, 200, 400 ms). It holds
-// the org tx lock meanwhile, so the total stays well under orgTxLockTimeout. Vars so tests can shorten them.
-var (
-	statusChangeEnqueueRetries = 3
-	statusChangeEnqueueBackoff = 100 * time.Millisecond
-)
-
-// statusChangeLockWait bounds how long a queued status change waits for its turn on the organization's
-// tx lock before failing its job. It is generous: a holder may be mining for minutes. A var for tests.
-var statusChangeLockWait = 30 * time.Minute
-
-// retryEnqueue calls enqueue until it reports true, retrying after backoff doubled each time up to
-// retries times, and reports whether it succeeded. The caller keeps the org tx
-// lock and its job held meanwhile, so no later change overtakes it and the job is not swept.
-func retryEnqueue(retries int, backoff time.Duration, enqueue func() bool) bool {
-	for retry := 0; ; retry++ {
-		if enqueue() {
-			return true
-		}
-		if retry == retries {
-			return false
-		}
-		time.Sleep(backoff << retry)
-	}
-}
-
-// queuedStatusChange is an accepted status change waiting for its organization's tx lock.
-type queuedStatusChange struct {
-	jobID   string
-	targets []db.VotingProcessQuestion // published targets, as validated when accepted
-	status  models.ProcessStatus
-	statusRequester
-	org       common.Address
-	orgSigner *ethereum.SignKeys
-	waiter    *orgTxWaiter
-	release   func()        // frees the process and organization slots; once-only
-	backoff   time.Duration // statusChangeEnqueueBackoff when queued, so tests can change it race-free
-	retries   int           // statusChangeEnqueueRetries when queued, for the same reason
-	lockWait  time.Duration // statusChangeLockWait when queued, for the same reason
-}
-
-// runQueuedStatusChange waits for the organization's tx lock, checks again that the requester may
-// change statuses (a role or API key revoked while the change waited fails it) and re-validates the targets
-// against their current stored status, then hands the submits to the tx queue.
-func (a *API) runQueuedStatusChange(sc *queuedStatusChange) {
-	defer a.heldTxJobs.release(sc.jobID)
-	statusStr := sc.status.String()
-	var entries []db.QuestionJobResult // once built, a panic records them instead of losing them
-	var written atomic.Bool
-	// record writes the outcome and frees the slots, whatever the write's result, unless an earlier
-	// call wrote it: a panic after that must not overwrite it. Only a panic (here or in the tx
-	// worker) passes a nil result.
-	record := func(result *db.JobResult, runErr error) {
-		sc.release()
-		if written.Load() {
-			return
-		}
-		if result == nil {
-			runErr = fmt.Errorf("internal error")
-			if entries != nil {
-				for i := range entries {
-					if entries[i].Status != db.JobStatusCompleted && entries[i].Status != db.JobStatusFailed {
-						entries[i].Status, entries[i].Error = db.JobStatusFailed, "internal error"
-					}
-					entries[i].QuestionID = sc.targets[i].ID.Hex() // unset if the panic came while building it
-				}
-				result = &db.JobResult{Status: statusStr, Questions: entries}
-			}
-		}
-		jobStatus, errMsg := db.JobStatusCompleted, ""
-		if runErr != nil {
-			jobStatus, errMsg = db.JobStatusFailed, runErr.Error()
-		}
-		if e := a.db.SetJobStatus(sc.jobID, jobStatus, result, errMsg); e != nil {
-			log.Warnw("could not record status change job", "jobId", sc.jobID, "error", e)
-		}
-		written.Store(true)
-	}
-	var orgLock *orgTxLock
-	handedOff, gaveUp := false, false
-	defer func() {
-		if handedOff {
-			return // the task owns the lock and the slots now
-		}
-		// the lock and the slots are freed before the outcome is written (on every path), so a
-		// slow write cannot keep them
-		if orgLock == nil && !gaveUp {
-			// exited before taking its turn: the queued place is granted sooner or later, so take and free it
-			orgLock = sc.waiter.wait()
-		}
-		if orgLock != nil {
-			orgLock.Unlock()
-		}
-		sc.release()
-		if r := recover(); r != nil {
-			log.Errorw(fmt.Errorf("status change %s panicked: %v", sc.jobID, r), "status change panicked")
-			record(nil, nil)
-		}
-	}()
-	var lockErr error
-	if orgLock, lockErr = sc.waiter.waitCtx(context.Background(), sc.lockWait); lockErr != nil {
-		// the waiter left the queue, so there is no lock to take or free
-		gaveUp = true
-		const busy = "organization busy for too long, try again"
-		entries := make([]db.QuestionJobResult, len(sc.targets))
-		for i := range sc.targets {
-			entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex(), Status: db.JobStatusFailed, Error: busy}
-		}
-		record(&db.JobResult{Status: statusStr, Questions: entries}, fmt.Errorf("%s", busy))
-		return
-	}
-
-	// the re-checks below run under the lock so they see the state at this change's turn (any
-	// earlier would be stale); the price is a few DB reads per turn
-	if denied := a.statusChangeDenied(sc); denied != "" {
-		entries := make([]db.QuestionJobResult, len(sc.targets))
-		for i := range sc.targets {
-			entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex(), Status: db.JobStatusFailed, Error: denied}
-		}
-		orgLock.Unlock()
-		record(&db.JobResult{Status: statusStr, Questions: entries}, fmt.Errorf("%s", denied))
-		return
-	}
-	targets := make([]db.VotingProcessQuestion, len(sc.targets))
-	entries = make([]db.QuestionJobResult, len(sc.targets))
-	toSubmit := make([]int, 0, len(sc.targets))
-	failed := 0
-	// all targets belong to one process (enqueueStatusChange)
-	if _, err := a.db.VotingProcess(sc.targets[0].ProcessID); err != nil {
-		msg := "process not found"
-		if !errors.Is(err, db.ErrNotFound) {
-			log.Warnw("could not load the process of a queued status change", "jobId", sc.jobID, "error", err)
-			msg = "could not load process"
-		}
-		for i := range sc.targets {
-			entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex(), Status: db.JobStatusFailed, Error: msg}
-		}
-		orgLock.Unlock()
-		record(&db.JobResult{Status: statusStr, Questions: entries}, statusChangeFailed(len(entries), len(entries)))
-		return
-	}
-	for i := range sc.targets {
-		entries[i] = db.QuestionJobResult{QuestionID: sc.targets[i].ID.Hex()}
-		q, err := a.db.Question(sc.targets[i].ID)
-		if err != nil {
-			entries[i].Status = db.JobStatusFailed
-			entries[i].Error = "question not found"
-			if !errors.Is(err, db.ErrNotFound) {
-				// the detail may name internal hosts: it is logged, not put on the job
-				log.Warnw("could not load a queued status change target", "jobId", sc.jobID, "error", err)
-				entries[i].Error = "could not load question"
-			}
-			failed++
-			continue
-		}
-		if q.ProcessID != sc.targets[i].ProcessID || !bytes.Equal(q.UpstreamID, sc.targets[i].UpstreamID) {
-			// not the on-chain election the change was accepted for
-			entries[i].Status, entries[i].Error = db.JobStatusFailed, "question changed"
-			failed++
-			continue
-		}
-		targets[i] = *q
-		switch q.Status {
-		case statusStr:
-			entries[i].Status = db.JobStatusCompleted
-			entries[i].NoOp = true
-		case db.QuestionStatusEnded, db.QuestionStatusCanceled, db.QuestionStatusResults:
-			entries[i].Status = db.JobStatusFailed
-			entries[i].Error = fmt.Sprintf("question is %s and cannot change to %s", q.Status, statusStr)
-			failed++
-		default:
-			entries[i].Status = db.JobStatusPending
-			toSubmit = append(toSubmit, i)
-		}
-	}
-	if len(toSubmit) == 0 {
-		var err error
-		if failed > 0 {
-			err = statusChangeFailed(failed, len(entries))
-		}
-		orgLock.Unlock()
-		record(&db.JobResult{Status: statusStr, Questions: entries}, err)
-		return
-	}
-	run := func() (*db.JobResult, error) {
-		defer orgLock.Unlock()
-		for _, i := range toSubmit {
-			if err := a.submitStatusChange(sc.orgSigner, &targets[i], sc.status, statusStr); err != nil {
-				entries[i].Status = db.JobStatusFailed
-				entries[i].Error = err.Error()
-				failed++
-				continue
-			}
-			entries[i].Status = db.JobStatusCompleted
-		}
-		result := &db.JobResult{Status: statusStr, Questions: entries}
-		if failed > 0 {
-			return result, statusChangeFailed(failed, len(entries))
-		}
-		return result, nil
-	}
-	if !retryEnqueue(sc.retries, sc.backoff, func() bool { return a.enqueueTx(txTask{jobID: sc.jobID, run: run, record: record}) }) {
-		for _, i := range toSubmit {
-			entries[i].Status = db.JobStatusFailed
-			entries[i].Error = "tx queue full"
-		}
-		orgLock.Unlock()
-		record(&db.JobResult{Status: statusStr, Questions: entries}, fmt.Errorf("tx queue full"))
-		return
-	}
-	handedOff = true
-}
-
-// statusChangeFailed is the job error of a status change some of whose targets failed, out of all
-// its targets (no-ops and those failed before submitting included).
-func statusChangeFailed(failed, total int) error {
-	return fmt.Errorf("%d of %d questions failed to change status", failed, total)
-}
-
-// statusChangeUnauthorized is the error of a queued status change whose requester lost the right.
-const statusChangeUnauthorized = "not authorized anymore"
-
-// statusChangeDenied reports why the requester of sc may no longer change statuses in its
-// organization (the rules of authenticateAPIKey or userFromToken, and authorizeStatusChange), or "" when
-// they still may.
-func (a *API) statusChangeDenied(sc *queuedStatusChange) string {
-	var user *db.User
-	var err error
-	if sc.apiKeyHash != "" {
-		// a revoked or expired key is not found; both status routes require ScopeVotingWrite
-		var key *db.APIKey
-		if key, err = a.db.APIKeyByHash(sc.apiKeyHash); err == nil {
-			if !slices.Contains(key.Scopes, ScopeVotingWrite) {
-				return statusChangeUnauthorized
-			}
-			// apiKeyActingUser drops a lookup error: resolve the owner and managed orgs here so a
-			// transient failure is not reported as a lost right
-			if user, err = a.db.UserByEmail(key.CreatedBy); err == nil {
-				if !user.Verified {
-					return statusChangeUnauthorized
-				}
-				var managed []common.Address
-				if candidates := keyOrgCandidates(key, user); len(candidates) > 0 {
-					managed, err = a.db.OrgAddressesManagedBy(key.OrgAddress, candidates)
-					if err != nil && sc.org == key.OrgAddress {
-						// like apiKeyActingUser, the key's own org survives a failed managed-org lookup
-						managed, err = nil, nil
-					}
-				}
-				if err == nil {
-					user = confineUserToKey(key, user, managed)
-				}
-			}
-		}
-	} else if user, err = a.db.User(sc.userID); err == nil &&
-		(!user.Verified || user.SessionVersion != sc.sessionVersion) {
-		return statusChangeUnauthorized // the checks of userFromToken
-	}
-	if errors.Is(err, db.ErrNotFound) {
-		return statusChangeUnauthorized
-	}
-	if err != nil {
-		// the detail may name internal hosts: it is logged, not put on the job
-		log.Warnw("could not load the requester of a queued status change", "jobId", sc.jobID, "error", err)
-		return "could not check authorization"
-	}
-	if !user.HasRoleFor(sc.org, db.ManagerRole) && !user.HasRoleFor(sc.org, db.AdminRole) {
-		return statusChangeUnauthorized
-	}
-	return ""
-}
-
-// submitStatusChange builds, funds, signs and submits one SET_PROCESS_STATUS tx and records
-// the question's new stored status on success (confirmed in the background by the status
-// syncer, which corrects the optimistic write if the tx never reaches the requested status).
-func (a *API) submitStatusChange(
-	orgSigner *ethereum.SignKeys, q *db.VotingProcessQuestion, status models.ProcessStatus, statusStr string,
-) error {
-	tx, err := a.account.BuildSetProcessStatusTx(orgSigner.Address(), q.UpstreamID, status)
-	if err != nil {
-		return err
-	}
-	fundedTx, _, err := a.account.FundTransaction(tx, orgSigner.Address())
-	if err != nil {
-		return err
-	}
-	stx, err := a.account.SignTransaction(fundedTx, orgSigner)
-	if err != nil {
-		return err
-	}
-	if _, err := a.account.SubmitSignedTx(stx); err != nil {
-		return err
-	}
-	// shortcut: a failed write leaves the stored status behind until the status syncer reconciles it,
-	// and a no-op judged on it in that window completes without a tx.
-	if err := a.db.SetQuestionStatus(q.ID, statusStr); err != nil {
-		log.Warnw("could not persist question status", "error", err)
-	}
-	a.enqueueConfirm(q.UpstreamID, statusStr)
-	return nil
 }
 
 // parseProcessStatus maps a status string to the on-chain enum. Input is accepted case-insensitively

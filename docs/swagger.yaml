@@ -6819,14 +6819,8 @@ paths:
       consumes:
       - application/json
       description: |-
-        A change is validated again at its turn: its entries can fail if an earlier queued change
-        moved the question to a terminal status, or if the caller lost the manager or admin role
-        or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
-        A request whose targets already have the status completes at once only when no other change of the
-        process is pending; otherwise it queues behind them (at most one such extra per process, another
-        answers 503 50303). One publish or end date change of the organization sent meanwhile can go ahead of it.
-        The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
-        (after a short retry).
+        Sends the SET_PROCESS_STATUS transaction and answers 202 at once; the job completes once it is
+        mined (see the many-questions endpoint).
       parameters:
       - description: Process ID
         in: path
@@ -6855,9 +6849,14 @@ paths:
           description: Invalid status, or a question in a terminal status cannot change
           schema:
             $ref: '#/definitions/errors.Error'
+        "409":
+          description: A previous change of the question is not mined yet (40905);
+            retry in a few seconds
+          schema:
+            $ref: '#/definitions/errors.Error'
         "503":
-          description: Too many pending status changes of the process or org (50303),
-            retry after Retry-After
+          description: Org transactions busy for 10 s, or recovering a dropped one
+            (50303); retry later
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6870,14 +6869,10 @@ paths:
       consumes:
       - application/json
       description: |-
-        A change is validated again at its turn: its entries can fail if an earlier queued change
-        moved the question to a terminal status, or if the caller lost the manager or admin role
-        or the API key it used was revoked or lost the voting:write scope, or their login session was revoked.
-        A request whose targets already have the status completes at once only when no other change of the
-        process is pending; otherwise it queues behind them (at most one such extra per process, another
-        answers 503 50303). One publish or end date change of the organization sent meanwhile can go ahead of it.
-        The job fails with "tx queue full" when the organization tx queue is still full at the change's turn
-        (after a short retry).
+        Sends one SET_PROCESS_STATUS transaction per question that is not already in the status, in one
+        batch, and answers 202 at once. The job completes once they are mined (normally within two blocks);
+        a dropped transaction fails its entry after up to about 15 minutes, or longer while the organization
+        recovers one, so keep polling.
       parameters:
       - description: Process ID
         in: path
@@ -6901,9 +6896,14 @@ paths:
           description: Invalid status, or a question in a terminal status cannot change
           schema:
             $ref: '#/definitions/errors.Error'
+        "409":
+          description: A previous change of a question is not mined yet (40905); retry
+            in a few seconds
+          schema:
+            $ref: '#/definitions/errors.Error'
         "503":
-          description: Too many pending status changes of the process or org (50303),
-            retry after Retry-After
+          description: Org transactions busy for 10 s, or recovering a dropped one
+            (50303); retry later
           schema:
             $ref: '#/definitions/errors.Error'
       security:

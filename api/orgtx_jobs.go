@@ -1,0 +1,63 @@
+package api
+
+import (
+	"net/http"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/vocdoni/saas-backend/account"
+	"github.com/vocdoni/saas-backend/api/apicommon"
+	"github.com/vocdoni/saas-backend/db"
+	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/orgtx"
+	"go.vocdoni.io/dvote/crypto/ethereum"
+	"go.vocdoni.io/dvote/log"
+	"go.vocdoni.io/proto/build/go/models"
+)
+
+// ledgerJob is a request's job whose txs go out through the org tx ledger.
+type ledgerJob struct {
+	jobID   string
+	jobType db.JobType
+	org     common.Address
+	// result is the job's full result: one entry per target, pending for those in batch
+	result *db.JobResult
+	batch  orgtx.Batch
+}
+
+// submitLedgerJob creates j's job, submits its batch and answers 202 with the job, which the ledger
+// finishes once its txs settle. A refused submit sent nothing: the job is deleted and the refusal
+// answered (409 40905, 503 50303, or 500).
+func (a *API) submitLedgerJob(w http.ResponseWriter, r *http.Request, j ledgerJob) {
+	if err := a.db.CreateTxJobWithResult(j.jobID, j.jobType, j.org, j.result); err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	a.heldTxJobs.hold(j.jobID)
+	if _, err := a.ledger.Submit(r.Context(), j.batch); err != nil {
+		a.heldTxJobs.release(j.jobID)
+		if e := a.db.DeleteJob(j.jobID); e != nil {
+			log.Warnw("could not delete the job of a refused org tx batch", "jobId", j.jobID, "error", e)
+		}
+		writeAPIError(w, err)
+		return
+	}
+	// a job with nothing sent (every target failed to prepare) is final now; if that write fails, no
+	// record will finish it, so drop the hold and let the stale sweep close it
+	if err := a.ledger.FinishJob(j.jobID); err != nil {
+		log.Warnw("could not finish an org tx job", "jobId", j.jobID, "error", err)
+		if len(j.batch.Txs) == 0 {
+			a.heldTxJobs.release(j.jobID)
+		}
+	}
+	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: j.jobID})
+}
+
+// signAt is the orgtx.SignFunc of funded txs: it sets the nonce the ledger hands out and signs.
+func (a *API) signAt(signer *ethereum.SignKeys, txs []*models.Tx) orgtx.SignFunc {
+	return func(i int, nonce uint32) ([]byte, error) {
+		if err := account.SetTxNonce(txs[i], nonce); err != nil {
+			return nil, err
+		}
+		return a.account.SignTransaction(txs[i], signer)
+	}
+}

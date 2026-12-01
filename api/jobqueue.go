@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -13,45 +12,18 @@ import (
 	"go.vocdoni.io/dvote/log"
 )
 
-// orgTxLockState is the state of one organization's lock: whether someone holds it and who waits
-// for it, in the order they will be served. A waiter is only queued while the lock is held, so
-// waiters imply held.
-type orgTxLockState struct {
-	held    bool
-	waiters []*orgTxWaiter
-}
-
-// handOff passes the held lock to the first waiter, or frees it when nobody waits. The caller
-// holds orgTxMutex.mu.
-func (q *orgTxLockState) handOff() {
-	if len(q.waiters) == 0 {
-		q.held = false
-		return
-	}
-	next := q.waiters[0]
-	q.waiters[0] = nil // the backing array would keep the granted waiter reachable
-	q.waiters = q.waiters[1:]
-	close(next.granted)
-}
-
 // orgTxLock is a held per-organization lock. The holder (usually a queue worker that was
 // handed the lock across the async hand-off) releases it with Unlock after the on-chain
 // submit completes.
 type orgTxLock struct {
-	o    *orgTxMutex
-	q    *orgTxLockState
+	ch   chan struct{}
 	once sync.Once
 }
 
-// Unlock releases the lock to the next waiter in line. Only the first call releases: a second
-// one would hand over the lock of whoever acquired it next.
-func (l *orgTxLock) Unlock() {
-	l.once.Do(func() {
-		l.o.mu.Lock()
-		defer l.o.mu.Unlock()
-		l.q.handOff()
-	})
-}
+// Unlock releases the lock so the next waiter can acquire it. Only the first call releases:
+// the slot is shared by every holder of the organization's lock, so a second Unlock would
+// either block forever on an empty slot or, worse, free the lock of whoever acquired it next.
+func (l *orgTxLock) Unlock() { l.once.Do(func() { <-l.ch }) }
 
 // orgTxMutex hands out a per-organization lock so the build->sign->submit pipeline for
 // backend-submitted txs (publish and status change) is serialized per org. Two concurrent
@@ -60,167 +32,47 @@ func (l *orgTxLock) Unlock() {
 // need a distributed lock, matching the single-instance assumption of db.keysLock. The
 // locks map grows unbounded; an org count high enough to matter is not realistic here.
 //
-// Waiters are served in arrival order, except that a deadline waiter (lockCtx) goes ahead of the
-// queued status changes (enqueueStatusChange), each of which can be passed at most once, so a pile
-// of them cannot push a publish or end date change past its deadline nor be starved by deadline
-// waiters. It still waits behind the holder and every plain or deadline waiter already queued, and
-// gives up after orgTxLockTimeout: a worker holds the lock through tx mining (minutes).
+// The lock is a one-slot channel rather than a sync.Mutex so acquisition can give up: a
+// worker holds it through tx mining (minutes), and a request blocked on a plain mutex
+// for that long would hold a router slot with no way to answer the caller.
 type orgTxMutex struct {
 	mu    sync.Mutex
-	locks map[common.Address]*orgTxLockState
+	locks map[common.Address]chan struct{}
 }
 
 func newOrgTxMutex() *orgTxMutex {
-	return &orgTxMutex{locks: make(map[common.Address]*orgTxLockState)}
+	return &orgTxMutex{locks: make(map[common.Address]chan struct{})}
 }
 
-// queue returns addr's lock state, creating it on first use. The caller holds o.mu.
-func (o *orgTxMutex) queue(addr common.Address) *orgTxLockState {
-	q, ok := o.locks[addr]
-	if !ok {
-		q = &orgTxLockState{}
-		o.locks[addr] = q
-	}
-	return q
-}
-
-// orgTxWaiterKind picks where a waiter joins its organization's lock queue.
-type orgTxWaiterKind uint8
-
-const (
-	// waiterPlain (lock) joins at the end of the line.
-	waiterPlain orgTxWaiterKind = iota + 1
-	// waiterDeadline (lockCtx, lockOrBusy) joins after the last non-status-change waiter, passing
-	// only status changes no deadline waiter has passed yet.
-	waiterDeadline
-	// waiterStatusChange (enqueueStatusChange) joins at the end of the line.
-	waiterStatusChange
-)
-
-// orgTxWaiter is a place in an organization's lock queue, fixed when it was taken. wait or
-// waitCtx is called once per waiter.
-type orgTxWaiter struct {
-	o       *orgTxMutex
-	q       *orgTxLockState
-	granted chan struct{}
-	kind    orgTxWaiterKind
-	// overtaken marks a status change a deadline waiter already went ahead of; guarded by o.mu.
-	overtaken bool
-	// passed lists the status changes this deadline waiter marked overtaken; guarded by o.mu.
-	passed []*orgTxWaiter
-}
-
-// enqueue takes a plain place in addr's lock queue without blocking: the lock is granted at once
-// when it is free and nobody waits, otherwise the waiter is served after everyone already queued.
-func (o *orgTxMutex) enqueue(addr common.Address) *orgTxWaiter {
-	return o.join(addr, waiterPlain)
-}
-
-// enqueueStatusChange is enqueue for a queued status change, which one later deadline waiter may overtake.
-func (o *orgTxMutex) enqueueStatusChange(addr common.Address) *orgTxWaiter {
-	return o.join(addr, waiterStatusChange)
-}
-
-// advanceDeadlineWaiters moves each deadline waiter, in queue order, to where it would join now:
-// after the last plain or deadline waiter and every status change already passed once, marking the
-// status changes it passes. A deadline waiter never moves back, nor past another. The caller holds mu.
-func (q *orgTxLockState) advanceDeadlineWaiters() {
-	at := 0
-	for i := range len(q.waiters) {
-		x := q.waiters[i]
-		if x.kind == waiterDeadline && at < i {
-			for _, sc := range q.waiters[at:i] {
-				sc.overtaken = true
-				x.passed = append(x.passed, sc)
-			}
-			copy(q.waiters[at+1:i+1], q.waiters[at:i])
-			q.waiters[at] = x
-		}
-		if x.kind != waiterStatusChange || x.overtaken {
-			at = i + 1
-		}
-	}
-}
-
-// join takes a place of the given kind in addr's lock queue; see orgTxWaiterKind.
-func (o *orgTxMutex) join(addr common.Address, kind orgTxWaiterKind) *orgTxWaiter {
+// channel returns the one-slot channel backing addr's lock, creating it on first use.
+func (o *orgTxMutex) channel(addr common.Address) chan struct{} {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	q := o.queue(addr)
-	w := &orgTxWaiter{o: o, q: q, granted: make(chan struct{}), kind: kind}
-	if !q.held && len(q.waiters) == 0 {
-		q.held = true
-		close(w.granted)
-		return w
+	ch, ok := o.locks[addr]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		o.locks[addr] = ch
 	}
-	q.waiters = append(q.waiters, w)
-	if kind == waiterDeadline {
-		q.advanceDeadlineWaiters()
-	}
-	return w
-}
-
-// wait blocks until the waiter is granted the lock and returns it.
-func (w *orgTxWaiter) wait() *orgTxLock {
-	<-w.granted
-	return &orgTxLock{o: w.o, q: w.q}
-}
-
-// waitCtx is wait giving up after timeout or when ctx ends, with errors.ErrOrgTxBusy. A waiter
-// granted the lock while giving up keeps it: grants only happen under mu, so the check below
-// either sees the grant or removes the waiter before any Unlock can pick it.
-func (w *orgTxWaiter) waitCtx(ctx context.Context, timeout time.Duration) (*orgTxLock, error) {
-	select {
-	case <-w.granted:
-		return &orgTxLock{o: w.o, q: w.q}, nil
-	default:
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	var cause error
-	select {
-	case <-w.granted:
-		return &orgTxLock{o: w.o, q: w.q}, nil
-	case <-ctx.Done():
-		cause = ctx.Err()
-	case <-timer.C:
-	}
-	w.o.mu.Lock()
-	defer w.o.mu.Unlock()
-	select {
-	case <-w.granted:
-		return &orgTxLock{o: w.o, q: w.q}, nil
-	default:
-	}
-	w.q.waiters = slices.DeleteFunc(w.q.waiters, func(x *orgTxWaiter) bool { return x == w })
-	// nothing went ahead of the status changes this waiter marked, so they can be passed again,
-	// also by the deadline waiters already queued behind them
-	for _, x := range w.passed {
-		x.overtaken = false
-	}
-	w.q.advanceDeadlineWaiters()
-	if cause != nil {
-		return nil, errors.ErrOrgTxBusy.WithErr(cause)
-	}
-	return nil, errors.ErrOrgTxBusy
+	return ch
 }
 
 // lock acquires and returns the lock for addr, blocking for as long as it takes. Used
 // where no HTTP caller is waiting on the acquisition.
 func (o *orgTxMutex) lock(addr common.Address) *orgTxLock {
-	return o.enqueue(addr).wait()
+	ch := o.channel(addr)
+	ch <- struct{}{}
+	return &orgTxLock{ch: ch}
 }
 
-// tryLock acquires the lock for addr only if it is free and nobody waits for it.
+// tryLock acquires the lock for addr only if it is free right now.
 func (o *orgTxMutex) tryLock(addr common.Address) (*orgTxLock, bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	q := o.queue(addr)
-	if q.held || len(q.waiters) > 0 {
+	ch := o.channel(addr)
+	select {
+	case ch <- struct{}{}:
+		return &orgTxLock{ch: ch}, true
+	default:
 		return nil, false
 	}
-	q.held = true
-	return &orgTxLock{o: o, q: q}, true
 }
 
 // orgTxLockTimeout bounds how long a request waits for its organization's tx lock before
@@ -230,11 +82,26 @@ func (o *orgTxMutex) tryLock(addr common.Address) (*orgTxLock, bool) {
 var orgTxLockTimeout = 10 * time.Second
 
 // lockCtx acquires the lock for addr, waiting at most orgTxLockTimeout and no longer than
-// the request context allows, ahead of queued status changes (see orgTxMutex). It returns
-// errors.ErrOrgTxBusy (503) when the wait ran out — before any job is created, so a refused
-// request leaves nothing behind.
+// the request context allows. It returns errors.ErrOrgTxBusy (503) when the organization
+// already has a transaction in flight and the wait ran out — before any job is created,
+// so a refused request leaves nothing behind.
 func (o *orgTxMutex) lockCtx(ctx context.Context, addr common.Address) (*orgTxLock, error) {
-	return o.join(addr, waiterDeadline).waitCtx(ctx, orgTxLockTimeout)
+	ch := o.channel(addr)
+	select {
+	case ch <- struct{}{}:
+		return &orgTxLock{ch: ch}, nil
+	default:
+	}
+	timer := time.NewTimer(orgTxLockTimeout)
+	defer timer.Stop()
+	select {
+	case ch <- struct{}{}:
+		return &orgTxLock{ch: ch}, nil
+	case <-ctx.Done():
+		return nil, errors.ErrOrgTxBusy.WithErr(ctx.Err())
+	case <-timer.C:
+		return nil, errors.ErrOrgTxBusy
+	}
 }
 
 // lockOrBusy is lockCtx for the locks that guard a check and the write it allows rather than a
@@ -278,8 +145,7 @@ const (
 	// once — but a publish holds its worker for every mining round, so a pool much smaller than
 	// this lets a few concurrent publishes stall every other organization's status changes and
 	// census resizes for minutes (each queued task already holds its org lock, so that org's
-	// next publish or end date change meets a 503 and its status changes queue). Keeping it
-	// apart from the relay pool means a flood of public,
+	// next request meets a 503). Keeping it apart from the relay pool means a flood of public,
 	// unauthenticated POST /votes traffic can never starve an organization's publish or status
 	// change (and vice versa).
 	orgTxQueueWorkers = 8
@@ -469,7 +335,7 @@ func (a *API) superviseTxJobs() {
 
 // enqueueTx hands an organization-initiated task (publish, status change, census resize)
 // to the org worker pool without blocking. It returns false when the queue is full so the
-// caller can refuse or fail the job.
+// caller can respond 503.
 func (a *API) enqueueTx(task txTask) bool {
 	return a.orgTxQueue.enqueueBatch([]txTask{task})
 }

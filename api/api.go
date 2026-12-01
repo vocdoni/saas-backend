@@ -64,6 +64,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
@@ -78,6 +79,7 @@ import (
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/notifications"
 	"github.com/vocdoni/saas-backend/objectstorage"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"github.com/vocdoni/saas-backend/subscriptions"
 	dvoteapi "go.vocdoni.io/dvote/api"
 	"go.vocdoni.io/dvote/apiclient"
@@ -187,8 +189,8 @@ type API struct {
 	relayTxQueue *txQueue
 	orgTxLocks   *orgTxMutex
 	heldTxJobs   *heldTxJobs
-	// statusChangeSlots caps the status changes queued or running per process
-	statusChangeSlots statusChangeSlots
+	// ledger hands out organization nonces and confirms org txs (orgtx); nil without an account
+	ledger *orgtx.Ledger
 	// walletLocks serializes charges against one integrator's prepaid wallet
 	walletLocks *orgTxMutex
 	// censusGrowthLocks makes the pay-per-process growth check and the census write it
@@ -243,6 +245,40 @@ type API struct {
 	// allows one step per organization, so parallel creations cannot pass the same count.
 	// ponytail: in-memory, like orgTxLocks — one API instance; a DB-side conditional write if that changes
 	draftLocks *orgTxMutex
+}
+
+// startLedger starts the org tx ledger and its confirmer. It adopts the jobs a previous process
+// left before superviseTxJobs first sweeps them.
+func (a *API) startLedger() {
+	if a.account == nil {
+		return // cmd/userdel: no chain, no org txs
+	}
+	a.ledger = orgtx.New(orgtx.Config{
+		DB:    a.db,
+		Chain: a.account,
+		Lock: func(ctx context.Context, org common.Address) (func(), error) {
+			l, err := a.orgTxLocks.lockCtx(ctx, org)
+			if err != nil {
+				return nil, err
+			}
+			return l.Unlock, nil
+		},
+		Confirm: a.enqueueConfirm,
+		Hold:    a.heldTxJobs.hold,
+		Release: a.heldTxJobs.release,
+	})
+	// the previous process's jobs go stale only after db.TxJobStaleAfter: retry a slow start
+	for attempt := 1; attempt <= 3; attempt++ {
+		err := a.ledger.Start()
+		if err == nil {
+			break
+		}
+		log.Warnw("could not take over the org txs of a previous process", "attempt", attempt, "error", err)
+		if attempt < 3 {
+			time.Sleep(time.Second)
+		}
+	}
+	go a.ledger.Run(a.ctx)
 }
 
 // enqueueConfirm asks the status syncer to confirm a status change landed on-chain; a no-op when
@@ -357,6 +393,7 @@ func New(ctx context.Context, conf *Config) *API {
 		a.voteOnChain = a.lookupVoteOnChain
 	}
 	a.startTxQueues()
+	a.startLedger()
 	// heartbeat this process's pending tx jobs and close those stranded by a process that died
 	// (see superviseTxJobs).
 	go a.superviseTxJobs()
