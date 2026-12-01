@@ -99,13 +99,23 @@ func (l *Ledger) finishOrphan(jobID string) {
 // Run confirms the live records every account.TxPollInterval until ctx ends.
 func (l *Ledger) Run(ctx context.Context) {
 	for {
-		l.tick()
+		l.safeTick()
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(account.TxPollInterval):
 		}
 	}
+}
+
+// safeTick is tick, recovering a panic so one bad record cannot take the process down.
+func (l *Ledger) safeTick() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorw(fmt.Errorf("org tx confirmer panicked: %v", r), "org tx confirmation pass failed")
+		}
+	}()
+	l.tick()
 }
 
 // tick is one confirmation pass: it settles what the chain decided, ends finished drains, runs the

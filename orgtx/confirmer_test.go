@@ -551,3 +551,14 @@ func TestPausedWaits(t *testing.T) {
 	ledger.tick()
 	c.Assert(resent.Load(), qt.Equals, int32(1))
 }
+
+// TestSafeTickRecovers: a panic in a confirmation pass is recovered, so the confirmer goes on.
+func TestSafeTickRecovers(t *testing.T) {
+	c := qt.New(t)
+	ledger, _ := newTestLedger(t)
+	census := liveRec(db.OrgTxCensusSize, "census", 0, 0)
+	census.State, census.DeadReason = db.OrgTxDead, db.OrgTxGap
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{census}), qt.IsNil)
+	ledger.cfg.ResendCensus = func(db.OrgTx) error { panic("boom") }
+	c.Assert(ledger.safeTick, qt.Not(qt.PanicMatches), ".*")
+}
