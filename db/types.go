@@ -632,7 +632,6 @@ type ElectionType struct {
 	Interruptible     bool `json:"interruptible" bson:"interruptible"`
 	DynamicCensus     bool `json:"dynamicCensus" bson:"dynamicCensus"`
 	SecretUntilTheEnd bool `json:"secretUntilTheEnd" bson:"secretUntilTheEnd"`
-	Anonymous         bool `json:"anonymous" bson:"anonymous"`
 }
 
 // EncryptionKey is a single election encryption public key for an encrypted
