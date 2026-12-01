@@ -27,7 +27,6 @@ import (
 	"github.com/vocdoni/saas-backend/objectstorage"
 	"github.com/vocdoni/saas-backend/statussync"
 	"github.com/vocdoni/saas-backend/subscriptions"
-	"go.vocdoni.io/dvote/apiclient"
 	"go.vocdoni.io/dvote/log"
 )
 
@@ -39,10 +38,14 @@ const disableBlindCSPKey = "disable_blindcsp"
 // VOCDONI_CERT_GATEWAY_PUBLIC_KEYS like disableBlindCSPKey.
 const certGatewayPublicKeysKey = "cert_gateway_public_keys"
 
+// maintenanceWindowKey is the flag of the scheduled maintenance window, read from
+// VOCDONI_MAINTENANCE_WINDOW like disableBlindCSPKey.
+const maintenanceWindowKey = "maintenance_window"
+
 // environmentLabels are the deployment environments (VOCDONI_ENVIRONMENT, named as
 // OpenTelemetry's deployment.environment.name) and the name each one shows users;
-// production shows none. The environment only labels things: behaviour belongs to
-// its own settings, so staging runs what production runs.
+// production shows none. Besides labelling, it gates one setting: VOCDONI_SMSTESTPREFIXES is
+// ignored in production, where a phone-derived OTP would be a public credential.
 var environmentLabels = map[string]string{"development": "DEV", "staging": "STG", "production": ""}
 
 // initViper binds the flags and the VOCDONI_<FLAG> environment variables to v.
@@ -63,6 +66,10 @@ func main() {
 	flag.IntP("port", "p", 8080, "listen port")
 	flag.StringP("secret", "s", "", "API secret")
 	flag.StringP("vocdoniApi", "v", "https://api-dev.vocdoni.net/v2", "vocdoni node remote API URL")
+	flag.String("vocdoniApiToken", "",
+		"UUID Bearer token presented to vocdoniApi; list it in the node's trusted client tokens "+
+			"(voconed --trustedClientTokens) so the relay skips its per-client limits. It is also the owner "+
+			"token of the censuses created on the node, so keep it secret. Empty uses a random token per client")
 	flag.StringP("webURL", "w", "https://saas-dev.vocdoni.app", "The URL of the web application")
 	flag.StringP("mongoURL", "m", "", "The URL of the MongoDB server")
 	flag.StringP("mongoDB", "d", "", "The name of the MongoDB database")
@@ -85,6 +92,10 @@ func main() {
 	flag.String("twilioFromNumber", "", "Twilio from number")
 	flag.String("twilioFallbackFromNumber", "",
 		"numeric Twilio sender used when twilioFromNumber is refused for a recipient (Twilio error 21612)")
+	flag.String("twilioVerifyServiceSid", "",
+		"Twilio Verify service (custom codes enabled) that delivers one-time codes; direct SMS if it fails")
+	flag.String("twilioDirectPrefixes", "",
+		"comma-separated number prefixes (+34,+55) whose codes go out as direct SMS, with Verify only on 21612")
 	flag.String("environment", "production",
 		"deployment environment: development, staging or production; the first two are named in the SMS users get")
 	flag.String("smsCanaryNumber", "",
@@ -115,6 +126,10 @@ func main() {
 	flag.Bool(disableBlindCSPKey, false, "temporarily stop offering anonymous voting (no new anonymous processes, no blind signing)")
 	flag.String(certGatewayPublicKeysKey, "",
 		"certificate gateway public keys, keyId:base64(ed25519 public key) comma-separated; empty turns certificate voter auth off")
+	flag.String(maintenanceWindowKey, "",
+		"scheduled maintenance window <from>/<until> in RFC 3339: announced on every response, writes refused with 503 inside it")
+	flag.String("smsTestPrefixes", "",
+		"comma-separated E.164 prefixes for SMS 2FA e2e tests (dev/staging only; ignored in production); OTP = last 6 digits of number")
 	// parse flags
 	flag.Parse()
 	// initialize Viper
@@ -151,6 +166,10 @@ func main() {
 	twilioAuthToken := viper.GetString("twilioAuthToken")
 	twilioFromNumber := viper.GetString("twilioFromNumber")
 	twilioFallbackFromNumber := viper.GetString("twilioFallbackFromNumber")
+	twilioVerifyServiceSID := viper.GetString("twilioVerifyServiceSid")
+	// split by hand: viper splits an env value on spaces, not commas
+	twilioDirectPrefixes := strings.FieldsFunc(viper.GetString("twilioDirectPrefixes"),
+		func(r rune) bool { return r == ',' || r == ' ' })
 	environment := viper.GetString("environment")
 	smsCanaryNumber := viper.GetString("smsCanaryNumber")
 	smsCanaryInterval := viper.GetDuration("smsCanaryInterval")
@@ -176,6 +195,18 @@ func main() {
 		environment = "production"
 	}
 
+	// in production the prefixes are ignored rather than fatal: a leftover variable must not take
+	// production down, and without prefixes no phone-derived OTP exists
+	var smsTestPrefixes notifications.SMSTestPrefixes
+	var err error
+	if raw := viper.GetString("smsTestPrefixes"); raw != "" && environment == "production" {
+		log.Errorf("VOCDONI_SMSTESTPREFIXES ignored in production: phone-derived OTP codes are public")
+	} else if smsTestPrefixes, err = notifications.ParseSMSTestPrefixes(raw); err != nil {
+		log.Fatalf("invalid smsTestPrefixes: %v", err)
+	} else if len(smsTestPrefixes) > 0 {
+		log.Warnw("SMS test prefixes configured", "count", len(smsTestPrefixes), "prefixes", smsTestPrefixes)
+	}
+
 	// Validate Stripe configuration
 	if stripeAPISecret == "" || stripeWebhookSecret == "" {
 		log.Fatalf("stripeApiSecret and stripeWebhookSecret are required")
@@ -188,7 +219,10 @@ func main() {
 	}
 	defer database.Close()
 	// create the remote API client
-	apiClient, err := apiclient.New(apiEndpoint)
+	if err := account.SetNodeToken(viper.GetString("vocdoniApiToken")); err != nil {
+		log.Fatal(err)
+	}
+	apiClient, err := account.NewAPIClient(apiEndpoint)
 	if err != nil {
 		log.Fatalf("could not create the remote API client: %v", err)
 	}
@@ -226,6 +260,17 @@ func main() {
 		MetricsToken:        viper.GetString("metricsToken"),
 	}
 
+	if apiConf.Maintenance, err = api.ParseMaintenanceWindow(viper.GetString(maintenanceWindowKey)); err != nil {
+		log.Fatalf("invalid %s: %v", maintenanceWindowKey, err)
+	}
+	if apiConf.Maintenance != nil {
+		if !apiConf.Maintenance.Until.After(time.Now()) {
+			log.Warnw("maintenance window is already in the past and will have no effect", "window", apiConf.Maintenance.String())
+		} else {
+			log.Infow("maintenance window scheduled", "window", apiConf.Maintenance.String())
+		}
+	}
+
 	certGatewayKeys, err := csp.ParseCertGatewayKeys(viper.GetString(certGatewayPublicKeysKey))
 	if err != nil {
 		log.Fatalf("invalid %s: %v", certGatewayPublicKeysKey, err)
@@ -244,6 +289,7 @@ func main() {
 		DisableBlindCSP:                viper.GetBool(disableBlindCSPKey),
 		CertGatewayKeys:                certGatewayKeys,
 		VoterRefSecret:                 secret,
+		SMSTestPrefixes:                smsTestPrefixes,
 	}
 
 	// overwrite the email notifications service with the SMTP service if the
@@ -307,6 +353,8 @@ func main() {
 			AuthToken:          twilioAuthToken,
 			FromNumber:         twilioFromNumber,
 			FallbackFromNumber: twilioFallbackFromNumber,
+			VerifyServiceSID:   twilioVerifyServiceSID,
+			DirectPrefixes:     twilioDirectPrefixes,
 			Label:              environmentLabel,
 		}
 		// delivery status callbacks need the exact public https URL Twilio posts to
@@ -321,9 +369,17 @@ func main() {
 		apiConf.SMSService = sms
 		cspConf.SMSService = sms
 		log.Infow("SMS service created", "from", twilioFromNumber, "fallbackFrom", twilioFallbackFromNumber,
-			"statusCallback", smsConf.StatusCallbackURL)
+			"verifyService", twilioVerifyServiceSID, "directPrefixes", smsConf.DirectPrefixes, "statusCallback", smsConf.StatusCallbackURL)
 		if smsCanaryNumber != "" {
 			smsCanary = func(ctx context.Context) { sms.RunCanary(ctx, smsCanaryNumber, smsCanaryInterval) }
+		}
+	}
+	// wrap the CSP SMS service with the test-prefix interceptor; leave apiConf.SMSService and the
+	// canary on the real provider so delivery checks still reach a real phone
+	if len(smsTestPrefixes) > 0 {
+		cspConf.SMSService = &notifications.SMSTestPrefixService{
+			Prefixes: smsTestPrefixes,
+			Next:     cspConf.SMSService,
 		}
 	}
 
@@ -342,6 +398,7 @@ func main() {
 		Account:        acc,
 		Interval:       viper.GetDuration("statusSyncInterval"),
 		ConfirmTimeout: viper.GetDuration("statusSyncConfirmTimeout"),
+		Paused:         apiConf.Maintenance.Active,
 	})
 	apiConf.StatusSyncer = syncer
 	syncer.Start()
