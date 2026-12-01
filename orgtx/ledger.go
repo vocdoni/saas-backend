@@ -47,16 +47,28 @@ type Config struct {
 	Chain Chain
 	// Lock takes an organization's tx lock or gives up with errors.ErrOrgTxBusy; unlock frees it.
 	Lock func(ctx context.Context, org common.Address) (unlock func(), err error)
+	// Confirm, when set, asks the status syncer to confirm a question's status once its tx mined.
+	Confirm func(upstreamID internal.HexBytes, status string)
+	// ResendCensus, when set, prepares again and submits (Attempt 2) a census resize that died
+	// behind a gap; without it such a resize fails its entry.
+	ResendCensus func(rec db.OrgTx) error
+	// Hold and Release count the jobs this process will finish, so they are heartbeated meanwhile.
+	// The creator of a ledger job holds it; FinishJob releases it.
+	Hold, Release func(jobID string)
 }
 
 // Ledger hands out organization account nonces and records every tx sent with them.
 type Ledger struct {
 	cfg Config
+	// notFound marks records whose hashes the last pass found unmined past their nonce; unfinished
+	// marks jobs whose outcome is still to write. Only the confirmer goroutine uses them.
+	notFound   map[bson.ObjectID]bool
+	unfinished map[string]bool
 }
 
 // New returns a ledger.
 func New(cfg Config) *Ledger {
-	return &Ledger{cfg: cfg}
+	return &Ledger{cfg: cfg, notFound: map[bson.ObjectID]bool{}, unfinished: map[string]bool{}}
 }
 
 // PreparedTx is what a tx of a Batch is about; the caller holds the funded tx itself.

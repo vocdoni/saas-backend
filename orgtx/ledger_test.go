@@ -218,6 +218,111 @@ func TestSubmitBeforeSendFailure(t *testing.T) {
 	c.Assert(live, qt.HasLen, 0)
 }
 
+// setHoldTimeout sets holdTimeout to d for the test.
+func setHoldTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	restore := holdTimeout
+	holdTimeout = d
+	t.Cleanup(func() { holdTimeout = restore })
+}
+
+// TestSubmitHoldTimeout: a Submit out of time under the lock stores and sends nothing.
+func TestSubmitHoldTimeout(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	setHoldTimeout(t, 0)
+	_, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("j", 2), Sign: signAs("a")})
+	c.Assert(err, qt.ErrorIs, errors.ErrOrgTxBusy)
+	floor, err := testDB.OrgTxNonceFloor(testOrg)
+	c.Assert(err, qt.IsNil)
+	c.Assert(floor, qt.Equals, uint32(0))
+	c.Assert(chain.sentTxs(), qt.HasLen, 0)
+}
+
+// TestSendHoldTimeout: records stored but out of time before their send are rejected unsent.
+func TestSendHoldTimeout(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	// the hold must outlast setup (nonce, floor, insert); no seam reaches it, so the margin is wall-clock
+	const hold = time.Second
+	setHoldTimeout(t, hold)
+	out, err := ledger.Submit(context.Background(), Batch{
+		Org: testOrg, Txs: statusTxs("j", 2), Sign: signAs("a"),
+		BeforeSend: func([]db.OrgTx) error { time.Sleep(hold + 100*time.Millisecond); return nil },
+	})
+	c.Assert(err, qt.IsNil)
+	c.Assert(chain.batches, qt.Equals, 0)
+	for _, o := range out {
+		c.Assert(o.Result.Status, qt.Equals, account.BatchPending)
+		c.Assert(o.Record.State, qt.Equals, db.OrgTxDead)
+		c.Assert(o.Record.DeadReason, qt.Equals, db.OrgTxRejected)
+	}
+	live, err := testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
+	c.Assert(live, qt.HasLen, 0)
+}
+
+// TestResubmitHoldTimeout: a Resubmit out of time before its sends sends nothing and keeps the
+// records live.
+func TestResubmitHoldTimeout(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	const hold = time.Second
+	setHoldTimeout(t, hold)
+	held := storeLive(c, db.OrgTxPublish, 0)
+	out, err := ledger.Resubmit(context.Background(), Batch{
+		Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("r"),
+		BeforeSend: func([]db.OrgTx) error { time.Sleep(hold + 100*time.Millisecond); return nil },
+	}, []db.OrgTx{held})
+	c.Assert(err, qt.IsNil)
+	c.Assert(out[0].Result.Status, qt.Equals, account.BatchPending)
+	c.Assert(chain.sentTxs(), qt.HasLen, 0)
+	live, err := testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
+	c.Assert(live, qt.HasLen, 1)
+}
+
+// TestSubmitChunks: a batch over maxBatchTxs goes in node-sized chunks; a refusal in the second dies
+// alone and the rest move down one nonce, in a third batch.
+func TestSubmitChunks(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	refused := maxBatchTxs + 1
+	chain.refuse = func(stx []byte) bool { return string(stx) == string(signed("a", refused, uint32(refused))) }
+	out, err := ledger.Submit(context.Background(), Batch{
+		Org: testOrg, Txs: statusTxs("j", maxBatchTxs+5), Sign: signAs("a"),
+	})
+	c.Assert(err, qt.IsNil)
+	c.Assert(chain.batches, qt.Equals, 3)
+	c.Assert(chain.sentTxs(), qt.HasLen, maxBatchTxs+4)
+	c.Assert(out[refused].Record.State, qt.Equals, db.OrgTxDead)
+	c.Assert(out[refused].Record.DeadReason, qt.Equals, db.OrgTxRejected)
+	rest := slices.Delete(slices.Clone(out), refused, refused+1)
+	for i, o := range rest {
+		c.Assert(o.Record.State, qt.Equals, db.OrgTxLive)
+		c.Assert(o.Record.Nonce, qt.Equals, uint32(i))
+	}
+}
+
+// TestSubmitInCache: a refused tx the node already holds stays live, and the items after it go
+// unchanged in the next batch.
+func TestSubmitInCache(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	chain.inCache = true
+	chain.refuse = func(stx []byte) bool { return string(stx) == string(signed("a", 0, 0)) }
+	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("j", 3), Sign: signAs("a")})
+	c.Assert(err, qt.IsNil)
+	c.Assert(chain.batches, qt.Equals, 2)
+	c.Assert(nonces(out), qt.DeepEquals, []uint32{0, 1, 2})
+	c.Assert(out[0].Record.State, qt.Equals, db.OrgTxLive)
+	c.Assert(out[0].Record.DeadReason, qt.Equals, db.OrgTxDeadReason(""))
+	c.Assert(chain.sentTxs(), qt.DeepEquals, [][]byte{signed("a", 1, 1), signed("a", 2, 2)})
+	live, err := testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
+	c.Assert(live, qt.HasLen, 3)
+}
+
 // TestResubmit: a held publish question is re-signed at its record's nonce, allocating none, while a
 // status change of another process is live (AC9).
 func TestResubmit(t *testing.T) {

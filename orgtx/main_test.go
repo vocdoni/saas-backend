@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/account"
@@ -16,8 +17,9 @@ import (
 )
 
 var (
-	testDB   *db.MongoStorage
-	mongoURI string
+	testDB     *db.MongoStorage
+	mongoURI   string
+	testDBName string
 )
 
 func TestMain(m *testing.M) {
@@ -29,7 +31,9 @@ func TestMain(m *testing.M) {
 	if mongoURI, err = container.ConnectionString(ctx); err != nil {
 		panic(fmt.Sprintf("failed to get MongoDB endpoint: %v", err))
 	}
-	if testDB, err = db.New(mongoURI, test.RandomDatabaseName()); err != nil {
+	account.TxPollInterval = 20 * time.Millisecond
+	testDBName = test.RandomDatabaseName()
+	if testDB, err = db.New(mongoURI, testDBName); err != nil {
 		panic(fmt.Sprintf("failed to connect to MongoDB: %v", err))
 	}
 	m.Run()
@@ -49,6 +53,9 @@ type fakeChain struct {
 	batchErr  error
 	refuse    func(stx []byte) bool
 	sent      [][]byte
+	batches   int
+	// inCache marks a refused tx as one the node already holds
+	inCache bool
 }
 
 func newFakeChain() *fakeChain { return &fakeChain{mined: map[string]bool{}} }
@@ -74,6 +81,7 @@ func (f *fakeChain) TxMined(hash internal.HexBytes) (bool, error) {
 func (f *fakeChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.batches++
 	if f.batchErr != nil {
 		return nil, f.batchErr
 	}
@@ -84,7 +92,7 @@ func (f *fakeChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResul
 		case failed:
 			out[i].Status = account.BatchPending
 		case f.refuse != nil && f.refuse(stx):
-			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: "refused"}
+			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: "refused", InCache: f.inCache}
 			failed = true
 		default:
 			h := sha256.Sum256(stx)
@@ -93,6 +101,14 @@ func (f *fakeChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResul
 		}
 	}
 	return out, nil
+}
+
+// mine marks the tx with the signed bytes stx mined and moves the account nonce past nonce.
+func (f *fakeChain) mine(stx []byte, nonce uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mined[txHash(stx).String()] = true
+	f.nonce = max(f.nonce, nonce+1)
 }
 
 func (f *fakeChain) sentTxs() [][]byte {
@@ -152,5 +168,10 @@ func newTestLedger(t *testing.T) (*Ledger, *fakeChain) {
 	})
 	chain := newFakeChain()
 	locks := &testLocks{}
-	return New(Config{DB: testDB, Chain: chain, Lock: locks.lock}), chain
+	return New(Config{
+		DB: testDB, Chain: chain, Lock: locks.lock,
+		ResendCensus: func(db.OrgTx) error { return fmt.Errorf("no resend in this test") },
+		Hold:         func(string) {},
+		Release:      func(string) {},
+	}), chain
 }
