@@ -31,6 +31,17 @@ var holdTimeout = 10 * time.Second
 // ErrDraining refuses a Submit while the organization recovers a tx that will never mine.
 var ErrDraining = errors.ErrOrgTxBusy.With("organization is recovering a dropped transaction, retry later")
 
+// DrainRetryAfter is the Retry-After of an ErrDraining answer: a drain lasts until its records
+// expire (15 to 30 min), so clients need not poll at the busy lock's pace.
+const DrainRetryAfter = time.Minute
+
+// IsDraining reports whether err is ErrDraining, which errors.Is cannot tell from ErrOrgTxBusy: an
+// errors.Error matches by code.
+func IsDraining(err error) bool {
+	var e errors.Error
+	return errors.As(err, &e) && e.Err == ErrDraining.Err
+}
+
 // errResubmitStale refuses a Resubmit of a record that settled meanwhile: nothing was sent.
 var errResubmitStale = fmt.Errorf("a resubmitted tx is no longer live")
 

@@ -17,6 +17,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"github.com/vocdoni/saas-backend/subscriptions"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	dvoteapi "go.vocdoni.io/dvote/api"
@@ -1401,6 +1402,9 @@ func questionSetProblem(vp *db.VotingProcess, questions []db.VotingProcessQuesti
 
 // writeAPIError writes a typed API error verbatim, falling back to 500.
 func writeAPIError(w http.ResponseWriter, err error) {
+	if orgtx.IsDraining(err) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(orgtx.DrainRetryAfter.Seconds())))
+	}
 	var apiErr errors.Error
 	if errors.As(err, &apiErr) {
 		apiErr.Write(w)

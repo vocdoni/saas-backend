@@ -454,3 +454,12 @@ func TestResubmitRefusedKeepsHeight(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(live[0].SubmittedHeight, qt.Equals, uint32(100))
 }
+
+// TestIsDraining: ErrDraining is told apart from a busy lock, which errors.Is cannot do.
+func TestIsDraining(t *testing.T) {
+	c := qt.New(t)
+	c.Assert(IsDraining(ErrDraining), qt.IsTrue)
+	c.Assert(IsDraining(fmt.Errorf("wrapped: %w", ErrDraining)), qt.IsTrue)
+	c.Assert(IsDraining(errors.ErrOrgTxBusy), qt.IsFalse)
+	c.Assert(IsDraining(errors.ErrOrgTxBusy.WithErr(fmt.Errorf("timeout"))), qt.IsFalse)
+}

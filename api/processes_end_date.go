@@ -58,7 +58,8 @@ const (
 //	@Description	(normally within two blocks), and a dropped one fails its question after up to about 15 minutes.
 //	@Description	A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
 //	@Description	409 (40905): a question has a change not mined yet, retry in a few seconds. 503 (50303): the
-//	@Description	organization's transactions stayed busy for 10 s or it is recovering a dropped one; retry after Retry-After.
+//	@Description	organization's transactions stayed busy for 10 s (Retry-After: 10) or it is recovering a dropped one
+//	@Description	(Retry-After: 60, for up to 30 min); retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -71,7 +72,7 @@ const (
 //	@Failure		404			{object}	errors.Error	"Process not found"
 //	@Failure		500			{object}	errors.Error	"Internal error; no job was created, retry"
 //	@Failure		409			{object}	errors.Error	"A question has a change not mined yet (40905); retry in a few seconds"
-//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry later"
+//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
 //	@Router			/processes/{processId}/endDate [put]
 func (a *API) setVotingProcessEndDateHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)

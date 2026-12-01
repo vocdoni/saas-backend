@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -229,4 +231,16 @@ func TestHeldRecordsAdoptsPublishTxs(t *testing.T) {
 	again, err := pw.heldRecords([]*db.VotingProcessQuestion{q})
 	c.Assert(err, qt.IsNil)
 	c.Assert(again[0].ID, qt.Equals, recs[0].ID)
+}
+
+// TestDrainRetryAfter: a drain refusal asks clients to come back later than a busy lock does.
+func TestDrainRetryAfter(t *testing.T) {
+	c := qt.New(t)
+	w := httptest.NewRecorder()
+	writeAPIError(w, orgtx.ErrDraining)
+	c.Assert(w.Code, qt.Equals, http.StatusServiceUnavailable)
+	c.Assert(w.Header().Get("Retry-After"), qt.Equals, "60")
+	w = httptest.NewRecorder()
+	writeAPIError(w, errors.ErrOrgTxBusy)
+	c.Assert(w.Header().Get("Retry-After"), qt.Equals, "10")
 }

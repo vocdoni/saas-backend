@@ -6495,7 +6495,8 @@ paths:
         (normally within two blocks), and a dropped one fails its question after up to about 15 minutes.
         A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
         409 (40905): a question has a change not mined yet, retry in a few seconds. 503 (50303): the
-        organization's transactions stayed busy for 10 s or it is recovering a dropped one; retry after Retry-After.
+        organization's transactions stayed busy for 10 s (Retry-After: 10) or it is recovering a dropped one
+        (Retry-After: 60, for up to 30 min); retry after Retry-After.
       parameters:
       - description: Process ID
         in: path
@@ -6539,7 +6540,7 @@ paths:
             $ref: '#/definitions/errors.Error'
         "503":
           description: Org transactions busy for 10 s, or recovering a dropped one
-            (50303); retry later
+            (50303); retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6783,7 +6784,7 @@ paths:
             $ref: '#/definitions/errors.Error'
         "503":
           description: Busy (50302 wallet or census growth, 50303 org recovering a
-            dropped tx), retry later
+            dropped tx), retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6970,7 +6971,7 @@ paths:
             $ref: '#/definitions/errors.Error'
         "503":
           description: Org transactions busy for 10 s, or recovering a dropped one
-            (50303); retry later
+            (50303); retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -7017,7 +7018,7 @@ paths:
             $ref: '#/definitions/errors.Error'
         "503":
           description: Org transactions busy for 10 s, or recovering a dropped one
-            (50303); retry later
+            (50303); retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
