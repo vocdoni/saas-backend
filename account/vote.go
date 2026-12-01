@@ -22,7 +22,7 @@ var (
 	// before each attempt; an attempt already in flight is not interrupted.
 	voteRetryBudget = 30 * time.Second
 	// voteMinedTimeout bounds each wait for the vote tx to be included in a block, the same
-	// bound SubmitSignedTx uses.
+	// bound WaitTxMined uses.
 	voteMinedTimeout = 40 * time.Second
 )
 
@@ -84,7 +84,7 @@ func sendNeverLeft(err error) bool {
 }
 
 // SubmitVote relays a signed vote tx and confirms it is on chain, returning its vote id (the vote
-// nullifier as assigned on chain). Unlike SubmitSignedTx, it resends the tx on a transient transport
+// nullifier as assigned on chain). Unlike an organization tx, it resends the tx on a transient transport
 // error until voteRetryBudget runs out, and treats the node's "already in cache" answer as an
 // accepted send. Resending is safe: the bytes are identical, so the chain sees the same ballot under
 // the same nullifier.
