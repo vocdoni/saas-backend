@@ -263,9 +263,10 @@ func (a *API) startLedger() {
 			}
 			return l.Unlock, nil
 		},
-		Confirm: a.enqueueConfirm,
-		Hold:    a.heldTxJobs.hold,
-		Release: a.heldTxJobs.release,
+		Confirm:      a.enqueueConfirm,
+		ResendCensus: a.resendCensusResize,
+		Hold:         a.heldTxJobs.hold,
+		Release:      a.heldTxJobs.release,
 	})
 	// the previous process's jobs go stale only after db.TxJobStaleAfter: retry a slow start
 	for attempt := 1; attempt <= 3; attempt++ {

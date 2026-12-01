@@ -12,9 +12,7 @@ import (
 	"go.vocdoni.io/dvote/log"
 )
 
-// orgTxLock is a held per-organization lock. The holder (usually a queue worker that was
-// handed the lock across the async hand-off) releases it with Unlock after the on-chain
-// submit completes.
+// orgTxLock is a held per-organization lock; its holder releases it with Unlock.
 type orgTxLock struct {
 	ch   chan struct{}
 	once sync.Once
@@ -62,17 +60,6 @@ func (o *orgTxMutex) lock(addr common.Address) *orgTxLock {
 	ch := o.channel(addr)
 	ch <- struct{}{}
 	return &orgTxLock{ch: ch}
-}
-
-// tryLock acquires the lock for addr only if it is free right now.
-func (o *orgTxMutex) tryLock(addr common.Address) (*orgTxLock, bool) {
-	ch := o.channel(addr)
-	select {
-	case ch <- struct{}{}:
-		return &orgTxLock{ch: ch}, true
-	default:
-		return nil, false
-	}
 }
 
 // orgTxLockTimeout bounds how long a request waits for its organization's tx lock before

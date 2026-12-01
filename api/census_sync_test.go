@@ -1364,9 +1364,18 @@ func TestResizeRecordsAlreadyLargeElectionAsNoOp(t *testing.T) {
 	orgSigner, err := account.OrganizationSigner(testSecret, org.SignerSeedValue(), org.Nonce)
 	c.Assert(err, qt.IsNil)
 
-	result, err := testAPI.setProcessCensusSizes(orgSigner, []censusSizeTarget{{question: question, size: 1}})
+	jobID := "noop-resize-" + question.ID.Hex()
+	c.Assert(testDB.CreateTxJobWithResult(jobID, db.JobTypeSetProcessCensus, orgAddress, &db.JobResult{
+		Questions: []db.QuestionJobResult{{QuestionID: question.ID.Hex(), Status: db.JobStatusPending}},
+	}), qt.IsNil)
+	batch := testAPI.prepareCensusResize(censusResize{
+		jobID: jobID, org: orgAddress, signer: orgSigner, attempt: 1,
+		targets: []censusSizeTarget{{question: question, size: 1}},
+	})
+	c.Assert(batch.Txs, qt.HasLen, 0)
+	job, err := testDB.Job(jobID)
 	c.Assert(err, qt.IsNil)
-	c.Assert(result.Questions, qt.DeepEquals, []db.QuestionJobResult{
+	c.Assert(job.Result.Questions, qt.DeepEquals, []db.QuestionJobResult{
 		{QuestionID: question.ID.Hex(), Status: db.JobStatusCompleted, NoOp: true},
 	})
 }

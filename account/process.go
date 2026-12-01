@@ -327,16 +327,12 @@ func (*Account) BuildSetProcessDurationTx(processID []byte, duration uint32) (*m
 // BuildSetProcessCensusTx builds an unsigned SET_PROCESS_CENSUS transaction that raises a published
 // election's maxCensusSize (keeping its census root/URI). The chain accepts a size increase without
 // DynamicCensus as long as the new size is not smaller than the current one; resend the existing
-// censusRoot/censusURI so they are preserved rather than cleared.
-func (a *Account) BuildSetProcessCensusTx(
-	orgAddress common.Address, processID, censusRoot []byte, censusURI string, maxCensusSize uint64,
+// censusRoot/censusURI so they are preserved rather than cleared. The org tx ledger sets its nonce
+// when it signs it (SetTxNonce).
+func (*Account) BuildSetProcessCensusTx(processID, censusRoot []byte, censusURI string, maxCensusSize uint64,
 ) (*models.Tx, error) {
 	if len(processID) == 0 {
 		return nil, fmt.Errorf("empty process id")
-	}
-	acc, err := a.client.Account(orgAddress.String())
-	if err != nil {
-		return nil, fmt.Errorf("could not fetch organization account: %w", err)
 	}
 	uri := censusURI
 	size := maxCensusSize
@@ -344,7 +340,6 @@ func (a *Account) BuildSetProcessCensusTx(
 		Payload: &models.Tx_SetProcess{
 			SetProcess: &models.SetProcessTx{
 				Txtype:     models.TxType_SET_PROCESS_CENSUS,
-				Nonce:      acc.Nonce,
 				ProcessId:  processID,
 				CensusRoot: censusRoot,
 				CensusURI:  &uri,

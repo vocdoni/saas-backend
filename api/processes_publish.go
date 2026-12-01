@@ -1521,7 +1521,7 @@ func (a *API) changeQuestionsStatus(
 		}
 		if err != nil {
 			log.Warnw("could not prepare a status change", "question", q.ID.Hex(), "error", err)
-			entries[i].Status, entries[i].Error = db.JobStatusFailed, "could not prepare the transaction"
+			entries[i].Status, entries[i].Error = db.JobStatusFailed, prepareTxFailed
 			continue
 		}
 		funded = append(funded, tx)

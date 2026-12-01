@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
@@ -19,9 +19,11 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/log"
+	"go.vocdoni.io/proto/build/go/models"
 )
 
 // deleteVotingProcessHandler godoc
@@ -1118,15 +1120,14 @@ func isOpenStatus(status string) bool {
 // to raise those elections' maxCensusSize. It returns an empty job id when nothing needs raising.
 //
 // It returns an error rather than writing a response, so one request can drive several processes —
-// a group census can back more than one. Callers map it with writeAPIError, which
-// preserves ErrTxQueueFull's 503.
+// a group census can back more than one. Callers map it with writeAPIError.
 //
 // It never enqueues a shrink. The chain accepts an increase only, and a census can now lose members,
 // so blindly submitting the census size would eventually fail the job; each election is read first
 // and only a genuine increase is sent.
 //
-// It never answers ErrOrgTxBusy: when the organization lock is held, the job is created anyway and
-// the resize waits for the lock in the background (see below).
+// It never answers ErrOrgTxBusy: the job is created at once and the resize waits out a busy
+// organization in the background (runCensusResize).
 //
 // A failed election read does not fail the request. By the time this runs, the participant or
 // eligibility write it follows has already committed, so reporting failure would report it for work
@@ -1168,116 +1169,143 @@ func (a *API) enqueueSetProcessCensus(orgAddress common.Address, targets []censu
 	if err != nil {
 		return "", fmt.Errorf("could not create job id: %w", err)
 	}
-	if err := a.db.CreateTxJob(jobID, db.JobTypeSetProcessCensus, org.Address); err != nil {
+	entries := make([]db.QuestionJobResult, len(growing))
+	for i := range growing {
+		entries[i] = db.QuestionJobResult{QuestionID: growing[i].question.ID.Hex(), Status: db.JobStatusPending}
+	}
+	if err := a.db.CreateTxJobWithResult(jobID, db.JobTypeSetProcessCensus, org.Address,
+		&db.JobResult{Questions: entries}); err != nil {
 		return "", fmt.Errorf("could not create tx job: %w", err)
 	}
-	// record keeps the per-question outcomes on the job when it fails as a whole; the default
-	// recorder would drop them.
-	record := func(result *db.JobResult, runErr error) {
-		jobStatus, errMsg := db.JobStatusCompleted, ""
-		if runErr != nil {
-			jobStatus, errMsg = db.JobStatusFailed, runErr.Error()
-		}
-		if e := a.db.SetJobStatus(jobID, jobStatus, result, errMsg); e != nil {
-			log.Warnw("could not record census resize job", "jobId", jobID, "error", e)
-		}
-	}
-	submit := func(orgLock *orgTxLock) error {
-		if !a.enqueueTx(txTask{jobID: jobID, record: record, run: func() (*db.JobResult, error) {
-			defer orgLock.Unlock()
-			return a.setProcessCensusSizes(orgSigner, growing)
-		}}) {
-			orgLock.Unlock()
-			if e := a.db.SetJobStatus(jobID, db.JobStatusFailed, nil, "tx queue full"); e != nil {
-				log.Warnw("could not mark job failed after full queue", "error", e)
-			}
-			return errors.ErrTxQueueFull
-		}
-		return nil
-	}
-	if orgLock, ok := a.orgTxLocks.tryLock(org.Address); ok {
-		if err := submit(orgLock); err != nil {
-			return "", err
-		}
-		return jobID, nil
-	}
-	// The organization has a tx in flight, and a publish holds the lock through every mining
-	// round. The participant or eligibility write this follows has already committed and no
-	// caller retries the resize, so it waits for the lock in the background instead of being
-	// dropped; the job stays pending meanwhile and is what the caller polls. The lock is always
-	// released once its holder's tx is done, so the wait ends.
+	// the participant or eligibility write this follows has committed and no caller retries the
+	// resize, so it waits out a busy organization in the background; the job is what the caller polls
 	a.heldTxJobs.hold(jobID)
-	go func() {
-		defer a.heldTxJobs.release(jobID)
-		if err := submit(a.orgTxLocks.lock(org.Address)); err != nil {
-			log.Warnw("could not enqueue a deferred census resize", "org", org.Address, "jobId", jobID, "error", err)
-		}
-	}()
+	go a.runCensusResize(censusResize{jobID: jobID, org: org.Address, signer: orgSigner, targets: growing, attempt: 1})
 	return jobID, nil
 }
 
-// setProcessCensusSizes submits one SET_PROCESS_CENSUS tx per target, recording a no-op instead for
-// the elections that already have the room (a resize that waited for the organization lock may have
-// been overtaken by a larger one, and the chain refuses a shrink) and for those the chain no longer
-// has open (a stored status can lag the chain, and an ended election refuses a resize).
-//
-// Every target is attempted even after one fails, so one election cannot hold back the others. The
-// job fails when any attempted target failed, and its error names each failed question; the
-// per-question outcomes are kept on the job either way, as the status-change job does.
-func (a *API) setProcessCensusSizes(orgSigner *ethereum.SignKeys, targets []censusSizeTarget) (*db.JobResult, error) {
-	entries := make([]db.QuestionJobResult, 0, len(targets))
-	attempted := 0
-	var failures []string
-	for i := range targets {
-		t := &targets[i]
-		questionID := t.question.ID.Hex()
-		current, status, err := a.electionSizeAndStatus(&t.question)
-		if err == nil && t.size <= current {
-			entries = append(entries, db.QuestionJobResult{QuestionID: questionID, Status: db.JobStatusCompleted, NoOp: true})
-			continue
-		}
-		if err == nil && !isOpenStatus(status) {
-			log.Infow("skipping census resize of an election that is no longer open",
-				"question", questionID, "upstreamId", t.question.UpstreamID.String(), "status", status)
-			entries = append(entries, db.QuestionJobResult{QuestionID: questionID, Status: db.JobStatusCompleted, NoOp: true})
-			continue
-		}
-		attempted++
-		entry := db.QuestionJobResult{QuestionID: questionID, Status: db.JobStatusCompleted}
-		if err := a.submitSetProcessCensus(orgSigner, t); err != nil {
-			log.Warnw("could not resize census of an election", "question", questionID, "error", err)
-			entry.Status = db.JobStatusFailed
-			entry.Error = err.Error()
-			failures = append(failures, fmt.Sprintf("question %s: %v", questionID, err))
-		}
-		entries = append(entries, entry)
-	}
-	result := &db.JobResult{Questions: entries}
-	if len(failures) > 0 {
-		return result, fmt.Errorf("%d of %d census resizes failed: %s",
-			len(failures), attempted, strings.Join(failures, "; "))
-	}
-	result.Status = string(db.JobStatusCompleted)
-	return result, nil
+// censusResize is a census resize job's txs to send: one SET_PROCESS_CENSUS per target that still
+// needs it. attempt is 2 for a resend after a gap (db.OrgTx.Attempt).
+type censusResize struct {
+	jobID   string
+	org     common.Address
+	signer  *ethereum.SignKeys
+	targets []censusSizeTarget
+	attempt int
 }
 
-// submitSetProcessCensus builds, funds, signs and submits one SET_PROCESS_CENSUS tx for a target.
-func (a *API) submitSetProcessCensus(orgSigner *ethereum.SignKeys, t *censusSizeTarget) error {
-	tx, err := a.account.BuildSetProcessCensusTx(
-		orgSigner.Address(), t.question.UpstreamID,
-		t.census.Published.Root, t.census.Published.URI, t.size,
-	)
-	if err != nil {
-		return err
+// runCensusResize sends cr through the org tx ledger, preparing it again from the chain after each
+// wait for the organization or a question with a change being mined. Every target is attempted on
+// its own: one refused election does not hold back the others. The ledger finishes the job.
+func (a *API) runCensusResize(cr censusResize) {
+	var last orgtx.Batch
+	_, sendErr := a.ledger.SubmitWhenFree(a.ctx, cr.org, func() (orgtx.Batch, error) {
+		last = a.prepareCensusResize(cr)
+		return last, nil
+	})
+	if sendErr != nil {
+		log.Warnw("could not send a census resize", "jobId", cr.jobID, "error", sendErr)
+		// nothing was sent: the targets about to be sent fail
+		for _, tx := range last.Txs {
+			a.setCensusEntry(cr.jobID, db.QuestionJobResult{
+				QuestionID: tx.QuestionID.Hex(),
+				Status:     db.JobStatusFailed, Error: "could not send the transaction",
+			})
+		}
 	}
-	fundedTx, _, err := a.account.FundTransaction(tx, orgSigner.Address())
-	if err != nil {
-		return err
+	if err := a.ledger.FinishJob(cr.jobID); err != nil {
+		log.Warnw("could not finish a census resize job", "jobId", cr.jobID, "error", err)
+		// with nothing sent no record will finish it: drop the hold so the stale sweep closes it
+		if sendErr != nil || len(last.Txs) == 0 {
+			a.heldTxJobs.release(cr.jobID)
+		}
 	}
-	stx, err := a.account.SignTransaction(fundedTx, orgSigner)
-	if err != nil {
-		return err
+}
+
+// prepareCensusResize prepares the txs of the targets whose election still needs the room, read now:
+// one that has it or is no longer open (a stored status can lag the chain) is a no-op, one whose tx
+// cannot be prepared a failed entry.
+func (a *API) prepareCensusResize(cr censusResize) orgtx.Batch {
+	b := orgtx.Batch{Org: cr.org}
+	var funded []*models.Tx
+	for i := range cr.targets {
+		t := &cr.targets[i]
+		current, status, err := a.electionSizeAndStatus(&t.question)
+		if err == nil && (t.size <= current || !isOpenStatus(status)) {
+			a.setCensusEntry(cr.jobID, db.QuestionJobResult{
+				QuestionID: t.question.ID.Hex(),
+				Status:     db.JobStatusCompleted, NoOp: true,
+			})
+			continue
+		}
+		tx, err := a.account.BuildSetProcessCensusTx(t.question.UpstreamID, t.census.Published.Root,
+			t.census.Published.URI, t.size)
+		if err == nil {
+			tx, _, err = a.account.FundTransaction(tx, cr.org)
+		}
+		if err != nil {
+			log.Warnw("could not prepare a census resize", "question", t.question.ID.Hex(), "error", err)
+			a.setCensusEntry(cr.jobID, db.QuestionJobResult{
+				QuestionID: t.question.ID.Hex(),
+				Status:     db.JobStatusFailed, Error: prepareTxFailed,
+			})
+			continue
+		}
+		funded = append(funded, tx)
+		b.Txs = append(b.Txs, orgtx.PreparedTx{
+			Kind: db.OrgTxCensusSize, JobID: cr.jobID, ProcessID: t.question.ProcessID, QuestionID: t.question.ID,
+			Target: strconv.FormatUint(t.size, 10), Attempt: cr.attempt,
+		})
 	}
-	_, err = a.account.SubmitSignedTx(stx)
+	b.Sign = a.signAt(cr.signer, funded)
+	return b
+}
+
+// setCensusEntry writes an entry of a census resize job.
+func (a *API) setCensusEntry(jobID string, entry db.QuestionJobResult) {
+	if err := a.db.SetJobQuestionEntry(jobID, entry); err != nil {
+		log.Warnw("could not record a census resize entry", "jobId", jobID, "question", entry.QuestionID, "error", err)
+	}
+}
+
+// censusResendLockWait bounds the resend's lock wait: the confirmer runs it, so a busy organization
+// is tried again next pass rather than held for orgTxLockTimeout.
+const censusResendLockWait = time.Second
+
+// resendCensusResize is the ledger's ResendCensus: it prepares again from the chain a census resize
+// that died behind a gap and sends it once more. An error, a busy organization included (waited for
+// at most censusResendLockWait), leaves it for the confirmer's next pass.
+func (a *API) resendCensusResize(rec db.OrgTx) error {
+	q, err := a.db.Question(rec.QuestionID)
+	if err != nil {
+		return fmt.Errorf("could not load the question: %w", err)
+	}
+	vp, err := a.db.VotingProcess(q.ProcessID)
+	if err != nil {
+		return fmt.Errorf("could not load the process: %w", err)
+	}
+	census, err := a.db.Census(vp.CensusID.Hex())
+	if err != nil {
+		return fmt.Errorf("could not load the census: %w", err)
+	}
+	size, err := strconv.ParseUint(rec.Target, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid census size %q: %w", rec.Target, err)
+	}
+	org, err := a.db.Organization(rec.OrgAddress)
+	if err != nil {
+		return fmt.Errorf("could not load organization: %w", err)
+	}
+	signer, err := account.OrganizationSigner(a.secret, org.SignerSeedValue(), org.Nonce)
+	if err != nil {
+		return fmt.Errorf("could not restore organization signer: %w", err)
+	}
+	b := a.prepareCensusResize(censusResize{
+		jobID: rec.JobID, org: rec.OrgAddress, signer: signer, attempt: 2,
+		targets: []censusSizeTarget{{question: *q, census: census, size: size}},
+	})
+	ctx, cancel := context.WithTimeout(a.ctx, censusResendLockWait)
+	defer cancel()
+	_, err = a.ledger.Submit(ctx, b)
 	return err
 }

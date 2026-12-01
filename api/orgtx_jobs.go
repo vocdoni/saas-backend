@@ -14,6 +14,9 @@ import (
 	"go.vocdoni.io/proto/build/go/models"
 )
 
+// prepareTxFailed is the entry error of a target whose tx could not be built or funded.
+const prepareTxFailed = "could not prepare the transaction"
+
 // ledgerJob is a request's job whose txs go out through the org tx ledger.
 type ledgerJob struct {
 	jobID   string
