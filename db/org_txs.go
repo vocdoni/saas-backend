@@ -112,6 +112,34 @@ func (ms *MongoStorage) InsertOrgTxs(recs []OrgTx) error {
 	return fmt.Errorf("failed to insert org txs: %w", err)
 }
 
+// AdoptPublishOrgTx stores rec, the live publish record of a question holding publish txs sent before
+// the ledger, unless the question has a publish record already, reporting whether it stored it.
+// ErrConflict means a live or mined record holds rec's nonce.
+func (ms *MongoStorage) AdoptPublishOrgTx(rec OrgTx) (bool, error) {
+	raw, err := bson.Marshal(rec)
+	if err != nil {
+		return false, fmt.Errorf("failed to encode org tx: %w", err)
+	}
+	doc := bson.M{}
+	if err := bson.Unmarshal(raw, &doc); err != nil {
+		return false, fmt.Errorf("failed to encode org tx: %w", err)
+	}
+	filter := bson.M{"questionId": rec.QuestionID, "kind": OrgTxPublish}
+	for k := range filter {
+		delete(doc, k) // an upsert takes them from the filter
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	res, err := ms.orgTxs.UpdateOne(ctx, filter, bson.M{"$setOnInsert": doc}, options.UpdateOne().SetUpsert(true))
+	if mongo.IsDuplicateKeyError(err) {
+		return false, ErrConflict
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to adopt a publish org tx: %w", err)
+	}
+	return res.UpsertedCount > 0, nil
+}
+
 // OrgTxNonceFloor returns the nonce after the highest live or mined record of org: no nonce below it
 // may be handed out again. It is 0 when org has none.
 func (ms *MongoStorage) OrgTxNonceFloor(org common.Address) (uint32, error) {

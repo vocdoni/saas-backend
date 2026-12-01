@@ -1053,7 +1053,8 @@ func publishSendError(err error) error {
 }
 
 // heldRecords returns, for each held question, the live ledger record at its records' nonce: the
-// one Resubmit re-signs. One that settled meanwhile is resolved again by the next attempt.
+// one Resubmit re-signs. One that settled meanwhile is resolved again by the next attempt; a
+// question that never had one (sent before the ledger) gets one (adoptPublishTxs).
 func (pw *publishWorker) heldRecords(held []*db.VotingProcessQuestion) ([]db.OrgTx, error) {
 	if len(held) == 0 {
 		return nil, nil
@@ -1071,13 +1072,63 @@ func (pw *publishWorker) heldRecords(held []*db.VotingProcessQuestion) ([]db.Org
 		k := slices.IndexFunc(live, func(r db.OrgTx) bool {
 			return r.QuestionID == q.ID && r.Kind == db.OrgTxPublish && r.Nonce == q.PublishTxs[0].Nonce
 		})
-		if k < 0 {
+		if k >= 0 {
+			recs[i] = live[k]
+			continue
+		}
+		rec, adopted, err := pw.adoptPublishTxs(q)
+		if err != nil {
+			return nil, transient(err)
+		}
+		if !adopted {
 			return nil, transient(fmt.Errorf("question %s holds a submitted tx at nonce %d the ledger no longer has live",
 				q.ID.Hex(), q.PublishTxs[0].Nonce))
 		}
-		recs[i] = live[k]
+		recs[i] = rec
 	}
 	return recs, nil
+}
+
+// adoptPublishTxs records q's publish txs, sent before the ledger, as a live ledger record at their
+// nonce, reporting whether it did: not when q has a publish record already, or another record holds
+// the nonce. A record of unknown height counts from the current one, so it does not expire at once.
+func (pw *publishWorker) adoptPublishTxs(q *db.VotingProcessQuestion) (db.OrgTx, bool, error) {
+	nonce := q.PublishTxs[0].Nonce
+	rec := db.OrgTx{
+		ID: bson.NewObjectID(), OrgAddress: pw.vp.OrgAddress, Nonce: nonce, Kind: db.OrgTxPublish, JobID: pw.jobID,
+		ProcessID: pw.vp.ID, QuestionID: q.ID, State: db.OrgTxLive, Attempt: 1,
+	}
+	unknownHeight := false
+	for _, tx := range q.PublishTxs {
+		if tx.Nonce != nonce {
+			continue
+		}
+		rec.Hashes = append(rec.Hashes, tx.Hash)
+		rec.SubmittedHeight = max(rec.SubmittedHeight, tx.SubmittedHeight)
+		unknownHeight = unknownHeight || tx.SubmittedHeight == 0
+		if tx.SubmittedAt.After(rec.SubmittedAt) {
+			rec.SubmittedAt = tx.SubmittedAt
+		}
+	}
+	if unknownHeight {
+		height, err := pw.a.account.ChainHeight()
+		if err != nil {
+			return db.OrgTx{}, false, err
+		}
+		rec.SubmittedHeight = height
+	}
+	adopted, err := pw.a.db.AdoptPublishOrgTx(rec)
+	if errors.Is(err, db.ErrConflict) {
+		return db.OrgTx{}, false, nil
+	}
+	if err != nil {
+		return db.OrgTx{}, false, err
+	}
+	if adopted {
+		log.Infow("adopted a publish tx sent before the org tx ledger", "processId", pw.vp.ID.Hex(),
+			"questionId", q.ID.Hex(), "nonce", nonce)
+	}
+	return rec, adopted, nil
 }
 
 // publishRecords builds each question's record of the tx about to be sent for it: its newest hash

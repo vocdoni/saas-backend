@@ -247,3 +247,37 @@ func TestTxJobLedgerHelpers(t *testing.T) {
 	_, err = testDB.Job("job")
 	c.Assert(err, qt.Equals, ErrNotFound)
 }
+
+func TestAdoptPublishOrgTx(t *testing.T) {
+	c := qt.New(t)
+	c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
+	org := common.HexToAddress("0x01")
+	rec := newOrgTx(org, 3)
+	rec.Kind, rec.SubmittedHeight = OrgTxPublish, 40
+	ok, err := testDB.AdoptPublishOrgTx(rec)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+	live, err := testDB.LiveOrgTxsOfQuestions([]bson.ObjectID{rec.QuestionID})
+	c.Assert(err, qt.IsNil)
+	c.Assert(live, qt.HasLen, 1)
+	c.Assert(live[0].ID, qt.Equals, rec.ID)
+	c.Assert(live[0].Kind, qt.Equals, OrgTxPublish)
+	c.Assert(live[0].Nonce, qt.Equals, uint32(3))
+	c.Assert(live[0].SubmittedHeight, qt.Equals, uint32(40))
+
+	// a question with a publish record, even a settled one, is not adopted again
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}, ""), qt.IsNil)
+	again := rec
+	again.ID = bson.NewObjectID()
+	ok, err = testDB.AdoptPublishOrgTx(again)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsFalse)
+
+	// a nonce another record holds is refused
+	held := newOrgTx(org, 5)
+	c.Assert(testDB.InsertOrgTxs([]OrgTx{held}), qt.IsNil)
+	other := newOrgTx(org, 5)
+	other.Kind = OrgTxPublish
+	_, err = testDB.AdoptPublishOrgTx(other)
+	c.Assert(err, qt.Equals, ErrConflict)
+}
