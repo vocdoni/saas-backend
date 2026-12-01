@@ -203,3 +203,15 @@ func TestBuildElectionMetadataMeta(t *testing.T) {
 	c.Assert(string(stamped), qt.Contains, `"meta":{"questionId":"0123456789abcdef01234567"}`)
 	c.Assert(string(stamped), qt.Not(qt.Equals), string(plain))
 }
+
+// TestSetTxNonce covers the nonce the ledger sets on a prepared tx right before signing it.
+func TestSetTxNonce(t *testing.T) {
+	c := qt.New(t)
+	np := &models.Tx{Payload: &models.Tx_NewProcess{NewProcess: &models.NewProcessTx{}}}
+	c.Assert(SetTxNonce(np, 7), qt.IsNil)
+	c.Assert(np.GetNewProcess().Nonce, qt.Equals, uint32(7))
+	sp := &models.Tx{Payload: &models.Tx_SetProcess{SetProcess: &models.SetProcessTx{}}}
+	c.Assert(SetTxNonce(sp, 8), qt.IsNil)
+	c.Assert(sp.GetSetProcess().Nonce, qt.Equals, uint32(8))
+	c.Assert(SetTxNonce(&models.Tx{Payload: &models.Tx_Vote{}}, 1), qt.ErrorMatches, "cannot set the nonce of .*")
+}

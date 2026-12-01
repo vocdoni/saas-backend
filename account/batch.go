@@ -2,13 +2,16 @@ package account
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/internal"
 	dvoteapi "go.vocdoni.io/dvote/api"
+	"go.vocdoni.io/dvote/apiclient"
 	dvotetypes "go.vocdoni.io/dvote/types"
 )
 
@@ -37,19 +40,34 @@ type BatchItemResult struct {
 	InCache bool
 }
 
+// ErrBatchRefused is a batch the node refused as a whole (a 4xx answer) before sending any of it.
+var ErrBatchRefused = fmt.Errorf("node refused the tx batch")
+
 // SubmitSignedTxBatch submits several already-signed transactions at once, in order, via
 // the node's batch endpoint (POST /chain/transactions/batch). The transactions must carry
-// contiguous account nonces (see BuildNewProcessTx with an explicit Nonce). It returns a
-// per-input result in input order; "submitted" means mempool-accepted, not confirmed —
-// callers must confirm each submitted item on-chain (WaitTxMined) and resubmit the rest.
+// contiguous account nonces. It returns a per-input result in input order; "submitted" means
+// mempool-accepted, not confirmed. A 4xx answer is ErrBatchRefused: nothing was sent. Any other
+// error may have reached the node.
 func (a *Account) SubmitSignedTxBatch(stxs [][]byte) ([]BatchItemResult, error) {
 	txs := make([]dvoteapi.TransactionPayload, len(stxs))
 	for i, stx := range stxs {
 		txs[i] = dvoteapi.TransactionPayload{Payload: stx}
 	}
-	res, err := a.client.SendTxBatch(txs)
+	// apiclient.SendTxBatch folds the status into its error text, so the request is made here
+	resp, code, err := a.client.Request(apiclient.HTTPPOST, &dvoteapi.TransactionBatch{Transactions: txs},
+		"chain", "transactions", "batch")
 	if err != nil {
 		return nil, fmt.Errorf("could not submit signed tx batch: %w", err)
+	}
+	if code >= http.StatusBadRequest && code < http.StatusInternalServerError {
+		return nil, fmt.Errorf("%w: status %d (%s)", ErrBatchRefused, code, resp)
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("could not submit signed tx batch: status %d (%s)", code, resp)
+	}
+	res := &dvoteapi.TransactionBatchResult{}
+	if err := json.Unmarshal(resp, res); err != nil {
+		return nil, fmt.Errorf("could not decode the tx batch answer: %w", err)
 	}
 	return mapBatchResults(res), nil
 }

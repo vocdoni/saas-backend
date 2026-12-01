@@ -1,6 +1,8 @@
 package account
 
 import (
+	"errors"
+	"net/http"
 	"testing"
 
 	qt "github.com/frankban/quicktest"
@@ -69,4 +71,45 @@ func TestMapBatchResultsInCache(t *testing.T) {
 		Failed: []dvoteapi.TransactionBatchItem{{Error: "bad nonce"}},
 	})
 	c.Assert(out[0].InCache, qt.IsFalse)
+}
+
+// TestSubmitSignedTxBatchStatus pins the status split: a 4xx is a refusal (nothing was sent), any
+// other failure, a 5xx or an undecodable 200 body, may have reached the node.
+func TestSubmitSignedTxBatchStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		code        int
+		body        string
+		wantRefused bool
+		wantErr     bool
+	}{
+		{name: "bad request", code: http.StatusBadRequest, body: "bad", wantRefused: true, wantErr: true},
+		{name: "not found", code: http.StatusNotFound, body: "x", wantRefused: true, wantErr: true},
+		{name: "internal error", code: http.StatusInternalServerError, body: "boom", wantErr: true},
+		{name: "bad gateway", code: http.StatusBadGateway, body: "gw", wantErr: true},
+		{name: "undecodable body", code: http.StatusOK, body: "{", wantErr: true},
+		{name: "submitted", code: http.StatusOK, body: `{"submitted":[{"processId":"01","hash":"aa"}]}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := qt.New(t)
+			a := newLookupNode(c, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/chain/transactions/batch" {
+					http.Error(w, "no", http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			out, err := a.SubmitSignedTxBatch([][]byte{{0x01}})
+			if tc.wantErr {
+				c.Assert(err, qt.IsNotNil)
+				c.Assert(errors.Is(err, ErrBatchRefused), qt.Equals, tc.wantRefused)
+				return
+			}
+			c.Assert(err, qt.IsNil)
+			c.Assert(out, qt.HasLen, 1)
+			c.Assert(out[0].Status, qt.Equals, BatchSubmitted)
+		})
+	}
 }

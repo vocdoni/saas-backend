@@ -79,6 +79,9 @@ var (
 	// ErrProcessPartiallyPublished refuses draft edits/deletes of a process some of whose
 	// questions already mined on-chain elections: publish it again to finish, instead.
 	ErrProcessPartiallyPublished = Error{Code: 40904, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("process is partially published: some questions already have on-chain elections")}
+	// ErrQuestionChangePending refuses a change of a question whose previous change is not mined yet:
+	// the chain checks a change against the mined state, so it cannot be sent behind it.
+	ErrQuestionChangePending = Error{Code: 40905, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("a change of this question is being confirmed, retry in a few seconds"), LogLevel: "info"}
 
 	// TODO: most of theses errors should be unauthorized
 	// Subscription errors (400). Codes 40020-40023 and 40180 (subscription and plan errors) are retired: do not reuse them.
@@ -159,7 +162,7 @@ var (
 	// Service unavailable errors (503)
 	ErrTxQueueFull = Error{Code: 50301, HTTPstatus: http.StatusServiceUnavailable, Err: fmt.Errorf("transaction queue is full, retry later"), LogLevel: "warn"}
 	ErrServerBusy  = Error{Code: 50302, HTTPstatus: http.StatusServiceUnavailable, Err: fmt.Errorf("server is busy, retry later"), LogLevel: "warn"}
-	// ErrOrgTxBusy: the organization already has a transaction being built/submitted and the
-	// wait for its turn ran out; nothing was enqueued, retry later.
+	// ErrOrgTxBusy: the wait for the organization's tx lock ran out, or the organization is
+	// recovering a dropped tx (orgtx.ErrDraining); nothing was sent, retry later.
 	ErrOrgTxBusy = Error{Code: 50303, HTTPstatus: http.StatusServiceUnavailable, Err: fmt.Errorf("another transaction for this organization is in progress, retry later"), LogLevel: "info"}
 )

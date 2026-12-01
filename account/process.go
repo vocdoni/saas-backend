@@ -273,6 +273,20 @@ func (a *Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 	}, nil
 }
 
+// SetTxNonce sets the account nonce of an unsigned NewProcess or SetProcess tx: the ledger hands it
+// out only when the tx is about to be signed.
+func SetTxNonce(tx *models.Tx, nonce uint32) error {
+	switch p := tx.GetPayload().(type) {
+	case *models.Tx_NewProcess:
+		p.NewProcess.Nonce = nonce
+	case *models.Tx_SetProcess:
+		p.SetProcess.Nonce = nonce
+	default:
+		return fmt.Errorf("cannot set the nonce of a %T tx", p)
+	}
+	return nil
+}
+
 // BuildSetProcessStatusTx builds an unsigned SET_PROCESS_STATUS transaction that
 // moves the on-chain election identified by processID to the given status. It reads
 // the organization account's current nonce so the funder/signer can complete it.

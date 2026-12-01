@@ -1,0 +1,156 @@
+package orgtx
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/vocdoni/saas-backend/account"
+	"github.com/vocdoni/saas-backend/db"
+	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/test"
+)
+
+var (
+	testDB   *db.MongoStorage
+	mongoURI string
+)
+
+func TestMain(m *testing.M) {
+	ctx := context.Background()
+	container, err := test.StartMongoContainer(ctx)
+	if err != nil {
+		panic(fmt.Sprintf("failed to start MongoDB container: %v", err))
+	}
+	if mongoURI, err = container.ConnectionString(ctx); err != nil {
+		panic(fmt.Sprintf("failed to get MongoDB endpoint: %v", err))
+	}
+	if testDB, err = db.New(mongoURI, test.RandomDatabaseName()); err != nil {
+		panic(fmt.Sprintf("failed to connect to MongoDB: %v", err))
+	}
+	m.Run()
+	testDB.Close()
+	if err := container.Terminate(ctx); err != nil {
+		panic(fmt.Sprintf("failed to stop MongoDB container: %v", err))
+	}
+}
+
+// fakeChain is a node that takes every tx unless refuse says otherwise and mines what the test says.
+type fakeChain struct {
+	mu        sync.Mutex
+	nonce     uint32
+	height    uint32
+	mined     map[string]bool
+	lookupErr error
+	batchErr  error
+	refuse    func(stx []byte) bool
+	sent      [][]byte
+}
+
+func newFakeChain() *fakeChain { return &fakeChain{mined: map[string]bool{}} }
+
+func (f *fakeChain) AccountNonce(common.Address) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.nonce, nil
+}
+
+func (f *fakeChain) ChainHeight() (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.height, nil
+}
+
+func (f *fakeChain) TxMined(hash internal.HexBytes) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.mined[hash.String()], f.lookupErr
+}
+
+func (f *fakeChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.batchErr != nil {
+		return nil, f.batchErr
+	}
+	out := make([]account.BatchItemResult, len(stxs))
+	failed := false
+	for i, stx := range stxs {
+		switch {
+		case failed:
+			out[i].Status = account.BatchPending
+		case f.refuse != nil && f.refuse(stx):
+			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: "refused"}
+			failed = true
+		default:
+			h := sha256.Sum256(stx)
+			out[i] = account.BatchItemResult{Status: account.BatchSubmitted, Hash: h[:]}
+			f.sent = append(f.sent, stx)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeChain) sentTxs() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]byte(nil), f.sent...)
+}
+
+func (f *fakeChain) set(fn func(f *fakeChain)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+// testLocks is a one-slot lock per organization, like api's orgTxMutex.lockCtx.
+type testLocks struct {
+	mu sync.Mutex
+	m  map[common.Address]chan struct{}
+}
+
+func (t *testLocks) lock(ctx context.Context, org common.Address) (func(), error) {
+	t.mu.Lock()
+	if t.m == nil {
+		t.m = map[common.Address]chan struct{}{}
+	}
+	ch := t.m[org]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		t.m[org] = ch
+	}
+	t.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, errors.ErrOrgTxBusy
+	}
+}
+
+// signAs returns a SignFunc whose bytes name tag, the tx index and the nonce.
+func signAs(tag string) SignFunc {
+	return func(i int, nonce uint32) ([]byte, error) { return fmt.Appendf(nil, "%s/%d@%d", tag, i, nonce), nil }
+}
+
+// signed is the bytes signAs(tag) gives tx i at nonce.
+func signed(tag string, i int, nonce uint32) []byte {
+	return fmt.Appendf(nil, "%s/%d@%d", tag, i, nonce)
+}
+
+// newTestLedger returns a ledger on the test database and a fake chain, cleaning the database after.
+func newTestLedger(t *testing.T) (*Ledger, *fakeChain) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := testDB.DeleteAllDocuments(); err != nil {
+			t.Error(err)
+		}
+	})
+	chain := newFakeChain()
+	locks := &testLocks{}
+	return New(Config{DB: testDB, Chain: chain, Lock: locks.lock}), chain
+}
