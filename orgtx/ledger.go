@@ -160,16 +160,15 @@ func (l *Ledger) Submit(ctx context.Context, b Batch) ([]Outcome, error) {
 		return nil, fmt.Errorf("could not read the chain height: %w", err)
 	}
 	recs := make([]db.OrgTx, len(b.Txs))
-	stxs := make([][]byte, len(b.Txs))
 	now := time.Now()
 	for i, tx := range b.Txs {
-		if stxs[i], err = b.Sign(i, next+uint32(i)); err != nil {
+		stx, err := b.Sign(i, next+uint32(i))
+		if err != nil {
 			return nil, fmt.Errorf("could not sign tx: %w", err)
 		}
 		recs[i] = db.OrgTx{
-			ID: bson.NewObjectID(), OrgAddress: b.Org, Nonce: next + uint32(i), Hashes: []internal.HexBytes{txHash(stxs[i])},
-			SignedTx:        stxs[i],
-			SubmittedHeight: height, SubmittedAt: now, Kind: tx.Kind, JobID: tx.JobID, ProcessID: tx.ProcessID,
+			ID: bson.NewObjectID(), OrgAddress: b.Org, Nonce: next + uint32(i), Hashes: []internal.HexBytes{txHash(stx)},
+			SignedTx: stx, SubmittedHeight: height, SubmittedAt: now, Kind: tx.Kind, JobID: tx.JobID, ProcessID: tx.ProcessID,
 			QuestionID: tx.QuestionID, Target: tx.Target, State: db.OrgTxLive, Attempt: cmp.Or(tx.Attempt, 1),
 		}
 	}
@@ -189,7 +188,7 @@ func (l *Ledger) Submit(ctx context.Context, b Batch) ([]Outcome, error) {
 			return nil, err
 		}
 	}
-	return l.send(hold, b, recs, stxs), nil
+	return l.send(hold, b, recs), nil
 }
 
 // pendingOutcomes returns an outcome of every record, still BatchPending.
@@ -232,10 +231,10 @@ func (l *Ledger) refuseBusy(b Batch) error {
 	return nil
 }
 
-// send sends recs in node batches. A refused item dies alone: the items after it were not sent, so
-// they move down one nonce and go again (publish retries them in its own rounds instead). Items
-// that cannot be sent die; items that may have reached the node stay live.
-func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]byte) []Outcome {
+// send sends recs (their SignedTx) in node batches. A refused item dies alone: the items after it were
+// not sent, so they move down one nonce and go again (publish retries them in its own rounds instead).
+// Items that cannot be sent die; items that may have reached the node stay live.
+func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx) []Outcome {
 	out := pendingOutcomes(recs)
 	for from := 0; from < len(recs); {
 		if ctx.Err() != nil {
@@ -243,7 +242,11 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]by
 			break
 		}
 		to := min(from+maxBatchTxs, len(recs))
-		results, err := l.cfg.Chain.SubmitSignedTxBatch(stxs[from:to])
+		stxs := make([][]byte, to-from)
+		for k := range stxs {
+			stxs[k] = out[from+k].Record.SignedTx
+		}
+		results, err := l.cfg.Chain.SubmitSignedTxBatch(stxs)
 		if err != nil || len(results) != to-from {
 			log.Warnw("could not send an org tx batch", "org", b.Org.Hex(), "error", err, "results", len(results))
 			// a refused batch sent nothing; otherwise the chunk may be on the node, never the rest
@@ -265,9 +268,9 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]by
 			if results[j].InCache {
 				break // the node holds these very bytes: they may mine
 			}
-			log.Warnw("node refused an org tx", "org", b.Org.Hex(), "nonce", recs[i].Nonce, "error", results[j].Err)
+			log.Warnw("node refused an org tx", "org", b.Org.Hex(), "nonce", out[i].Record.Nonce, "error", results[j].Err)
 			l.rejectOutcomes(out[i:i+1], results[j].Err)
-			if recs[i].Kind == db.OrgTxPublish || !l.resign(b, out[i+1:], stxs[i+1:]) {
+			if out[i].Record.Kind == db.OrgTxPublish || !l.resign(b, out[i+1:]) {
 				l.rejectOutcomes(out[i+1:], "")
 				next = len(recs)
 			}
@@ -280,7 +283,7 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]by
 
 // resign moves the unsent items out down one nonce, re-signing them, reporting whether all moved.
 // The nonce each takes was just freed by the item before it.
-func (l *Ledger) resign(b Batch, out []Outcome, stxs [][]byte) bool {
+func (l *Ledger) resign(b Batch, out []Outcome) bool {
 	base := len(b.Txs) - len(out)
 	for k := range out {
 		rec := &out[k].Record
@@ -295,7 +298,7 @@ func (l *Ledger) resign(b Batch, out []Outcome, stxs [][]byte) bool {
 			log.Warnw("could not record a re-signed org tx", "org", b.Org.Hex(), "error", err)
 			return false
 		}
-		*rec, stxs[k] = moved, stx
+		*rec = moved
 	}
 	return true
 }

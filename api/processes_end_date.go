@@ -135,7 +135,7 @@ func (a *API) setVotingProcessEndDateHandler(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	a.changeEndDate(w, r, vp, questions, newEnd)
+	a.changeEndDate(w, r, endDateRequest{vp: vp, questions: questions, newEnd: newEnd})
 }
 
 // endDateTargets validates moving vp's end date to newEnd, except for the time left before the
@@ -231,12 +231,18 @@ func (a *API) isEndDateRepair(targets []db.VotingProcessQuestion, storedEnd, new
 	return repair, unfinished.Truncate(time.Second), nil
 }
 
+// endDateRequest is a request to move a process's questions to a new end.
+type endDateRequest struct {
+	vp        *db.VotingProcess
+	questions []db.VotingProcessQuestion
+	newEnd    time.Time
+}
+
 // changeEndDate sends one SET_PROCESS_DURATION tx per open question to extend (prepareEndDateChange) as one
 // ledger batch, refused when a later end already mined; orgtx.FinishJob stores the new end once they mined.
 // A change that fails before sending, or sends nothing, finishes its job here.
-func (a *API) changeEndDate(
-	w http.ResponseWriter, r *http.Request, vp *db.VotingProcess, questions []db.VotingProcessQuestion, newEnd time.Time,
-) {
+func (a *API) changeEndDate(w http.ResponseWriter, r *http.Request, req endDateRequest) {
+	vp, newEnd := req.vp, req.newEnd
 	org, err := a.db.Organization(vp.OrgAddress)
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
@@ -252,7 +258,7 @@ func (a *API) changeEndDate(
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
-	change := a.prepareEndDateChange(jobID, vp, questions, newEnd)
+	change := a.prepareEndDateChange(jobID, req)
 	if len(change.txs) > 0 {
 		a.submitLedgerJob(w, r, ledgerJob{
 			jobID: jobID, jobType: db.JobTypeSetProcessEndDate, org: org.Address, result: change.result,
@@ -309,12 +315,11 @@ type endDateChange struct {
 	repeat bool
 }
 
-// prepareEndDateChange plans moving vp's open questions to newEnd and prepares the txs of job jobID.
-// A repeat of the stored end prepares nothing: storing it could undo an extension that ran since.
-func (a *API) prepareEndDateChange(
-	jobID string, vp *db.VotingProcess, questions []db.VotingProcessQuestion, newEnd time.Time,
-) endDateChange {
-	targets := openPublishedQuestions(questions)
+// prepareEndDateChange plans moving req's open questions to its new end and prepares the txs of job
+// jobID. A repeat of the stored end prepares nothing: storing it could undo an extension that ran since.
+func (a *API) prepareEndDateChange(jobID string, req endDateRequest) endDateChange {
+	vp, newEnd := req.vp, req.newEnd
+	targets := openPublishedQuestions(req.questions)
 	entries := make([]db.QuestionJobResult, len(targets))
 	for i := range targets {
 		entries[i] = db.QuestionJobResult{QuestionID: targets[i].ID.Hex(), Status: db.JobStatusCompleted}
