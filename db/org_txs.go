@@ -233,10 +233,16 @@ func (ms *MongoStorage) liveOrgTxUpdate(id bson.ObjectID, update bson.M) (bool, 
 	return res.MatchedCount > 0, nil
 }
 
-// AddOrgTxHash adds the hash of a new signed version of a live record, sent at height, reporting
-// whether it was live. Its expiry then counts from height.
-func (ms *MongoStorage) AddOrgTxHash(id bson.ObjectID, hash internal.HexBytes, height uint32) (bool, error) {
-	return ms.liveOrgTxUpdate(id, bson.M{"$push": bson.M{"hashes": hash}, "$set": bson.M{"submittedHeight": height}})
+// AddOrgTxHash adds the hash of a new signed version of a live record, about to be sent, reporting
+// whether it was live.
+func (ms *MongoStorage) AddOrgTxHash(id bson.ObjectID, hash internal.HexBytes) (bool, error) {
+	return ms.liveOrgTxUpdate(id, bson.M{"$push": bson.M{"hashes": hash}})
+}
+
+// SetOrgTxSent records that the node took a live record's newest version at height, reporting
+// whether it was live: its expiry and stall then count from height.
+func (ms *MongoStorage) SetOrgTxSent(id bson.ObjectID, height uint32) (bool, error) {
+	return ms.liveOrgTxUpdate(id, bson.M{"$set": bson.M{"submittedHeight": height}})
 }
 
 // ResignOrgTx moves a live record that was never sent to another nonce, with the hash it is signed

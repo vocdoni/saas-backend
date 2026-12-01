@@ -576,7 +576,7 @@ func TestDrainCauseOnlyWhenSettled(t *testing.T) {
 	chain.set(func(f *fakeChain) {
 		f.onLookup = func(hash internal.HexBytes) {
 			if hash.String() == low.Hashes[0].String() { // a Resubmit lands meanwhile
-				_, err := testDB.AddOrgTxHash(low.ID, internal.HexBytes{9}, 50)
+				_, err := testDB.SetOrgTxSent(low.ID, 50)
 				c.Check(err, qt.IsNil)
 			}
 		}

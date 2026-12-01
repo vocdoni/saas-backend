@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -282,8 +283,9 @@ func (l *Ledger) resign(b Batch, out []Outcome, stxs [][]byte) bool {
 }
 
 // Resubmit re-signs live records (recs[i] is b.Txs[i]) at their own nonces and sends them,
-// reserving nothing; each gains the new hash once BeforeSend passed. A refusal leaves them live:
-// an earlier version may still mine. An error means nothing was sent.
+// reserving nothing; each gains the new hash once BeforeSend passed (BeforeSend sees the send
+// height), and the send height only once the node took it. A refusal leaves them live: an earlier
+// version may still mine. An error means nothing was sent.
 func (l *Ledger) Resubmit(ctx context.Context, b Batch, recs []db.OrgTx) ([]Outcome, error) {
 	if len(recs) == 0 {
 		return nil, nil
@@ -304,12 +306,13 @@ func (l *Ledger) Resubmit(ctx context.Context, b Batch, recs []db.OrgTx) ([]Outc
 	}
 	recs = append([]db.OrgTx(nil), recs...)
 	stxs := make([][]byte, len(recs))
+	sentAt := make([]uint32, len(recs))
 	for i := range recs {
 		if stxs[i], err = b.Sign(i, recs[i].Nonce); err != nil {
 			return nil, fmt.Errorf("could not sign tx: %w", err)
 		}
-		recs[i].Hashes = append(recs[i].Hashes, txHash(stxs[i]))
-		recs[i].SubmittedHeight = height
+		recs[i].Hashes = append(slices.Clip(recs[i].Hashes), txHash(stxs[i]))
+		sentAt[i], recs[i].SubmittedHeight = recs[i].SubmittedHeight, height
 	}
 	if b.BeforeSend != nil {
 		if err := b.BeforeSend(recs); err != nil {
@@ -317,13 +320,15 @@ func (l *Ledger) Resubmit(ctx context.Context, b Batch, recs []db.OrgTx) ([]Outc
 		}
 	}
 	for i := range recs {
-		ok, err := l.cfg.DB.AddOrgTxHash(recs[i].ID, recs[i].Hashes[len(recs[i].Hashes)-1], height)
+		// the hash goes in before the send: a version whose answer is lost may still mine
+		ok, err := l.cfg.DB.AddOrgTxHash(recs[i].ID, recs[i].Hashes[len(recs[i].Hashes)-1])
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
 			return nil, errResubmitStale
 		}
+		recs[i].SubmittedHeight = sentAt[i]
 	}
 	out := pendingOutcomes(recs)
 	// one by one, so a refusal does not hold back the rest (a node batch stops at its first failure)
@@ -337,6 +342,14 @@ func (l *Ledger) Resubmit(ctx context.Context, b Batch, recs []db.OrgTx) ([]Outc
 			continue
 		}
 		out[i].Result = results[0]
+		if results[0].Status == account.BatchFailed && !results[0].InCache {
+			continue // refused: its expiry and stall still count from the last version the node took
+		}
+		if _, err := l.cfg.DB.SetOrgTxSent(recs[i].ID, height); err != nil {
+			log.Warnw("could not record a resent org tx", "org", b.Org.Hex(), "nonce", recs[i].Nonce, "error", err)
+			continue
+		}
+		out[i].Record.SubmittedHeight = height
 	}
 	return out, nil
 }

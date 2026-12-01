@@ -1137,7 +1137,7 @@ func (pw *publishWorker) dropUnsentPublishTxs(qs []*db.VotingProcessQuestion, re
 }
 
 // recordBatchOutcome applies the node's answer to the records, best effort: a submitted item gets the
-// predicted election id, one never sent (its ledger record dead) loses its record, and a live one, or
+// predicted election id, one refused or never sent (its ledger record dead) loses its record, and a live one, or
 // a batch whose results cannot be bound to its questions, keeps them until the chain settles them.
 func (pw *publishWorker) recordBatchOutcome(pending []*db.VotingProcessQuestion, outcomes []orgtx.Outcome) {
 	if len(outcomes) != len(pending) {
@@ -1154,6 +1154,9 @@ func (pw *publishWorker) recordBatchOutcome(pending []*db.VotingProcessQuestion,
 			if len(o.Result.UpstreamID) > 0 {
 				err = pw.a.db.SetQuestionPublishTxUpstreamID(q.ID, hash, o.Result.UpstreamID)
 			}
+		case o.Result.Status == account.BatchFailed && !o.Result.InCache:
+			// a refused resend's height must not push back the expiry of the versions that may still mine
+			err = pw.a.db.RemoveQuestionPublishTx(q.ID, hash)
 		case o.Record.State == db.OrgTxLive:
 			// the node may hold these very bytes (cached, or an answer lost): they may mine
 		default:

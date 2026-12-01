@@ -424,3 +424,33 @@ func TestSubmitNonceConflict(t *testing.T) {
 	c.Assert(live, qt.HasLen, 1)
 	c.Assert(live[0].ID, qt.Equals, planted.ID)
 }
+
+// TestResubmitRefusedKeepsHeight: a resend the node refuses keeps the record's expiry and stall
+// clocks; one it takes moves them to the send height.
+func TestResubmitRefusedKeepsHeight(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	held := storeLive(c, db.OrgTxPublish, 0)
+	resend := func(tag string) []Outcome {
+		out, err := ledger.Resubmit(context.Background(), Batch{
+			Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs(tag),
+		}, []db.OrgTx{held})
+		c.Assert(err, qt.IsNil)
+		return out
+	}
+	chain.height = 100
+	chain.refuse = func([]byte) bool { return true }
+	out := resend("r")
+	c.Assert(out[0].Record.SubmittedHeight, qt.Equals, uint32(0))
+	live, err := testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
+	c.Assert(live[0].SubmittedHeight, qt.Equals, uint32(0))
+	c.Assert(live[0].Hashes, qt.HasLen, 2)
+
+	chain.set(func(f *fakeChain) { f.refuse = nil })
+	out = resend("s")
+	c.Assert(out[0].Record.SubmittedHeight, qt.Equals, uint32(100))
+	live, err = testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
+	c.Assert(live[0].SubmittedHeight, qt.Equals, uint32(100))
+}

@@ -74,7 +74,7 @@ func TestSettleOrgTx(t *testing.T) {
 	c.Assert(ok, qt.IsTrue)
 	// a record resent since it was read does not die on the height it was read with
 	stale := high
-	c.Assert(func() error { _, err := testDB.AddOrgTxHash(high.ID, internal.HexBytes{8}, 50); return err }(), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxSent(high.ID, 50); return err }(), qt.IsNil)
 	stale.State, stale.DeadReason = OrgTxDead, OrgTxExpired
 	ok, err = testDB.SettleOrgTx(&stale)
 	c.Assert(err, qt.IsNil)
@@ -141,13 +141,19 @@ func TestOrgTxDrainAndLiveQuestions(t *testing.T) {
 	c.Assert(causes, qt.HasLen, 1)
 	c.Assert(causes[0].ID, qt.Equals, rec.ID)
 
-	// a resend adds its hash and moves the expiry
-	ok, err := testDB.AddOrgTxHash(rec.ID, internal.HexBytes{7}, 99)
+	// a resend adds its hash, and moves the expiry once the node took it
+	ok, err := testDB.AddOrgTxHash(rec.ID, internal.HexBytes{7})
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsTrue)
 	live, err := testDB.LiveOrgTxs()
 	c.Assert(err, qt.IsNil)
 	c.Assert(live[0].Hashes, qt.DeepEquals, []internal.HexBytes{{1}, {7}})
+	c.Assert(live[0].SubmittedHeight, qt.Equals, rec.SubmittedHeight)
+	ok, err = testDB.SetOrgTxSent(rec.ID, 99)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+	live, err = testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
 	c.Assert(live[0].SubmittedHeight, qt.Equals, uint32(99))
 
 	c.Assert(testDB.ClearOrgTxDrain(org), qt.IsNil)
