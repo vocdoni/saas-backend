@@ -56,6 +56,8 @@ type fakeChain struct {
 	batches   int
 	// inCache marks a refused tx as one the node already holds
 	inCache bool
+	// onLookup, when set, runs at each TxMined call, before it answers
+	onLookup func(hash internal.HexBytes)
 }
 
 func newFakeChain() *fakeChain { return &fakeChain{mined: map[string]bool{}} }
@@ -73,6 +75,12 @@ func (f *fakeChain) ChainHeight() (uint32, error) {
 }
 
 func (f *fakeChain) TxMined(hash internal.HexBytes) (bool, error) {
+	f.mu.Lock()
+	hook := f.onLookup
+	f.mu.Unlock()
+	if hook != nil {
+		hook(hash)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.mined[hash.String()], f.lookupErr

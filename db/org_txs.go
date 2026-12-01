@@ -293,10 +293,10 @@ func (ms *MongoStorage) RejectOrgTxs(ids []bson.ObjectID) error {
 	return nil
 }
 
-// SetOrgTxDrainCause makes a live record the cause of its organization's drain.
-func (ms *MongoStorage) SetOrgTxDrainCause(id bson.ObjectID) error {
-	_, err := ms.liveOrgTxUpdate(id, bson.M{"$set": bson.M{"drainCause": true}})
-	return err
+// SetOrgTxDrainCause makes a live record the cause of its organization's drain, reporting whether
+// it was live.
+func (ms *MongoStorage) SetOrgTxDrainCause(id bson.ObjectID) (bool, error) {
+	return ms.liveOrgTxUpdate(id, bson.M{"$set": bson.M{"drainCause": true}})
 }
 
 // ClearOrgTxDrain ends org's drain.

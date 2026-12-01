@@ -143,7 +143,7 @@ func TestSubmitRefusesBusyQuestionAndDrain(t *testing.T) {
 	c.Assert(errors.Is(err, errors.ErrQuestionChangePending), qt.IsTrue, qt.Commentf("%v", err))
 	sent := len(chain.sentTxs())
 
-	c.Assert(testDB.SetOrgTxDrainCause(live.ID), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxDrainCause(live.ID); return err }(), qt.IsNil)
 	_, err = ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("j", 1), Sign: signAs("b")})
 	c.Assert(errors.Is(err, errors.ErrOrgTxBusy), qt.IsTrue, qt.Commentf("%v", err))
 	c.Assert(chain.sentTxs(), qt.HasLen, sent)
@@ -384,7 +384,7 @@ func TestResubmitInDrain(t *testing.T) {
 	ledger, chain := newTestLedger(t)
 	chain.nonce, chain.height = 10, 40
 	low, high := storeLive(c, db.OrgTxPublish, 10), storeLive(c, db.OrgTxPublish, 11)
-	c.Assert(testDB.SetOrgTxDrainCause(low.ID), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxDrainCause(low.ID); return err }(), qt.IsNil)
 	resend := func(rec db.OrgTx) error {
 		_, err := ledger.Resubmit(context.Background(), Batch{
 			Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("r"),

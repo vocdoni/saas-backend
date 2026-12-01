@@ -459,7 +459,7 @@ func drainOrgTxs(t *testing.T, org common.Address) func() {
 		Kind: db.OrgTxStatus, State: db.OrgTxLive, Attempt: 1, SubmittedAt: time.Now(),
 	}
 	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{rec}), qt.IsNil)
-	c.Assert(testDB.SetOrgTxDrainCause(rec.ID), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxDrainCause(rec.ID); return err }(), qt.IsNil)
 	return func() {
 		c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}), qt.IsNil)
 		c.Assert(testDB.ClearOrgTxDrain(org), qt.IsNil)

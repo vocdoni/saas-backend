@@ -431,7 +431,7 @@ func TestSubmitWhenFreeWaitsOutDrain(t *testing.T) {
 	ledger, chain := newTestLedger(t)
 	cause := liveRec(db.OrgTxStatus, "", 0, 0)
 	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{cause}), qt.IsNil)
-	c.Assert(testDB.SetOrgTxDrainCause(cause.ID), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxDrainCause(cause.ID); return err }(), qt.IsNil)
 	var prepared atomic.Int32
 	done, started := make(chan []Outcome), make(chan struct{})
 	go func() {
@@ -561,4 +561,30 @@ func TestSafeTickRecovers(t *testing.T) {
 	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{census}), qt.IsNil)
 	ledger.cfg.ResendCensus = func(db.OrgTx) error { panic("boom") }
 	c.Assert(ledger.safeTick, qt.Not(qt.PanicMatches), ".*")
+}
+
+// TestDrainCauseOnlyWhenSettled: a dead record resent between its resolve and its settle stays live
+// and causes no drain, so the record above it keeps its own reason instead of a gap.
+func TestDrainCauseOnlyWhenSettled(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	low, high := liveRec(db.OrgTxStatus, "low", 3, 0), liveRec(db.OrgTxStatus, "high", 4, 0)
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{low, high}), qt.IsNil)
+	pendingJob(c, "high", db.JobTypeSetProcessStatus, high)
+	chain.nonce = 5
+	ledger.tick() // both not found once
+	chain.set(func(f *fakeChain) {
+		f.onLookup = func(hash internal.HexBytes) {
+			if hash.String() == low.Hashes[0].String() { // a Resubmit lands meanwhile
+				_, err := testDB.AddOrgTxHash(low.ID, internal.HexBytes{9}, 50)
+				c.Check(err, qt.IsNil)
+			}
+		}
+	})
+	ledger.tick()
+	c.Assert(stored(c, low).State, qt.Equals, db.OrgTxLive)
+	c.Assert(stored(c, high).DeadReason, qt.Equals, db.OrgTxSuperseded)
+	draining, err := testDB.OrgTxDraining(testOrg)
+	c.Assert(err, qt.IsNil)
+	c.Assert(draining, qt.IsFalse)
 }

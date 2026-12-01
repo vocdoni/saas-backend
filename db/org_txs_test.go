@@ -132,7 +132,7 @@ func TestOrgTxDrainAndLiveQuestions(t *testing.T) {
 	c.Assert(ofQuestions, qt.HasLen, 1)
 	c.Assert(ofQuestions[0].ID, qt.Equals, rec.ID)
 
-	c.Assert(testDB.SetOrgTxDrainCause(rec.ID), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxDrainCause(rec.ID); return err }(), qt.IsNil)
 	draining, err := testDB.OrgTxDraining(org)
 	c.Assert(err, qt.IsNil)
 	c.Assert(draining, qt.IsTrue)

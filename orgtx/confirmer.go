@@ -181,8 +181,7 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 				rec.DeadReason = db.OrgTxGap
 			case cause == nil && i < len(recs)-1:
 				// the live records above can never mine past this nonce
-				rec.DrainCause, cause = true, &rec
-				log.Warnw("org tx died under live ones, draining", "org", org.Hex(), "nonce", rec.Nonce, "reason", reason)
+				rec.DrainCause = true
 			default:
 				// the cause, or a record with nothing live above it, keeps its own reason
 			}
@@ -190,7 +189,8 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 			// the lowest live record not mining at or above the account's nonce stalls the rest
 			h, err := height()
 			if i == 0 && cause == nil && err == nil && rec.Nonce >= chainNonce && h >= rec.SubmittedHeight+stallBlocks {
-				if err := l.cfg.DB.SetOrgTxDrainCause(rec.ID); err != nil {
+				ok, err := l.cfg.DB.SetOrgTxDrainCause(rec.ID)
+				if err != nil || !ok {
 					log.Warnw("could not start an org tx drain", "org", org.Hex(), "error", err)
 					continue
 				}
@@ -199,7 +199,11 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 			}
 			continue
 		}
-		l.settle(&rec)
+		// a record that changed since it was read settles nothing, and so causes no drain
+		if l.settle(&rec) && rec.DrainCause {
+			log.Warnw("org tx died under live ones, draining", "org", org.Hex(), "nonce", rec.Nonce, "reason", rec.DeadReason)
+			cause = &rec
+		}
 	}
 }
 
@@ -248,11 +252,14 @@ func drainCauseOf(causes []db.OrgTx, org common.Address) *db.OrgTx {
 	return nil
 }
 
-// settle writes rec's new state if it is still live; only the winner's handler runs, later.
-func (l *Ledger) settle(rec *db.OrgTx) {
-	if _, err := l.cfg.DB.SettleOrgTx(rec); err != nil {
+// settle writes rec's new state if it is still live, reporting whether it did; only the winner's
+// handler runs, later.
+func (l *Ledger) settle(rec *db.OrgTx) bool {
+	ok, err := l.cfg.DB.SettleOrgTx(rec)
+	if err != nil {
 		log.Warnw("could not settle an org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", err)
 	}
+	return ok
 }
 
 // endDrains ends the drain of every organization with no live record left, and returns those still
