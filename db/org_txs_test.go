@@ -40,7 +40,7 @@ func TestOrgTxNonces(t *testing.T) {
 	c.Assert(floor, qt.Equals, uint32(7))
 
 	// a dead nonce can be recorded again, and moving a record onto a held nonce is refused
-	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{b.ID}), qt.IsNil)
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{b.ID}, ""), qt.IsNil)
 	c.Assert(testDB.InsertOrgTxs([]OrgTx{newOrgTx(org, 6)}), qt.IsNil)
 	_, err = testDB.ResignOrgTx(a.ID, 6, internal.HexBytes{9})
 	c.Assert(err, qt.Equals, ErrConflict)

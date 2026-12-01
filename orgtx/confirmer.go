@@ -361,6 +361,9 @@ func (l *Ledger) handle(rec db.OrgTx) error {
 	entry := db.QuestionJobResult{QuestionID: rec.QuestionID.Hex(), Status: db.JobStatusCompleted}
 	if rec.State == db.OrgTxDead {
 		entry.Status, entry.Error = db.JobStatusFailed, deadReasonMessages[rec.DeadReason]
+		if rec.DeadReason == db.OrgTxRejected && rec.DeadDetail != "" {
+			entry.Error += ": " + rec.DeadDetail
+		}
 	} else if rec.Kind == db.OrgTxStatus {
 		q, err := l.cfg.DB.Question(rec.QuestionID)
 		switch {

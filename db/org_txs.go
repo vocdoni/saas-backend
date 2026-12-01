@@ -71,6 +71,8 @@ type OrgTx struct {
 	Target     string          `bson:"target,omitempty"`
 	State      OrgTxState      `bson:"state"`
 	DeadReason OrgTxDeadReason `bson:"deadReason,omitempty"`
+	// DeadDetail is the node's reason for refusing a rejected tx, when it gave one.
+	DeadDetail string `bson:"deadDetail,omitempty"`
 	// DrainCause marks the record that holds its organization in drain, until no record is live.
 	DrainCause bool `bson:"drainCause,omitempty"`
 	// Attempt is 1, or 2 for a census resize sent again after a gap.
@@ -247,7 +249,7 @@ func (ms *MongoStorage) ResignOrgTx(id bson.ObjectID, nonce uint32, hash interna
 	return ok, err
 }
 
-// SettleOrgTx writes rec's State, DeadReason and DrainCause while the stored record is still live
+// SettleOrgTx writes rec's State, DeadReason, DeadDetail and DrainCause while the stored record is still live
 // (and, to die, still at the height rec was read with), reporting whether it was: one settler wins.
 // A mined record starts the TTL of the mined ones below it.
 func (ms *MongoStorage) SettleOrgTx(rec *OrgTx) (bool, error) {
@@ -255,6 +257,9 @@ func (ms *MongoStorage) SettleOrgTx(rec *OrgTx) (bool, error) {
 	set := bson.M{"state": rec.State}
 	if rec.State == OrgTxDead {
 		set["deadReason"], set["settledAt"] = rec.DeadReason, now
+		if rec.DeadDetail != "" {
+			set["deadDetail"] = rec.DeadDetail
+		}
 	}
 	if rec.DrainCause {
 		set["drainCause"] = true
@@ -282,12 +287,17 @@ func (ms *MongoStorage) SettleOrgTx(rec *OrgTx) (bool, error) {
 	return true, nil
 }
 
-// RejectOrgTxs settles as dead/rejected the records ids that are still live: never sent, or refused.
-func (ms *MongoStorage) RejectOrgTxs(ids []bson.ObjectID) error {
+// RejectOrgTxs settles as dead/rejected the records ids that are still live: never sent, or refused
+// by the node for the reason detail (empty when it gave none).
+func (ms *MongoStorage) RejectOrgTxs(ids []bson.ObjectID, detail string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
+	set := bson.M{"state": OrgTxDead, "deadReason": OrgTxRejected, "settledAt": time.Now()}
+	if detail != "" {
+		set["deadDetail"] = detail
+	}
 	if _, err := ms.orgTxs.UpdateMany(ctx, bson.M{"_id": bson.M{"$in": ids}, "state": OrgTxLive},
-		bson.M{"$set": bson.M{"state": OrgTxDead, "deadReason": OrgTxRejected, "settledAt": time.Now()}}); err != nil {
+		bson.M{"$set": set}); err != nil {
 		return fmt.Errorf("failed to reject org txs: %w", err)
 	}
 	return nil

@@ -358,7 +358,7 @@ func TestResubmit(t *testing.T) {
 	c.Assert(live[1].Hashes, qt.HasLen, 2)
 
 	// a record that settled meanwhile is not resent
-	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{held.ID}), qt.IsNil)
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{held.ID}, ""), qt.IsNil)
 	_, err = ledger.Resubmit(context.Background(), Batch{
 		Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("s"),
 	}, []db.OrgTx{held})
@@ -370,7 +370,7 @@ func TestResubmit(t *testing.T) {
 	ran := false
 	_, err = ledger.Resubmit(context.Background(), Batch{
 		Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("t"),
-		BeforeSend: func([]db.OrgTx) error { ran = true; return testDB.RejectOrgTxs([]bson.ObjectID{stale.ID}) },
+		BeforeSend: func([]db.OrgTx) error { ran = true; return testDB.RejectOrgTxs([]bson.ObjectID{stale.ID}, "") },
 	}, []db.OrgTx{stale})
 	c.Assert(ran, qt.IsTrue)
 	c.Assert(err, qt.Equals, errResubmitStale)

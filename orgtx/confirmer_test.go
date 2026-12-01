@@ -588,3 +588,18 @@ func TestDrainCauseOnlyWhenSettled(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(draining, qt.IsFalse)
 }
+
+// TestRejectedKeepsNodeReason: a tx the node refuses fails its entry with the node's reason.
+func TestRejectedKeepsNodeReason(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	chain.refuse = func([]byte) bool { return true }
+	txs := statusTxs("j", 1)
+	entries := []db.QuestionJobResult{{QuestionID: txs[0].QuestionID.Hex(), Status: db.JobStatusPending}}
+	c.Assert(testDB.CreateTxJobWithResult("j", db.JobTypeSetProcessStatus, testOrg, &db.JobResult{Questions: entries}), qt.IsNil)
+	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: txs, Sign: signAs("a")})
+	c.Assert(err, qt.IsNil)
+	c.Assert(out[0].Record.DeadDetail, qt.Equals, "refused")
+	ledger.tick()
+	c.Assert(job(c, "j").Result.Questions[0].Error, qt.Equals, "rejected by the chain: refused")
+}

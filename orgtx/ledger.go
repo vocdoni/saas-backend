@@ -167,7 +167,7 @@ func (l *Ledger) Submit(ctx context.Context, b Batch) ([]Outcome, error) {
 	}
 	if b.BeforeSend != nil {
 		if err := b.BeforeSend(recs); err != nil {
-			l.reject(recs)
+			l.reject(recs, "")
 			return nil, err
 		}
 	}
@@ -221,7 +221,7 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]by
 	out := pendingOutcomes(recs)
 	for from := 0; from < len(recs); {
 		if ctx.Err() != nil {
-			l.rejectOutcomes(out[from:])
+			l.rejectOutcomes(out[from:], "")
 			break
 		}
 		to := min(from+maxBatchTxs, len(recs))
@@ -229,10 +229,11 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]by
 		if err != nil || len(results) != to-from {
 			log.Warnw("could not send an org tx batch", "org", b.Org.Hex(), "error", err, "results", len(results))
 			// a refused batch sent nothing; otherwise the chunk may be on the node, never the rest
+			detail := ""
 			if errors.Is(err, account.ErrBatchRefused) {
-				to = from
+				to, detail = from, err.Error()
 			}
-			l.rejectOutcomes(out[to:])
+			l.rejectOutcomes(out[to:], detail)
 			break
 		}
 		next := to
@@ -247,9 +248,9 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx, stxs [][]by
 				break // the node holds these very bytes: they may mine
 			}
 			log.Warnw("node refused an org tx", "org", b.Org.Hex(), "nonce", recs[i].Nonce, "error", results[j].Err)
-			l.rejectOutcomes(out[i : i+1])
+			l.rejectOutcomes(out[i:i+1], results[j].Err)
 			if recs[i].Kind == db.OrgTxPublish || !l.resign(b, out[i+1:], stxs[i+1:]) {
-				l.rejectOutcomes(out[i+1:])
+				l.rejectOutcomes(out[i+1:], "")
 				next = len(recs)
 			}
 			break
@@ -362,29 +363,30 @@ func (l *Ledger) refuseResubmitInDrain(org common.Address, recs []db.OrgTx) erro
 	return nil
 }
 
-// reject settles recs as dead/rejected: they were never sent.
-func (l *Ledger) reject(recs []db.OrgTx) {
+// reject settles recs as dead/rejected: never sent, or refused by the node for the reason detail.
+func (l *Ledger) reject(recs []db.OrgTx, detail string) {
 	ids := make([]bson.ObjectID, len(recs))
 	for i := range recs {
 		ids[i] = recs[i].ID
 	}
-	if err := l.cfg.DB.RejectOrgTxs(ids); err != nil {
+	if err := l.cfg.DB.RejectOrgTxs(ids, detail); err != nil {
 		// they stay live: the confirmer expires them, the same outcome later
 		log.Warnw("could not reject unsent org txs", "error", err)
 	}
 }
 
 // rejectOutcomes is reject for the records of out, which it marks dead too.
-func (l *Ledger) rejectOutcomes(out []Outcome) {
+func (l *Ledger) rejectOutcomes(out []Outcome, detail string) {
 	if len(out) == 0 {
 		return
 	}
 	recs := make([]db.OrgTx, len(out))
 	for i := range out {
 		out[i].Record.State, out[i].Record.DeadReason = db.OrgTxDead, db.OrgTxRejected
+		out[i].Record.DeadDetail = detail
 		recs[i] = out[i].Record
 	}
-	l.reject(recs)
+	l.reject(recs, detail)
 }
 
 // txHash is a signed tx's hash, as the node computes it.
