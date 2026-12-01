@@ -95,8 +95,8 @@ func mapBatchResults(res *dvoteapi.TransactionBatchResult) []BatchItemResult {
 	return out
 }
 
-// AccountNonce returns the current on-chain nonce of an organization account. Used to seed
-// the explicit consecutive nonces of a publish batch with a single read.
+// AccountNonce returns the current on-chain nonce of an organization account: the org tx ledger
+// never hands out a lower one, and publish resolution reads it before any hash lookup.
 func (a *Account) AccountNonce(org common.Address) (uint32, error) {
 	acc, err := a.client.Account(org.String())
 	if err != nil {

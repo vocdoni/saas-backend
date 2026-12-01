@@ -82,33 +82,44 @@ validate/authorize the **whole** batch before doing anything, then act.
 ### On-chain writes are asynchronous jobs, not request-scoped
 
 Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and the caller polls
-`GET /jobs/{jobId}`. The machinery is `api/jobqueue.go`:
+`GET /jobs/{jobId}`.
 
-- `a.enqueueTx(txTask{...})` pushes onto the organization `txQueue` (128 slots, 8 workers);
-  `a.enqueueRelayTxBatch(tasks)` onto the vote relay one (384 slots, 128 workers), taking all the
-  slots or none. A full queue is a 503 — except for a status change, whose job fails with
-  `tx queue full` (see below), and a voting-process publish, which treats it as a transient
-  failure: the job stays `pending` and `publishWorker.finish` re-enqueues with backoff
-  (`publishRetryAttempts`), crediting the payer's wallet back if the retries run out before
-  anything is mined (`reversePublishDebit`).
+**Organization txs go through the ledger (`orgtx/`, collection `orgTxs`).** Every tx signed with an
+organization key (publish, status change, end date, census resize) takes its nonce from
+`a.ledger.Submit` (or `Resubmit`, which re-signs a live record at its own nonce: publish's same-nonce
+rule). Under `a.orgTxLocks` (a one-slot lock, `lockCtx`: 10 s then 503 50303) it reserves
+`max(chain nonce, highest live or mined record + 1)`, inserts the records as `live`, signs and sends;
+it never waits for mining. Callers build and fund their txs before it; `Sign` only sets the nonce.
+
+- A question with a change not applied yet (a `live` record, or a `mined` one whose handler has not
+  run; a publish record counts only for publish) refuses another change: 409 40905
+  (`ErrQuestionChangePending`) for a request; the census resize waits (`SubmitWhenFree`). The chain
+  checks a change against mined state, so changes of one question are never pipelined. An end date
+  change is refused the same way when a later end of one of its questions already mined
+  (`db.HasLaterMinedEndDate`, in the batch's `BeforeSend`): the chain would let it shorten the election.
+- The confirmer (`Ledger.Run`, every `account.TxPollInterval`) settles records `mined` or `dead`
+  (`rejected`, `superseded` after two passes, `expired` past `MempoolTTL` + margin) with conditional
+  updates, runs each settle handler once (`HandledAt`), and finishes the job (`FinishJob`, conditional
+  on `pending`). A dead nonce under live ones, or a stall at the next nonce, drains the organization:
+  `Submit` answers 503 until no record is live (a publish is refused before its debit), `Resubmit` too
+  unless its lowest nonce is the account's; the records behind it fail as `gap` (a census resize is
+  resent once). At start (`Ledger.Start`, before `superviseTxJobs`) it adopts the jobs of records left
+  live or unhandled.
+- Deploys must stop the old instance before starting the new one: the lock is in-memory. The partial
+  unique index on (`orgAddress`, `nonce`) refuses a second writer's nonce as a safety net.
+
+The task queues are `api/jobqueue.go`:
+
+- `a.enqueueTx(txTask{...})` pushes a publish attempt onto the organization `txQueue` (128 slots, 8
+  workers); `a.enqueueRelayTxBatch(tasks)` onto the vote relay one (384 slots, 128 workers), taking
+  all the slots or none. A full queue is a 503, except for a voting-process publish, which treats it
+  as a transient failure: the job stays `pending` and `publishWorker.finish` re-enqueues with backoff
+  (`publishRetryAttempts`), crediting the payer's wallet back if the retries run out before anything
+  is mined (`reversePublishDebit`).
 - A `txTask.run` closure does the submit *and* waits for the tx to be mined, so it blocks a worker
   the whole time — never spend one on work that isn't an on-chain submit.
 - `txTask.record` overrides how the outcome is written. Tasks sharing one job (the envelopes of a
   batch relay) need it, or the first to finish would mark the whole job terminal.
-- `a.orgTxLocks` serializes build→sign→submit per organization so two concurrent requests cannot
-  read the same account nonce. The lock is handed to the worker and released after submit. Waiters
-  are served in arrival order (`enqueue` fixes the place; `tryLock` never overtakes; a waiter that
-  gives up leaves the line), except that `lockCtx`/`lockOrBusy` waiters go ahead of queued status
-  changes, each of which can be passed at most once (never of a `lock` or deadline waiter already queued). So publish and end date wait behind the
-  holder and those earlier waiters, at most `orgTxLockTimeout` (10 s), then 503 50303. A status
-  change never does: its job is created and queued (`orgTxLocks.enqueueStatusChange`) before the
-  202, and re-validates its targets at its turn (`runQueuedStatusChange`); one still waiting after
-  `statusChangeLockWait` (30 min) fails its job with "organization busy for too long, try again". At most
-  `maxPendingStatusChanges` (4) per process and `maxPendingOrgStatusChanges` (8) per organization
-  are queued or running (one all-no-op change may exceed the process cap); one more answers 503
-  50303. At its turn it also re-checks the requester's role (and login session or API key), and a
-  full tx queue is retried (`retryEnqueue`, 100/200/400 ms, holding the lock) before the job fails
-  (`tx queue full`).
 
 `statussync/` closes the loop in the other direction: an enqueue-driven worker that reconciles a
 published question's stored status against the Vochain, triggered by API status changes and by
@@ -138,6 +149,9 @@ Component packages (each is a focused service composed in `main.go`):
   wires it from the optional `VOCDONI_BACKUPSMTP*` vars to fail over from the primary SMTP relay to a
   backup that shares the same sender identity. The CSP drains email/SMS through
   `csp/notifications.Queue`: a concurrent worker pool (default 16) with a per-provider circuit breaker.
+- **`orgtx/`** — the organization tx ledger: nonces, records (`db.OrgTx`) and the confirmer that
+  settles them and finishes their jobs (see "On-chain writes" above). Its unit tests need only
+  Docker for Mongo, with a fake chain.
 - **`statussync/`** — enqueue-driven worker reconciling a published question's stored on-chain status
   with the Vochain (no timer sweep). Fed by two triggers: a status change via the API (confirm the tx
   landed) and a read of a process/question (catch direct on-chain changes). Wired in
