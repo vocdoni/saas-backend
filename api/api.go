@@ -273,6 +273,7 @@ func (a *API) startLedger() {
 		},
 		Confirm:      a.enqueueConfirm,
 		ResendCensus: a.resendCensusResize,
+		Paused:       func() bool { return a.maintenance.Active(time.Now()) },
 		Hold:         a.heldTxJobs.hold,
 		Release:      a.heldTxJobs.release,
 	})

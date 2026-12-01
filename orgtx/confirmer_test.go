@@ -509,3 +509,45 @@ func TestBusyCensusResendRetried(t *testing.T) {
 	ledger.tick()
 	c.Assert(stored(c, census).HandledAt.IsZero(), qt.IsFalse)
 }
+
+// TestPausedWaits: during a maintenance window (Paused) a census resize is neither prepared nor
+// resent; both go on once the window ends.
+func TestPausedWaits(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	var paused atomic.Bool
+	paused.Store(true)
+	ledger.cfg.Paused = paused.Load
+
+	census := liveRec(db.OrgTxCensusSize, "census", 0, 0)
+	census.State, census.DeadReason = db.OrgTxDead, db.OrgTxGap
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{census}), qt.IsNil)
+	var resent atomic.Int32
+	ledger.cfg.ResendCensus = func(db.OrgTx) error {
+		resent.Add(1)
+		return nil
+	}
+	ledger.tick()
+	c.Assert(resent.Load(), qt.Equals, int32(0))
+	c.Assert(stored(c, census).HandledAt.IsZero(), qt.IsTrue)
+
+	var prepared atomic.Int32
+	done := make(chan error)
+	go func() {
+		_, err := ledger.SubmitWhenFree(context.Background(), testOrg, func() (Batch, error) {
+			prepared.Add(1)
+			return Batch{Org: testOrg, Sign: signAs("c"), Txs: []PreparedTx{{Kind: db.OrgTxCensusSize, Target: "10"}}}, nil
+		})
+		done <- err
+	}()
+	time.Sleep(3 * account.TxPollInterval)
+	c.Assert(prepared.Load(), qt.Equals, int32(0))
+	c.Assert(chain.sentTxs(), qt.HasLen, 0)
+
+	paused.Store(false)
+	c.Assert(<-done, qt.IsNil)
+	c.Assert(prepared.Load(), qt.Equals, int32(1))
+	c.Assert(chain.sentTxs(), qt.HasLen, 1)
+	ledger.tick()
+	c.Assert(resent.Load(), qt.Equals, int32(1))
+}

@@ -52,6 +52,9 @@ type Config struct {
 	// ResendCensus, when set, prepares again and submits (Attempt 2) a census resize that died
 	// behind a gap; without it such a resize fails its entry.
 	ResendCensus func(rec db.OrgTx) error
+	// Paused, when set, reports a maintenance window: the background senders (SubmitWhenFree, the census
+	// resend) wait it out. The confirmer runs on: a chain read error or a height that does not move settles nothing.
+	Paused func() bool
 	// Hold and Release count the jobs this process will finish, so they are heartbeated meanwhile.
 	// The creator of a ledger job holds it; FinishJob releases it.
 	Hold, Release func(jobID string)
@@ -69,6 +72,11 @@ type Ledger struct {
 // New returns a ledger.
 func New(cfg Config) *Ledger {
 	return &Ledger{cfg: cfg, notFound: map[bson.ObjectID]bool{}, unfinished: map[string]bool{}}
+}
+
+// paused reports whether the background senders must wait (Config.Paused).
+func (l *Ledger) paused() bool {
+	return l.cfg.Paused != nil && l.cfg.Paused()
 }
 
 // PreparedTx is what a tx of a Batch is about; the caller holds the funded tx itself.

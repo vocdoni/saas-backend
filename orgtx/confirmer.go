@@ -285,8 +285,8 @@ func (l *Ledger) handleSettled(draining map[common.Address]bool) {
 			continue
 		}
 		if rec.Kind == db.OrgTxCensusSize && rec.DeadReason == db.OrgTxGap && rec.Attempt < 2 && l.cfg.ResendCensus != nil {
-			// no caller retries a resize: it goes again once, after the drain
-			if draining[rec.OrgAddress] {
+			// no caller retries a resize: it goes again once, after the drain and any maintenance window
+			if draining[rec.OrgAddress] || l.paused() {
 				continue
 			}
 			if !l.resendCensus(rec) {
@@ -468,11 +468,12 @@ func (l *Ledger) jobOutcome(job *db.Job, recs []db.OrgTx) (db.JobStatus, string)
 
 // SubmitWhenFree submits org's batch prepare returns, preparing it again after each wait, until it
 // is sent, nothing is left to send, or ctx ends: a background caller waits out a busy lock, a drain
-// and a question with a live record this way. Nothing is prepared while org drains.
+// and a question with a live record this way. Nothing is prepared while org drains or Paused holds.
 func (l *Ledger) SubmitWhenFree(ctx context.Context, org common.Address, prepare func() (Batch, error),
 ) ([]Outcome, error) {
 	for {
-		if draining, derr := l.cfg.DB.OrgTxDraining(org); derr != nil || !draining {
+		// in a maintenance window the chain is down on purpose: preparing would only fail the targets
+		if draining, derr := l.cfg.DB.OrgTxDraining(org); !l.paused() && (derr != nil || !draining) {
 			b, err := prepare()
 			if err != nil || len(b.Txs) == 0 {
 				return nil, err
