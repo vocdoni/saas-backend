@@ -6534,8 +6534,7 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "500":
-          description: Internal error or blockchain check failed; no job was created,
-            retry
+          description: Internal error; no job was created, retry
           schema:
             $ref: '#/definitions/errors.Error'
         "503":

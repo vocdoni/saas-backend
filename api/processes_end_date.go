@@ -69,7 +69,7 @@ const (
 //	@Failure		400			{object}	errors.Error	"Bad endDate, over 90 days, unpublished, ended or near its end, no open question"
 //	@Failure		401			{object}	errors.Error	"User is not admin of the organization"
 //	@Failure		404			{object}	errors.Error	"Process not found"
-//	@Failure		500			{object}	errors.Error	"Internal error or blockchain check failed; no job was created, retry"
+//	@Failure		500			{object}	errors.Error	"Internal error; no job was created, retry"
 //	@Failure		409			{object}	errors.Error	"A question has a change not mined yet (40905); retry in a few seconds"
 //	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry later"
 //	@Router			/processes/{processId}/endDate [put]

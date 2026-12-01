@@ -18,6 +18,9 @@ import (
 // prepareTxFailed is the entry error of a target whose tx could not be built or funded.
 const prepareTxFailed = "could not prepare the transaction"
 
+// sendTxFailed is the entry error of a target whose tx the ledger could not send.
+const sendTxFailed = "could not send the transaction"
+
 // ledgerJob is a request's job whose txs go out through the org tx ledger.
 type ledgerJob struct {
 	jobID   string
@@ -29,27 +32,41 @@ type ledgerJob struct {
 }
 
 // submitLedgerJob creates j's job, submits its batch and answers 202 with the job, which the ledger
-// finishes once its txs settle. A refused submit sent nothing: the job is deleted and the refusal
-// answered (409 40905, 503 50303, or 500).
+// finishes once its txs settle. A refused submit (409 40905, 503 50303) sent nothing: the job is
+// deleted and the refusal answered. Any other failure fails the batch's entries inside the job.
 func (a *API) submitLedgerJob(w http.ResponseWriter, r *http.Request, j ledgerJob) {
 	if err := a.db.CreateTxJobWithResult(j.jobID, j.jobType, j.org, j.result); err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
 	a.heldTxJobs.hold(j.jobID)
+	sent := true
 	if _, err := a.ledger.Submit(r.Context(), j.batch); err != nil {
-		a.heldTxJobs.release(j.jobID)
-		if e := a.db.DeleteJob(j.jobID); e != nil {
-			log.Warnw("could not delete the job of a refused org tx batch", "jobId", j.jobID, "error", e)
+		if errors.Is(err, errors.ErrQuestionChangePending) || errors.Is(err, errors.ErrOrgTxBusy) ||
+			errors.Is(err, orgtx.ErrDraining) {
+			a.heldTxJobs.release(j.jobID)
+			if e := a.db.DeleteJob(j.jobID); e != nil {
+				log.Warnw("could not delete the job of a refused org tx batch", "jobId", j.jobID, "error", e)
+			}
+			writeAPIError(w, err)
+			return
 		}
-		writeAPIError(w, err)
-		return
+		// a chain or storage failure is reported in the job, like a tx the chain rejects, not as a 500
+		log.Warnw("could not send an org tx batch", "jobId", j.jobID, "error", err)
+		sent = false
+		for _, tx := range j.batch.Txs {
+			id := tx.QuestionID.Hex()
+			entry := db.QuestionJobResult{QuestionID: id, Status: db.JobStatusFailed, Error: sendTxFailed}
+			if e := a.db.SetJobQuestionEntry(j.jobID, entry); e != nil {
+				log.Warnw("could not fail a job entry", "jobId", j.jobID, "question", id, "error", e)
+			}
+		}
 	}
-	// a job with nothing sent (every target failed to prepare) is final now; if that write fails, no
+	// a job with nothing sent (no txs, or the send failed) is final now; if that write fails, no
 	// record will finish it, so drop the hold and let the stale sweep close it
 	if err := a.ledger.FinishJob(j.jobID); err != nil {
 		log.Warnw("could not finish an org tx job", "jobId", j.jobID, "error", err)
-		if len(j.batch.Txs) == 0 {
+		if !sent || len(j.batch.Txs) == 0 {
 			a.heldTxJobs.release(j.jobID)
 		}
 	}
