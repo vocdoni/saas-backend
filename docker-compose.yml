@@ -77,20 +77,51 @@ services:
     depends_on:
       - api
 
+  vocone-pg:
+    profiles:
+      - with-vocone
+    image: postgres:17
+    environment:
+      POSTGRES_USER: voconed
+      POSTGRES_PASSWORD: voconed
+      POSTGRES_DB: voconed
+    volumes:
+      - vocone_pg:/var/lib/postgresql/data
+    restart: ${RESTART:-unless-stopped}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voconed -d voconed"]
+      interval: 3s
+      retries: 20
+
   vocone:
     platform: linux/amd64
     profiles:
       - with-vocone
-    image: ghcr.io/vocdoni/vocdoni-node:${IMAGE_TAG:-main}
-    entrypoint: /app/voconed
+    image: ghcr.io/vocdoni/vocdoni-sequencer:${IMAGE_TAG:-main}
+    # Chain, state and indexer live in vocone-pg, as on DEV, STG and LTS. Before each start: migrate the
+    # schema and hand the term to this node (a new database waits for a promote before its first block).
+    entrypoint: ["/bin/sh", "-c", "/app/voconed migrate && /app/voconed promote --wait=false && exec /app/voconed"]
+    depends_on:
+      vocone-pg:
+        condition: service_healthy
     environment:
+      VOCONED_DSN: postgres://voconed:voconed@vocone-pg:5432/voconed?sslmode=disable
+      # block signing key; the Postgres backend generates none. A public throwaway key for the local chain.
+      VOCONED_KEYMANAGER: ${VOCONE_KEYMANAGER:-1111111111111111111111111111111111111111111111111111111111111111}
+      # single node, no standby to wait for
+      VOCONED_REPLICAWAIT: "off"
+      VOCONED_HOLDER: local
+      # voconed binds 127.0.0.1 by default; the backend and the published port reach it from outside.
+      VOCONED_LISTEN: 0.0.0.0
       VOCONED_DIR: /app/run
       VOCONED_PORT: 9090
       VOCONED_URLPATH: /v2
       VOCONED_BLOCKPERIOD: 5
       VOCONED_BLOCKSIZE: 2000
       VOCONED_LOGLEVEL: debug
-      VOCONED_ENABLEFAUCETWITHAMOUNT: 1000
+      # address:balance list funded at genesis (only when the chain is created); set it in
+      # .env to the address of VOCDONI_PRIVATEKEY so the backend can fund orgs.
+      VOCONED_FUNDEDACCOUNTS: ${VOCONE_FUNDEDACCOUNTS:-}
       VOCONED_CHAINID: dev
       VOCONED_TXCOSTS: 2
       VOCONED_SETTXCOSTS: true
@@ -107,21 +138,7 @@ services:
       retries: 10
       start_period: 15s
 
-  fundaccount:
-    profiles:
-      - with-vocone
-    network_mode: "service:vocone"
-    build:
-      context: ./
-      dockerfile: dev.dockerfile
-      target: fundaccount
-    image: saas-backend-fundaccount
-    env_file:
-      - .env
-    depends_on:
-      vocone:
-        condition: service_healthy
-
 volumes:
   mongodb: {}
+  vocone_pg: {}
   vocone_run: {}

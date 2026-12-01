@@ -29,7 +29,7 @@ go test -v ./db/
 cp example.env .env   # then edit secrets
 docker compose up
 # Optional add-ons via compose profiles (docker-compose.yml):
-#   --profile with-ui      UI                     --profile with-vocone  local Voconed chain + fundaccount
+#   --profile with-ui      UI                     --profile with-vocone  local Voconed chain
 #   --profile local-smtp   fake SMTP capture server
 ```
 
@@ -149,6 +149,10 @@ Component packages (each is a focused service composed in `main.go`):
   wires it from the optional `VOCDONI_BACKUPSMTP*` vars to fail over from the primary SMTP relay to a
   backup that shares the same sender identity. The CSP drains email/SMS through
   `csp/notifications.Queue`: a concurrent worker pool (default 16) with a per-provider circuit breaker.
+  `SMSTestPrefixService` (env `VOCDONI_SMSTESTPREFIXES`) is a dev/staging-only wrapper: numbers
+  matching a configured prefix get a fixed OTP (last 6 digits of the number, e.g. `+442079460123` →
+  `"460123"`) without calling Twilio; e2e specs and manual QA use it to pass SMS 2FA. Refused at
+  startup in production. Example prefixes are in `example.env`.
 - **`orgtx/`** — the organization tx ledger: nonces, records (`db.OrgTx`) and the confirmer that
   settles them and finishes their jobs (see "On-chain writes" above). Its unit tests need only
   Docker for Mongo, with a fake chain.
