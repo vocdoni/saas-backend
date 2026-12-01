@@ -75,8 +75,8 @@ type ledgerChain struct {
 
 // SubmitSignedTxBatch fails as publishSubmitFault says, else sends stxs.
 func (c ledgerChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResult, error) {
-	if c.a.publishSubmitFault != nil {
-		if err := c.a.publishSubmitFault(); err != nil {
+	if fault := c.a.publishSubmitFault.Load(); fault != nil {
+		if err := (*fault)(); err != nil {
 			return nil, err
 		}
 	}

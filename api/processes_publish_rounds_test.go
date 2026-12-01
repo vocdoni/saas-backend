@@ -27,13 +27,14 @@ func TestPublishResubmitsAtSameNonceAfterLostSubmit(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 
 	var submits atomic.Int32
-	testAPI.publishSubmitFault = func() error {
+	fault := func() error {
 		if submits.Add(1) == 1 {
 			return fmt.Errorf("read tcp: connection reset by peer")
 		}
 		return nil
 	}
-	t.Cleanup(func() { testAPI.publishSubmitFault = nil })
+	testAPI.publishSubmitFault.Store(&fault)
+	t.Cleanup(func() { testAPI.publishSubmitFault.Store(nil) })
 
 	job := enqueueAndPollJob(t, http.MethodPost, token, nil, "processes", created.ProcessID, "publish")
 	c.Assert(job.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("publish job error: %s", job.Errors))

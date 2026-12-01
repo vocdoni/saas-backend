@@ -222,8 +222,9 @@ type API struct {
 	// publishSubmitFault, when set, runs before every batch the org tx ledger sends, once its txs
 	// are recorded, and an error it returns is taken as the send's own (a lost request);
 	// publishSubmittedFault runs right after a batch was submitted and its outcome recorded, and
-	// fails the attempt with what it returns. Test seams; nil in production.
-	publishSubmitFault    func() error
+	// fails the attempt with what it returns. Test seams; nil in production. The first is atomic:
+	// every org tx send, on any goroutine, reads it.
+	publishSubmitFault    atomic.Pointer[func() error]
 	publishSubmittedFault func() error
 	// ledgerTxMinedFault, when set, runs before the ledger confirmer looks up a tx, and an error it
 	// returns is the lookup's own (the record stays live). Test seam; nil in production.
