@@ -94,10 +94,6 @@ type NewProcessParams struct {
 	// which stays false — the Vochain routes both CA origins to the CSP verifier regardless of it.
 	Anonymous   bool
 	MetadataURL string // public https URL of the stored ElectionMetadata JSON
-	// Nonce, when set, is used as the tx account nonce instead of reading the current
-	// on-chain nonce. Batch publishing sets explicit consecutive nonces so N txs can be
-	// signed and submitted together; single publishes leave it nil to read the nonce.
-	Nonce *uint32
 	// InitialStatus is the on-chain status the election is created with. Only READY (the
 	// default when unset / PROCESS_UNKNOWN) and PAUSED are accepted, matching the vochain
 	// whitelist for NewProcess. PAUSED→READY has no interruptible requirement on the
@@ -191,10 +187,10 @@ func electionStartDuration(startDate, endDate time.Time) (startTime, duration ui
 }
 
 // BuildNewProcessTx constructs an unsigned Tx_NewProcess from high-level election
-// params. It reads the organization account's current on-chain nonce, maps
-// ElectionParams into the on-chain models.Process using a CSP census, and always
-// sets EnvelopeType and VoteOptions (the funder needs them to price the tx).
-func (a *Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
+// params. It maps ElectionParams into the on-chain models.Process using a CSP census, and
+// always sets EnvelopeType and VoteOptions (the funder needs them to price the tx). The org tx
+// ledger sets its nonce when it signs it (SetTxNonce).
+func (*Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 	if p == nil || p.Params == nil {
 		return nil, fmt.Errorf("nil new process params")
 	}
@@ -206,15 +202,6 @@ func (a *Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	nonce := p.Nonce
-	if nonce == nil {
-		acc, err := a.client.Account(p.OrgAddress.String())
-		if err != nil {
-			return nil, fmt.Errorf("could not fetch organization account: %w", err)
-		}
-		nonce = &acc.Nonce
-	}
-
 	startTime, duration, err := electionStartDuration(ep.StartDate, ep.EndDate)
 	if err != nil {
 		return nil, err
@@ -266,7 +253,6 @@ func (a *Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 		Payload: &models.Tx_NewProcess{
 			NewProcess: &models.NewProcessTx{
 				Txtype:  models.TxType_NEW_PROCESS,
-				Nonce:   *nonce,
 				Process: process,
 			},
 		},
@@ -347,22 +333,6 @@ func (*Account) BuildSetProcessCensusTx(processID, censusRoot []byte, censusURI 
 			},
 		},
 	}, nil
-}
-
-// SubmitSignedTx submits an already-signed transaction to the chain and waits
-// (up to 40s) until it is mined. It returns the transaction response data — for a
-// NewProcess transaction this is the on-chain process id.
-func (a *Account) SubmitSignedTx(stx []byte) ([]byte, error) {
-	hash, data, err := a.client.SendTx(stx)
-	if err != nil {
-		return nil, fmt.Errorf("could not submit signed tx: %w", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*40)
-	defer cancel()
-	if err := waitTxMined(ctx, a.client, hash); err != nil {
-		return nil, fmt.Errorf("could not wait for tx to be mined: %w", err)
-	}
-	return data, nil
 }
 
 // Election fetches the current on-chain state of the election (process) with

@@ -1,12 +1,16 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
+	"github.com/vocdoni/saas-backend/internal"
 )
 
 // TestStatusChangeThroughLedger checks against the chain that a status change over 3 questions
@@ -60,4 +64,74 @@ func TestStatusChangeThroughLedger(t *testing.T) {
 	for i := range questions {
 		c.Assert(questions[i].Status, qt.Equals, db.QuestionStatusReady)
 	}
+}
+
+// TestPublishAndEndDateDuringStatusChange: the lookup seam holds a status change of one process live,
+// and a publish and an end date change of other processes of the organization are still accepted,
+// not answered 503, and complete.
+func TestPublishAndEndDateDuringStatusChange(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "statusinflight12")
+	orgAddress := testCreateProvisionedOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	pausing, _ := publishedProcess(t, token, orgAddress, ids)
+	extending, _ := publishedProcess(t, token, orgAddress, ids)
+	draft := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, token, newVotingProcessRequest(orgAddress, ids), processesCreateEndpoint).ProcessID
+	vp, err := testDB.VotingProcess(objectID(c, extending))
+	c.Assert(err, qt.IsNil)
+
+	var mu sync.Mutex
+	var held map[string]bool // nil: hold every lookup
+	hold := func(hash internal.HexBytes) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if held == nil || held[hash.String()] {
+			return fmt.Errorf("held by the test")
+		}
+		return nil
+	}
+	testAPI.ledgerTxMinedFault.Store(&hold)
+	t.Cleanup(func() { testAPI.ledgerTxMinedFault.Store(nil) })
+
+	pause := requestAndParseWithAssertCode[apicommon.EnqueuedResponse](http.StatusAccepted, t, http.MethodPut, token,
+		&apicommon.SetQuestionsStatusRequest{Status: "paused"}, "processes", pausing, "questions", "status")
+	recs, err := testDB.OrgTxsByJob(pause.JobID)
+	c.Assert(err, qt.IsNil)
+	mu.Lock()
+	held = map[string]bool{}
+	for i := range recs {
+		for _, h := range recs[i].Hashes {
+			held[h.String()] = true
+		}
+	}
+	mu.Unlock()
+
+	var jobs []string
+	for _, req := range []struct {
+		method string
+		body   any
+		path   []string
+	}{
+		{http.MethodPut, endDateBody(vp.EndDate.Add(24 * time.Hour)), []string{"processes", extending, "endDate"}},
+		{http.MethodPost, nil, []string{"processes", draft, "publish"}},
+	} {
+		enq := requestAndParseWithAssertCode[apicommon.EnqueuedResponse](
+			http.StatusAccepted, t, req.method, token, req.body, req.path...)
+		jobs = append(jobs, enq.JobID)
+	}
+	for _, id := range jobs {
+		job := pollJob(t, id)
+		c.Assert(job.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("job %s error: %s", id, job.Errors))
+	}
+
+	// the pause is still in flight while the others completed
+	recs, err = testDB.OrgTxsByJob(pause.JobID)
+	c.Assert(err, qt.IsNil)
+	for i := range recs {
+		c.Assert(recs[i].State, qt.Equals, db.OrgTxLive)
+	}
+	testAPI.ledgerTxMinedFault.Store(nil)
+	job := pollJob(t, pause.JobID)
+	c.Assert(job.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("pause job error: %s", job.Errors))
 }

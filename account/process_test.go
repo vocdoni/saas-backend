@@ -57,9 +57,6 @@ func TestElectionStartDuration(t *testing.T) {
 // on the vochain has no interruptible requirement, so a paused election is always
 // resumable), and any status outside the vochain's NewProcess whitelist is rejected
 // without a chain call.
-//
-// The tests pass an explicit Nonce so BuildNewProcessTx skips the client account lookup
-// and no *apiclient.HTTPclient is needed on the receiver.
 func TestBuildNewProcessTxInitialStatus(t *testing.T) {
 	baseParams := func() *db.ElectionParams {
 		return &db.ElectionParams{
@@ -71,17 +68,15 @@ func TestBuildNewProcessTxInitialStatus(t *testing.T) {
 	newParams := func(status models.ProcessStatus, interruptible bool) *NewProcessParams {
 		ep := baseParams()
 		ep.ElectionType.Interruptible = interruptible
-		nonce := uint32(0)
 		return &NewProcessParams{
 			Params:        ep,
 			CensusRoot:    []byte{0x01},
 			CensusURI:     "https://example.invalid",
 			MetadataURL:   "https://example.invalid/meta.json",
-			Nonce:         &nonce,
 			InitialStatus: status,
 		}
 	}
-	a := &Account{} // client is not touched when Nonce is set
+	a := &Account{} // building reads nothing from the chain
 
 	t.Run("default resolves to READY", func(t *testing.T) {
 		c := qt.New(t)

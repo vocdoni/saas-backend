@@ -477,8 +477,8 @@ func TestStaleSweepTakesOverRetryingPublish(t *testing.T) {
 
 // retryWaitingOnOrgTxLock creates a standard organization's priced draft on the auto "All members"
 // group (one whole-census question) and starts its publish with a first attempt that fails
-// transiently. The test takes the organization's tx lock as that attempt releases it, so the retry
-// waits for it.
+// transiently. The test takes the organization's tx lock meanwhile, so the retry's send waits for
+// it (at most orgTxLockTimeout).
 func retryWaitingOnOrgTxLock(t *testing.T, name string) retryWaiting {
 	t.Helper()
 	c := qt.New(t)
@@ -503,8 +503,8 @@ func retryWaitingOnOrgTxLock(t *testing.T, name string) retryWaiting {
 	held := make(chan *orgTxLock, 1)
 	injectPublishFaults(t, func(attempt int32) error {
 		if attempt == 1 {
-			// queued on the lock while this attempt holds it: it gets it before the retry does
-			go func() { held <- testAPI.orgTxLocks.lock(orgAddress) }()
+			// taken before the retry sends
+			held <- testAPI.orgTxLocks.lock(orgAddress)
 			return transient(fmt.Errorf("chain unavailable"))
 		}
 		return nil

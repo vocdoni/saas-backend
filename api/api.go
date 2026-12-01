@@ -60,6 +60,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -183,8 +184,8 @@ type API struct {
 	// paymentGW is the seam to Stripe's one-time checkout used by pay-per-process
 	// billing; nil when the Stripe service is unavailable. Tests install a fake.
 	paymentGW paymentGateway
-	// orgTxQueue runs organization-initiated txs (publish, status, census resize);
-	// relayTxQueue runs public vote relays. Separate so neither class starves the other.
+	// orgTxQueue runs publish attempts; relayTxQueue runs public vote relays. Separate so
+	// neither class starves the other.
 	orgTxQueue   *txQueue
 	relayTxQueue *txQueue
 	orgTxLocks   *orgTxMutex
@@ -214,12 +215,15 @@ type API struct {
 	// publishChainOverride, when set, is what resolvePublishTxs asks instead of the account. A test
 	// seam; nil in production.
 	publishChainOverride publishTxChain
-	// publishSubmitFault, when set, runs in a publish round in place of the batch submit once its
-	// txs are recorded, and an error it returns is taken as the submit's own (a lost request);
+	// publishSubmitFault, when set, runs before every batch the org tx ledger sends, once its txs
+	// are recorded, and an error it returns is taken as the send's own (a lost request);
 	// publishSubmittedFault runs right after a batch was submitted and its outcome recorded, and
 	// fails the attempt with what it returns. Test seams; nil in production.
 	publishSubmitFault    func() error
 	publishSubmittedFault func() error
+	// ledgerTxMinedFault, when set, runs before the ledger confirmer looks up a tx, and an error it
+	// returns is the lookup's own (the record stays live). Test seam; nil in production.
+	ledgerTxMinedFault atomic.Pointer[func(hash internal.HexBytes) error]
 	// writerLocks makes the write-seat cap check (OrgCanAddWriter) and the invitation or role
 	// write it allows one step per organization, so parallel invites cannot pass the same check.
 	// ponytail: in-memory, like orgTxLocks — one API instance; a DB-side conditional write if that changes
@@ -255,7 +259,7 @@ func (a *API) startLedger() {
 	}
 	a.ledger = orgtx.New(orgtx.Config{
 		DB:    a.db,
-		Chain: a.account,
+		Chain: ledgerChain{Account: a.account, a: a},
 		Lock: func(ctx context.Context, org common.Address) (func(), error) {
 			l, err := a.orgTxLocks.lockCtx(ctx, org)
 			if err != nil {

@@ -8,6 +8,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/orgtx"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/log"
@@ -63,4 +64,31 @@ func (a *API) signAt(signer *ethereum.SignKeys, txs []*models.Tx) orgtx.SignFunc
 		}
 		return a.account.SignTransaction(txs[i], signer)
 	}
+}
+
+// ledgerChain is the ledger's chain: the account, with publishSubmitFault in front of its sends and
+// ledgerTxMinedFault in front of its lookups.
+type ledgerChain struct {
+	*account.Account
+	a *API
+}
+
+// SubmitSignedTxBatch fails as publishSubmitFault says, else sends stxs.
+func (c ledgerChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResult, error) {
+	if c.a.publishSubmitFault != nil {
+		if err := c.a.publishSubmitFault(); err != nil {
+			return nil, err
+		}
+	}
+	return c.Account.SubmitSignedTxBatch(stxs)
+}
+
+// TxMined fails as ledgerTxMinedFault says, else looks hash up.
+func (c ledgerChain) TxMined(hash internal.HexBytes) (bool, error) {
+	if fault := c.a.ledgerTxMinedFault.Load(); fault != nil {
+		if err := (*fault)(hash); err != nil {
+			return false, err
+		}
+	}
+	return c.Account.TxMined(hash)
 }

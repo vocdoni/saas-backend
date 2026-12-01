@@ -832,8 +832,8 @@ func (a *API) publishPaidProcess(t stripe.ProcessTopUp) error {
 	if err := preflightError(a.publishPreflightProblems(target)); err != nil {
 		return a.refuseTopUpPublish(t, err)
 	}
-	// no request context to bound the org tx lock wait: it is bounded by orgTxLockTimeout, and
-	// a busy lock (503) is returned like any other retryable failure
+	// no request context to bound the census growth lock wait: it is bounded by orgTxLockTimeout,
+	// and a busy lock (503) is returned like any other retryable failure
 	jobID, err := a.startProcessPublish(context.Background(), target)
 	switch {
 	case errors.Is(err, errProcessAlreadyPublished):

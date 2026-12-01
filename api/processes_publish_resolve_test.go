@@ -11,6 +11,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	dvoteapi "go.vocdoni.io/dvote/api"
 )
@@ -148,7 +149,7 @@ func TestResolvePublishTxs(t *testing.T) {
 		return tx
 	}
 	// the height at which records submitted at 100 and 200 expire: the newest one counts
-	const expiry = 200 + publishTxMempoolTTL + publishTxExpiryMargin
+	expiry := 200 + orgtx.MempoolTTL + orgtx.PublishExpiryMargin
 	type outcome int
 	const (
 		adopted outcome = iota
@@ -354,28 +355,4 @@ func TestResolvePublishTxsFlagOnly(t *testing.T) {
 	isUnresolved, vp, _ := resolveStored(c, oid)
 	c.Assert(isUnresolved, qt.IsFalse)
 	c.Assert(vp.PublishSubmitted, qt.IsFalse)
-}
-
-// TestResolvePublishTxsAdoptionDropsTheNonce: a resolution that adopts a mined tx does not offer
-// its nonce read for reuse, since that tx may have been mined after the read; one that adopts
-// nothing does.
-func TestResolvePublishTxsAdoptionDropsTheNonce(t *testing.T) {
-	c := qt.New(t)
-	const meta = "https://saas.test/storage/q1.json"
-	for i, mined := range []bool{true, false} {
-		hash, ours := randomHash(), randomHash()
-		_, _, oid := newTwoQuestionDraft(t, fmt.Sprintf("resolvenonce%02d", i))
-		holdPublishTxs(c, oid, db.PublishTx{Hash: hash, Nonce: 5, MetadataURL: meta, UpstreamID: ours, SubmittedAt: time.Now()})
-		useFakePublishChain(t, &fakePublishChain{
-			nonce: 5, mined: map[string]bool{hash.String(): mined},
-			elections: map[string]string{ours.String(): meta},
-		})
-		vp, questions, err := testDB.ProcessWithQuestions(oid)
-		c.Assert(err, qt.IsNil)
-		res, err := testAPI.resolvePublishTxs(vp, questions)
-		c.Assert(err, qt.IsNil)
-		comment := qt.Commentf("mined: %v", mined)
-		c.Assert(res.nonceRead, qt.Equals, !mined, comment)
-		c.Assert(res.unresolved, qt.Equals, !mined, comment)
-	}
 }
