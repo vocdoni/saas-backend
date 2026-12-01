@@ -6375,14 +6375,13 @@ paths:
         fails with "n of m questions failed; send the same endDate again to finish the rest" and calling
         again with the same endDate finishes the rest
         (done questions are no-ops). A question found closed on chain is skipped (`noOp`, with the reason
-        in `error`) and its stored status corrected. If the stored end date changed after the request was
-        validated, the job fails before sending anything and names the current end date. The job can also
-        fail before sending anything ("...; nothing was changed"), including "no open question left to
-        extend" when every question is closed on chain.
+        in `error`) and its stored status corrected. The job can also fail before sending anything
+        ("...; nothing was changed"), including "no open question left to extend" when every question is
+        closed on chain. The transactions go out in one batch; the job completes once they are mined
+        (normally within two blocks), and a dropped one fails its question after up to about 15 minutes.
         A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
-        This goes ahead of the organization's queued status changes (each can be passed only once),
-        but waits behind the transaction being sent and earlier requests, at most 10 s, then answers
-        503 (50303): retry after Retry-After.
+        409 (40905): a question has a change not mined yet, retry in a few seconds. 503 (50303): the
+        organization's transactions stayed busy for 10 s or it is recovering a dropped one; retry after Retry-After.
       parameters:
       - description: Process ID
         in: path
@@ -6415,14 +6414,19 @@ paths:
           description: Process not found
           schema:
             $ref: '#/definitions/errors.Error'
+        "409":
+          description: A question has a change not mined yet (40905); retry in a few
+            seconds
+          schema:
+            $ref: '#/definitions/errors.Error'
         "500":
           description: Internal error or blockchain check failed; no job was created,
             retry
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Org transactions busy after a 10 s wait (50303), or tx queue
-            full; retry later
+          description: Org transactions busy for 10 s, or recovering a dropped one
+            (50303); retry later
           schema:
             $ref: '#/definitions/errors.Error'
       security:

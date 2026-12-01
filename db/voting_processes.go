@@ -529,9 +529,9 @@ func (ms *MongoStorage) ExtendVotingProcessEndDate(id bson.ObjectID, endDate tim
 	return nil
 }
 
-// SetVotingProcessEndDate stores a new end date on a published voting process, once every open
-// question's election has been moved to it on chain. It returns ErrNotFound when no published
-// process has that id.
+// SetVotingProcessEndDate stores endDate on a published voting process unconditionally, even
+// backwards; the API stores ends with ExtendVotingProcessEndDate. It returns ErrNotFound when no
+// published process has that id.
 func (ms *MongoStorage) SetVotingProcessEndDate(id bson.ObjectID, endDate time.Time) error {
 	if id == bson.NilObjectID || endDate.IsZero() {
 		return ErrInvalidData

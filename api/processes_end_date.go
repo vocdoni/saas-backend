@@ -11,23 +11,24 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"github.com/vocdoni/saas-backend/subscriptions"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	dvoteapi "go.vocdoni.io/dvote/api"
-	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/log"
+	"go.vocdoni.io/proto/build/go/models"
 )
 
 const (
 	// minEndDateLead is how far a new end date must be after the current end date (which must itself
-	// still be ahead of now, so the new end also leads now by at least this much): the job may
-	// wait for a tx worker, then mines each question in turn (up to 40 s each), and the chain end can
-	// trail the stored end by a mining delay.
+	// still be ahead of now, so the new end also leads now by at least this much): the change takes a
+	// couple of blocks to mine, and the chain end can trail the stored end by a mining delay.
 	minEndDateLead = 5 * time.Minute
 	// endDateSubmitLead is how far the new end date must still be ahead when a question's tx is
 	// submitted; the chain refuses a duration that has already passed.
 	endDateSubmitLead = 30 * time.Second
-	// perQuestionBudget is the time one question's tx needs to be mined (the 40 s SubmitSignedTx wait
-	// plus a block): the job only sends a tx whose election still ends that much after it is sent.
+	// perQuestionBudget is the lead each extended question adds to how long before its election's end
+	// a change must be sent. The batch mines within a couple of blocks, so it is generous.
 	perQuestionBudget = time.Minute
 )
 
@@ -51,14 +52,13 @@ const (
 //	@Description	fails with "n of m questions failed; send the same endDate again to finish the rest" and calling
 //	@Description	again with the same endDate finishes the rest
 //	@Description	(done questions are no-ops). A question found closed on chain is skipped (`noOp`, with the reason
-//	@Description	in `error`) and its stored status corrected. If the stored end date changed after the request was
-//	@Description	validated, the job fails before sending anything and names the current end date. The job can also
-//	@Description	fail before sending anything ("...; nothing was changed"), including "no open question left to
-//	@Description	extend" when every question is closed on chain.
+//	@Description	in `error`) and its stored status corrected. The job can also fail before sending anything
+//	@Description	("...; nothing was changed"), including "no open question left to extend" when every question is
+//	@Description	closed on chain. The transactions go out in one batch; the job completes once they are mined
+//	@Description	(normally within two blocks), and a dropped one fails its question after up to about 15 minutes.
 //	@Description	A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
-//	@Description	This goes ahead of the organization's queued status changes (each can be passed only once),
-//	@Description	but waits behind the transaction being sent and earlier requests, at most 10 s, then answers
-//	@Description	503 (50303): retry after Retry-After.
+//	@Description	409 (40905): a question has a change not mined yet, retry in a few seconds. 503 (50303): the
+//	@Description	organization's transactions stayed busy for 10 s or it is recovering a dropped one; retry after Retry-After.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -70,7 +70,8 @@ const (
 //	@Failure		401			{object}	errors.Error	"User is not admin of the organization"
 //	@Failure		404			{object}	errors.Error	"Process not found"
 //	@Failure		500			{object}	errors.Error	"Internal error or blockchain check failed; no job was created, retry"
-//	@Failure		503			{object}	errors.Error	"Org transactions busy after a 10 s wait (50303), or tx queue full; retry later"
+//	@Failure		409			{object}	errors.Error	"A question has a change not mined yet (40905); retry in a few seconds"
+//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry later"
 //	@Router			/processes/{processId}/endDate [put]
 func (a *API) setVotingProcessEndDateHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -133,7 +134,7 @@ func (a *API) setVotingProcessEndDateHandler(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	a.enqueueEndDateChange(w, r, vp, newEnd)
+	a.changeEndDate(w, r, vp, questions, newEnd)
 }
 
 // endDateTargets validates moving vp's end date to newEnd, except for the time left before the
@@ -229,9 +230,12 @@ func (a *API) isEndDateRepair(targets []db.VotingProcessQuestion, storedEnd, new
 	return repair, unfinished.Truncate(time.Second), nil
 }
 
-// enqueueEndDateChange runs the end date change of vp (as validated by the handler) as a job on the
-// tx worker pool, under the org lock taken here: see endDateJob.
-func (a *API) enqueueEndDateChange(w http.ResponseWriter, r *http.Request, vp *db.VotingProcess, newEnd time.Time) {
+// changeEndDate sends one SET_PROCESS_DURATION tx per open question to extend (prepareEndDateChange) as one
+// ledger batch, refused when a later end already mined; orgtx.FinishJob stores the new end once they mined.
+// A change that fails before sending, or sends nothing, finishes its job here.
+func (a *API) changeEndDate(
+	w http.ResponseWriter, r *http.Request, vp *db.VotingProcess, questions []db.VotingProcessQuestion, newEnd time.Time,
+) {
 	org, err := a.db.Organization(vp.OrgAddress)
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
@@ -242,90 +246,97 @@ func (a *API) enqueueEndDateChange(w http.ResponseWriter, r *http.Request, vp *d
 		errors.ErrGenericInternalServerError.Withf("could not restore organization signer: %v", err).Write(w)
 		return
 	}
-	// the lock comes before the job: a caller refused for a busy organization gets a clear
-	// 503 and no job row is left behind.
-	orgLock, err := a.orgTxLocks.lockCtx(r.Context(), org.Address)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
 	jobID, err := apicommon.NewJobID()
 	if err != nil {
-		orgLock.Unlock()
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
-	if err := a.db.CreateTxJob(jobID, db.JobTypeSetProcessEndDate, org.Address); err != nil {
-		orgLock.Unlock()
+	change := a.prepareEndDateChange(jobID, vp, questions, newEnd)
+	if len(change.txs) > 0 {
+		a.submitLedgerJob(w, r, ledgerJob{
+			jobID: jobID, jobType: db.JobTypeSetProcessEndDate, org: org.Address, result: change.result,
+			batch: orgtx.Batch{
+				Org: org.Address, Txs: change.txs, Sign: a.signAt(orgSigner, change.funded),
+				BeforeSend: func([]db.OrgTx) error { return a.refuseLaterMinedEnd(change.txs, newEnd) },
+			},
+		})
+		return
+	}
+	if change.err == nil && !change.repeat {
+		change.err = a.storeEndDateWithoutTxs(vp.ID, newEnd, change.result)
+	}
+	jobStatus, errMsg := db.JobStatusCompleted, ""
+	if change.err != nil {
+		jobStatus, errMsg = db.JobStatusFailed, change.err.Error()
+	}
+	if err := a.db.CreateTxJobWithResult(jobID, db.JobTypeSetProcessEndDate, org.Address, change.result); err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
-	run := func() (*db.JobResult, error) {
-		defer orgLock.Unlock()
-		return a.endDateJob(orgSigner, vp, newEnd)
-	}
-	// record keeps the per-question entries on the job even when the task fails as a whole
-	record := func(result *db.JobResult, runErr error) {
-		jobStatus, errMsg := db.JobStatusCompleted, ""
-		if runErr != nil {
-			jobStatus, errMsg = db.JobStatusFailed, runErr.Error()
-		}
-		if e := a.db.SetJobStatus(jobID, jobStatus, result, errMsg); e != nil {
-			log.Warnw("could not record end date job", "jobId", jobID, "error", e)
-		}
-	}
-	if !a.enqueueTx(txTask{jobID: jobID, run: run, record: record}) {
-		orgLock.Unlock()
-		if e := a.db.SetJobStatus(jobID, db.JobStatusFailed, nil, "tx queue full"); e != nil {
-			log.Warnw("could not mark job failed after full queue", "error", e)
-		}
-		errors.ErrTxQueueFull.Write(w)
+	if err := a.db.SetJobStatus(jobID, jobStatus, change.result, errMsg); err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
 }
 
-// endDateJob moves every open question of vp to end at newEnd. It runs under the org lock, so every
-// decision is made here against fresh data: it re-reads the process, fails before reading the chain
-// if its stored end is no longer the one the handler validated (a repeat of the stored end completes
-// as no-ops), reads each target election once, plans the whole change (planEndDateChange) and sends
-// nothing unless every tx fits its time budget. It then sends one SET_PROCESS_DURATION tx per
-// extended question, corrects the stored status of questions found closed on chain, and stores the
-// new end once no question failed and some election ends at it.
-func (a *API) endDateJob(orgSigner *ethereum.SignKeys, vp *db.VotingProcess, newEnd time.Time) (*db.JobResult, error) {
-	result := &db.JobResult{Status: newEnd.Format(time.RFC3339)}
-	fresh, questions, err := a.db.ProcessWithQuestions(vp.ID)
-	if err != nil {
-		return result, fmt.Errorf("could not read the process: %w", err)
+// refuseLaterMinedEnd refuses, with ErrQuestionChangePending, txs to newEnd when a later end of one
+// of their questions mined after the elections were read: the chain would let these shorten them.
+func (a *API) refuseLaterMinedEnd(txs []orgtx.PreparedTx, newEnd time.Time) error {
+	ids := make([]bson.ObjectID, len(txs))
+	for i := range txs {
+		ids[i] = txs[i].QuestionID
 	}
+	later, err := a.db.HasLaterMinedEndDate(ids, newEnd)
+	if err != nil {
+		return err
+	}
+	if later {
+		return errors.ErrQuestionChangePending
+	}
+	return nil
+}
+
+// endDateChange is a prepared end date change: the job's result, the txs to send with their funded
+// bodies, or the error that failed it before anything was sent. repeat marks a repeat of the stored
+// end, which completes as no-ops.
+type endDateChange struct {
+	result *db.JobResult
+	txs    []orgtx.PreparedTx
+	funded []*models.Tx
+	err    error
+	repeat bool
+}
+
+// prepareEndDateChange plans moving vp's open questions to newEnd and prepares the txs of job jobID.
+// A repeat of the stored end prepares nothing: storing it could undo an extension that ran since.
+func (a *API) prepareEndDateChange(
+	jobID string, vp *db.VotingProcess, questions []db.VotingProcessQuestion, newEnd time.Time,
+) endDateChange {
 	targets := openPublishedQuestions(questions)
 	entries := make([]db.QuestionJobResult, len(targets))
 	for i := range targets {
 		entries[i] = db.QuestionJobResult{QuestionID: targets[i].ID.Hex(), Status: db.JobStatusCompleted}
 	}
-	result.Questions = entries
-	// fail every entry: nothing was sent
-	failAll := func(err error) (*db.JobResult, error) {
+	change := endDateChange{result: &db.JobResult{Status: newEnd.Format(time.RFC3339), Questions: entries}}
+	// fail every entry: nothing is sent
+	failAll := func(err error) endDateChange {
 		for i := range entries {
 			entries[i].Status, entries[i].Error = db.JobStatusFailed, err.Error()
 		}
-		return result, err
+		change.err = err
+		return change
 	}
-	// a repeat of the stored end reads and sends nothing, and stores nothing: that could undo an
-	// extension that ran between this request's validation and its job
-	freshEnd := fresh.EndDate.Truncate(time.Second)
-	if freshEnd.Equal(newEnd) {
+	if vp.EndDate.Truncate(time.Second).Equal(newEnd) {
 		for i := range entries {
 			entries[i].NoOp = true
 		}
-		return result, nil
-	}
-	if !freshEnd.Equal(vp.EndDate.Truncate(time.Second)) {
-		return failAll(fmt.Errorf("the process end date changed to %s since this request was validated; send a new request",
-			freshEnd.UTC().Format(time.RFC3339)))
+		change.repeat = true
+		return change
 	}
 	elections := make([]*dvoteapi.Election, len(targets))
 	for i := range targets {
+		var err error
 		if elections[i], err = a.account.Election(targets[i].UpstreamID); err != nil {
 			return failAll(fmt.Errorf("could not read the election of question %s; nothing was changed: %w",
 				targets[i].ID.Hex(), err))
@@ -335,52 +346,49 @@ func (a *API) endDateJob(orgSigner *ethereum.SignKeys, vp *db.VotingProcess, new
 	if err != nil {
 		return failAll(err)
 	}
-	failed, reached, outOfTime := 0, false, false
 	for i, step := range plan {
 		q := &targets[i]
 		switch step.action {
 		case endDateNoOp:
-			entries[i].NoOp, reached = true, true
+			entries[i].NoOp = true
 		case endDateSkipClosed:
 			entries[i].NoOp = true
 			entries[i].Error = fmt.Sprintf("skipped: election is %s on chain", step.election.Status)
-			// the job holds the fresh election: correct a stale stored status now, conditional on it
+			// the fresh election says it is closed: correct a stale stored status now, conditional on it
 			// being unchanged, so the CSP stops signing for a closed question
 			if _, err := a.db.SetQuestionStatusSynced(q.UpstreamID, q.Status, step.election.Status); err != nil {
 				log.Warnw("could not correct the stored status of a closed question", "question", q.ID.Hex(), "error", err)
 			}
 		default: // endDateExtend
-			switch {
-			case outOfTime:
-				entries[i].Error = "not attempted: out of time"
-			case !step.election.EndDate.After(time.Now().Add(perQuestionBudget)):
-				// a tx sent now could be mined after the election ends; stop sending
-				outOfTime = true
-				entries[i].Error = fmt.Sprintf("election ends at %s, too soon to extend safely",
-					step.election.EndDate.UTC().Format(time.RFC3339))
-			default:
-				err := a.submitEndDateTx(orgSigner, q, step)
-				if err == nil {
-					reached = true
-					continue
-				}
-				log.Warnw("could not extend the end date of an election", "question", q.ID.Hex(), "error", err)
-				entries[i].Error = err.Error()
+			tx, err := a.account.BuildSetProcessDurationTx(q.UpstreamID, step.secs)
+			if err == nil {
+				tx, _, err = a.account.FundTransactionWith(tx, vp.OrgAddress, step.election)
 			}
-			entries[i].Status = db.JobStatusFailed
-			failed++
+			if err != nil {
+				log.Warnw("could not prepare an end date extension", "question", q.ID.Hex(), "error", err)
+				entries[i].Status, entries[i].Error = db.JobStatusFailed, "could not prepare the transaction"
+				continue
+			}
+			entries[i].Status = db.JobStatusPending
+			change.funded = append(change.funded, tx)
+			change.txs = append(change.txs, orgtx.PreparedTx{
+				Kind: db.OrgTxEndDate, JobID: jobID, ProcessID: vp.ID, QuestionID: q.ID, Target: newEnd.Format(time.RFC3339),
+			})
 		}
 	}
-	if failed > 0 {
-		return result, fmt.Errorf("%d of %d questions failed; send the same endDate again to finish the rest", failed, len(targets))
+	return change
+}
+
+// storeEndDateWithoutTxs finishes a change that sends nothing with the job rule of
+// orgtx.EndDateOutcome, storing the new end when it allows.
+func (a *API) storeEndDateWithoutTxs(processID bson.ObjectID, newEnd time.Time, result *db.JobResult) error {
+	if err := orgtx.EndDateOutcome(result.Questions); err != nil {
+		return err
 	}
-	if !reached {
-		return result, fmt.Errorf("no open question left to extend; nothing was changed")
+	if err := a.db.ExtendVotingProcessEndDate(processID, newEnd); err != nil {
+		return fmt.Errorf("could not store the new end date: %w", err)
 	}
-	if err := a.db.SetVotingProcessEndDate(vp.ID, newEnd); err != nil {
-		return result, fmt.Errorf("could not store the new end date: %w", err)
-	}
-	return result, nil
+	return nil
 }
 
 // endDateAction is what the job does with one target question.
@@ -481,23 +489,4 @@ func planEndDateChange(
 			newEnd.UTC().Format(time.RFC3339), extends)
 	}
 	return plan, nil
-}
-
-// submitEndDateTx builds, funds (with the election the job already read), signs and submits one
-// question's SET_PROCESS_DURATION tx and waits for it to be mined.
-func (a *API) submitEndDateTx(orgSigner *ethereum.SignKeys, q *db.VotingProcessQuestion, step endDateStep) error {
-	tx, err := a.account.BuildSetProcessDurationTx(orgSigner.Address(), q.UpstreamID, step.secs)
-	if err != nil {
-		return err
-	}
-	fundedTx, _, err := a.account.FundTransactionWith(tx, orgSigner.Address(), step.election)
-	if err != nil {
-		return err
-	}
-	stx, err := a.account.SignTransaction(fundedTx, orgSigner)
-	if err != nil {
-		return err
-	}
-	_, err = a.account.SubmitSignedTx(stx)
-	return err
 }
