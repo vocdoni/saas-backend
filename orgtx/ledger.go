@@ -65,7 +65,8 @@ type Config struct {
 	// behind a gap; without it such a resize fails its entry.
 	ResendCensus func(rec db.OrgTx) error
 	// Paused, when set, reports a maintenance window: the background senders (SubmitWhenFree, the census
-	// resend, the stall resend) wait it out. The confirmer runs on: a chain read error or a height that does not move settles nothing.
+	// resend, the stall resend) wait it out. The confirmer runs on: a chain read error or a height that
+	// does not move settles nothing.
 	Paused func() bool
 	// Hold and Release count the jobs this process will finish, so they are heartbeated meanwhile.
 	// The creator of a ledger job holds it; FinishJob releases it.

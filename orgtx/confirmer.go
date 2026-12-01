@@ -273,6 +273,8 @@ func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction 
 		return stallWait
 	case results[0].Status == account.BatchFailed && !results[0].InCache:
 		refused = results[0].Err
+	default:
+		// taken, or already held by the node (InCache)
 	}
 	if refused == "" {
 		log.Infow("resent a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce)
