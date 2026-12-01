@@ -1180,7 +1180,7 @@ func (a *API) enqueueSetProcessCensus(orgAddress common.Address, targets []censu
 	// the participant or eligibility write this follows has committed and no caller retries the
 	// resize, so it waits out a busy organization in the background; the job is what the caller polls
 	a.heldTxJobs.hold(jobID)
-	go a.runCensusResize(censusResize{jobID: jobID, org: org.Address, signer: orgSigner, targets: growing, attempt: 1})
+	go a.runCensusResize(a.ctx, censusResize{jobID: jobID, org: org.Address, signer: orgSigner, targets: growing, attempt: 1})
 	return jobID, nil
 }
 
@@ -1197,19 +1197,28 @@ type censusResize struct {
 // runCensusResize sends cr through the org tx ledger, preparing it again from the chain after each
 // wait for the organization or a question with a change being mined. Every target is attempted on
 // its own: one refused election does not hold back the others. The ledger finishes the job.
-func (a *API) runCensusResize(cr censusResize) {
+func (a *API) runCensusResize(ctx context.Context, cr censusResize) {
 	var last orgtx.Batch
-	_, sendErr := a.ledger.SubmitWhenFree(a.ctx, cr.org, func() (orgtx.Batch, error) {
+	_, sendErr := a.ledger.SubmitWhenFree(ctx, cr.org, func() (orgtx.Batch, error) {
 		last = a.prepareCensusResize(cr)
 		return last, nil
 	})
 	if sendErr != nil {
 		log.Warnw("could not send a census resize", "jobId", cr.jobID, "error", sendErr)
-		// nothing was sent: the targets about to be sent fail
+		// nothing was sent: the targets about to be sent fail, all of them when none was prepared
+		// (prepareCensusResize always sets Sign)
+		unsent := make([]bson.ObjectID, 0, len(cr.targets))
 		for _, tx := range last.Txs {
+			unsent = append(unsent, tx.QuestionID)
+		}
+		if last.Sign == nil {
+			for i := range cr.targets {
+				unsent = append(unsent, cr.targets[i].question.ID)
+			}
+		}
+		for _, id := range unsent {
 			a.setCensusEntry(cr.jobID, db.QuestionJobResult{
-				QuestionID: tx.QuestionID.Hex(),
-				Status:     db.JobStatusFailed, Error: "could not send the transaction",
+				QuestionID: id.Hex(), Status: db.JobStatusFailed, Error: "could not send the transaction",
 			})
 		}
 	}
