@@ -67,13 +67,14 @@ func (l *Ledger) Start() error {
 	if err := l.cfg.DB.AdoptTxJobs(ids); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		l.cfg.Hold(id)
-	}
 	// a crash between settling a job's last record and writing the job leaves it pending
 	pending, err := l.cfg.DB.PendingJobIDs(ledgerJobTypes...)
 	if err != nil {
 		return err
+	}
+	// held only once every read succeeded: a failed Start is retried, and a hold counts
+	for _, id := range ids {
+		l.cfg.Hold(id)
 	}
 	for _, id := range pending {
 		if !seen[id] {
