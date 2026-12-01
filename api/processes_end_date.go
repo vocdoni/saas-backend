@@ -72,7 +72,7 @@ const (
 //	@Failure		404			{object}	errors.Error	"Process not found"
 //	@Failure		500			{object}	errors.Error	"Internal error; no job was created, retry"
 //	@Failure		409			{object}	errors.Error	"A question has a change not mined yet (40905); retry in a few seconds"
-//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
+//	@Failure		503			{object}	errors.Error	"Org txs busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
 //	@Router			/processes/{processId}/endDate [put]
 func (a *API) setVotingProcessEndDateHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)

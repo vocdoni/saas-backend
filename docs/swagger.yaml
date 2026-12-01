@@ -6539,8 +6539,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Org transactions busy for 10 s, or recovering a dropped one
-            (50303); retry after Retry-After
+          description: Org txs busy for 10 s, or recovering a dropped one (50303);
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6784,7 +6784,7 @@ paths:
             $ref: '#/definitions/errors.Error'
         "503":
           description: Busy (50302 wallet or census growth, 50303 org recovering a
-            dropped tx), retry after Retry-After
+            dropped tx); Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6970,8 +6970,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Org transactions busy for 10 s, or recovering a dropped one
-            (50303); retry after Retry-After
+          description: Org txs busy for 10 s, or recovering a dropped one (50303);
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -7017,8 +7017,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Org transactions busy for 10 s, or recovering a dropped one
-            (50303); retry after Retry-After
+          description: Org txs busy for 10 s, or recovering a dropped one (50303);
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:

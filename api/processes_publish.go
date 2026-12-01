@@ -302,7 +302,7 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Failure		404			{object}	errors.Error
 //	@Failure		409			{object}	errors.Error	"Publish in progress, out of sync, checkout open, add-on held, org being deleted (40901)"
 //	@Failure		422			{object}	errors.Error	"Census size requires a custom quote"
-//	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org recovering a dropped tx), retry after Retry-After"
+//	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org recovering a dropped tx); Retry-After"
 //	@Router			/processes/{processId}/publish [post]
 func (a *API) publishVotingProcessHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -1451,7 +1451,7 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Success		202			{object}	apicommon.EnqueuedResponse
 //	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
 //	@Failure		409			{object}	errors.Error	"A previous change of a question is not mined yet (40905); retry in a few seconds"
-//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
+//	@Failure		503			{object}	errors.Error	"Org txs busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
 //	@Router			/processes/{processId}/questions/status [put]
 func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -1490,7 +1490,7 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Success		202			{object}	apicommon.EnqueuedResponse
 //	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
 //	@Failure		409			{object}	errors.Error	"A previous change of the question is not mined yet (40905); retry in a few seconds"
-//	@Failure		503			{object}	errors.Error	"Org transactions busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
+//	@Failure		503			{object}	errors.Error	"Org txs busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
 //	@Router			/processes/{processId}/questions/{questionId}/status [put]
 func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
