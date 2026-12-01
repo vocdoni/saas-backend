@@ -2898,6 +2898,7 @@ info:
     | 40902 | 409 Conflict | update would create duplicates | `ErrUpdateWouldCreateDuplicates` |
     | 40903 | 409 Conflict | process publish already in progress | `ErrPublishInProgress` |
     | 40904 | 409 Conflict | process is partially published: some questions already have on-chain elections | `ErrProcessPartiallyPublished` |
+    | 40905 | 409 Conflict | a change of this question is being confirmed, retry in a few seconds | `ErrQuestionChangePending` |
     | 50001 | 500 Internal Server Error | server error: failed to process response | `ErrMarshalingServerJSONFailed` |
     | 50002 | 500 Internal Server Error | server error: operation failed | `ErrGenericInternalServerError` |
     | 50003 | 500 Internal Server Error | server error: faucet package creation failed | `ErrCouldNotCreateFaucetPackage` |
