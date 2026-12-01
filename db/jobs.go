@@ -405,3 +405,91 @@ func (ms *MongoStorage) DeleteJobsByOrg(orgAddress common.Address) (int64, error
 	}
 	return res.DeletedCount, nil
 }
+
+// AdoptTxJobs makes this process the one that heartbeats the given pending tx jobs: their records
+// outlived the process that created them, and this one will finish them.
+func (ms *MongoStorage) AdoptTxJobs(jobIDs []string) error {
+	if len(jobIDs) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.jobs.UpdateMany(ctx,
+		bson.M{"status": JobStatusPending, "jobId": bson.M{"$in": jobIDs}},
+		bson.M{"$set": bson.M{"instance": ms.instanceID, "heartbeatAt": time.Now()}},
+	); err != nil {
+		return fmt.Errorf("failed to adopt tx jobs: %w", err)
+	}
+	return nil
+}
+
+// FinishTxJob records the terminal status of a tx job while it is still pending, reporting whether
+// it was: a job a sweep already failed is never turned around.
+func (ms *MongoStorage) FinishTxJob(jobID string, status JobStatus, errMsg string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	set := bson.M{"status": status, "completedAt": time.Now()}
+	if errMsg != "" {
+		set["error"] = errMsg
+	}
+	res, err := ms.jobs.UpdateOne(ctx, bson.M{"jobId": jobID, "status": JobStatusPending}, bson.M{"$set": set})
+	if err != nil {
+		return false, fmt.Errorf("failed to finish tx job: %w", err)
+	}
+	return res.MatchedCount > 0, nil
+}
+
+// SetJobResultStatus sets result.status of a pending job.
+func (ms *MongoStorage) SetJobResultStatus(jobID, status string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.jobs.UpdateOne(ctx, bson.M{"jobId": jobID, "status": JobStatusPending},
+		bson.M{"$set": bson.M{"result.status": status}}); err != nil {
+		return fmt.Errorf("failed to set job result status: %w", err)
+	}
+	return nil
+}
+
+// SetJobQuestionEntry replaces the entry of entry.QuestionID in a pending job's result.questions.
+func (ms *MongoStorage) SetJobQuestionEntry(jobID string, entry QuestionJobResult) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.jobs.UpdateOne(ctx,
+		bson.M{"jobId": jobID, "status": JobStatusPending},
+		bson.M{"$set": bson.M{"result.questions.$[q]": entry}},
+		options.UpdateOne().SetArrayFilters([]any{bson.M{"q.questionId": entry.QuestionID}}),
+	); err != nil {
+		return fmt.Errorf("failed to set job question entry: %w", err)
+	}
+	return nil
+}
+
+// DeleteJob removes a job, for a request refused after creating it.
+func (ms *MongoStorage) DeleteJob(jobID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.jobs.DeleteOne(ctx, bson.M{"jobId": jobID}); err != nil {
+		return fmt.Errorf("failed to delete job: %w", err)
+	}
+	return nil
+}
+
+// PendingJobIDs returns the ids of the pending jobs of the given types.
+func (ms *MongoStorage) PendingJobIDs(types ...JobType) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), bulkTimeout)
+	defer cancel()
+	cur, err := ms.jobs.Find(ctx, bson.M{"status": JobStatusPending, "type": bson.M{"$in": types}},
+		options.Find().SetProjection(bson.M{"jobId": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("failed to find pending jobs: %w", err)
+	}
+	var jobs []Job
+	if err := cur.All(ctx, &jobs); err != nil {
+		return nil, fmt.Errorf("failed to decode pending jobs: %w", err)
+	}
+	ids := make([]string, len(jobs))
+	for i := range jobs {
+		ids[i] = jobs[i].JobID
+	}
+	return ids, nil
+}
