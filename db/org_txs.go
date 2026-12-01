@@ -60,6 +60,9 @@ type OrgTx struct {
 	Nonce      uint32         `bson:"nonce"`
 	// Hashes are the sha256 of each signed version, all at Nonce; the tx is mined when any is.
 	Hashes []internal.HexBytes `bson:"hashes"`
+	// SignedTx is the newest version the node took (or the first one sent): the confirmer resends
+	// it unchanged when the record stalls. Empty on a record adopted from a publish tx.
+	SignedTx []byte `bson:"signedTx,omitempty"`
 	// SubmittedHeight is the chain height read before the latest send: its expiry counts from it.
 	SubmittedHeight uint32        `bson:"submittedHeight"`
 	SubmittedAt     time.Time     `bson:"submittedAt"`
@@ -239,16 +242,18 @@ func (ms *MongoStorage) AddOrgTxHash(id bson.ObjectID, hash internal.HexBytes) (
 	return ms.liveOrgTxUpdate(id, bson.M{"$push": bson.M{"hashes": hash}})
 }
 
-// SetOrgTxSent records that the node took a live record's newest version at height, reporting
-// whether it was live: its expiry and stall then count from height.
-func (ms *MongoStorage) SetOrgTxSent(id bson.ObjectID, height uint32) (bool, error) {
-	return ms.liveOrgTxUpdate(id, bson.M{"$set": bson.M{"submittedHeight": height}})
+// SetOrgTxSent records that the node took the signed version stx of a live record at height,
+// reporting whether it was live: its expiry and stall then count from height.
+func (ms *MongoStorage) SetOrgTxSent(id bson.ObjectID, height uint32, stx []byte) (bool, error) {
+	return ms.liveOrgTxUpdate(id, bson.M{"$set": bson.M{"submittedHeight": height, "signedTx": stx}})
 }
 
-// ResignOrgTx moves a live record that was never sent to another nonce, with the hash it is signed
-// with there. ErrConflict means a live or mined record holds that nonce.
-func (ms *MongoStorage) ResignOrgTx(id bson.ObjectID, nonce uint32, hash internal.HexBytes) (bool, error) {
-	ok, err := ms.liveOrgTxUpdate(id, bson.M{"$set": bson.M{"nonce": nonce, "hashes": bson.A{hash}}})
+// ResignOrgTx moves a live record that was never sent to rec's Nonce, with its Hashes and SignedTx
+// there. ErrConflict means a live or mined record holds that nonce.
+func (ms *MongoStorage) ResignOrgTx(rec *OrgTx) (bool, error) {
+	ok, err := ms.liveOrgTxUpdate(rec.ID, bson.M{"$set": bson.M{
+		"nonce": rec.Nonce, "hashes": rec.Hashes, "signedTx": rec.SignedTx,
+	}})
 	if mongo.IsDuplicateKeyError(err) {
 		return false, ErrConflict
 	}

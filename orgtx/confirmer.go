@@ -28,9 +28,21 @@ var (
 	// fails a job whose change applied later, which statussync corrects.
 	ExpiryMargin uint32 = 30
 	// stallBlocks is how long the lowest live record may sit unmined at the account's next nonce, or
-	// above it, before its organization drains.
+	// above it, before it is resent (resendStalled) or its organization drains.
 	stallBlocks uint32 = 6
 )
+
+// maxStallResends is how many times a stalled record is resent before its organization drains.
+const maxStallResends = 3
+
+// resendLockWait is how long the confirmer waits for an organization's lock to resend a stalled tx.
+const resendLockWait = time.Second
+
+// stallResend is how many times a stalled record was resent, and the height of the last time.
+type stallResend struct {
+	count  int
+	height uint32
+}
 
 // deadReasonMessages are the job entry errors of dead records, by reason.
 var deadReasonMessages = map[db.OrgTxDeadReason]string{
@@ -132,6 +144,7 @@ func (l *Ledger) tick() {
 		alive[rec.ID] = true
 	}
 	maps.DeleteFunc(l.notFound, func(id bson.ObjectID, _ bool) bool { return !alive[id] })
+	maps.DeleteFunc(l.resends, func(id bson.ObjectID, _ stallResend) bool { return !alive[id] })
 	causes, err := l.cfg.DB.OrgTxDrainCauses()
 	if err != nil {
 		log.Warnw("could not read the org tx drains", "error", err)
@@ -171,7 +184,29 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 	height := sync.OnceValues(l.cfg.Chain.ChainHeight)
 	for i := range recs {
 		rec := recs[i]
-		switch state, reason := l.resolve(rec, chainNonce, height); state {
+		state, reason := l.resolve(rec, chainNonce, height)
+		if state == db.OrgTxLive {
+			// the lowest live record not mining at or above the account's nonce stalls the rest
+			h, err := height()
+			if i > 0 || cause != nil || err != nil || rec.Nonce < chainNonce || h < rec.SubmittedHeight+stallBlocks {
+				continue
+			}
+			switch l.resendStalled(&rec, chainNonce, h) {
+			case stallWait:
+				continue
+			case stallRefused:
+				state, reason = db.OrgTxDead, db.OrgTxRejected
+			default:
+				if ok, err := l.cfg.DB.SetOrgTxDrainCause(rec.ID); err != nil || !ok {
+					log.Warnw("could not start an org tx drain", "org", org.Hex(), "error", err)
+					continue
+				}
+				log.Warnw("org tx stalled, draining", "org", org.Hex(), "nonce", rec.Nonce)
+				cause = &rec
+				continue
+			}
+		}
+		switch state {
 		case db.OrgTxMined:
 			rec.State = db.OrgTxMined
 		case db.OrgTxDead:
@@ -186,17 +221,6 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 				// the cause, or a record with nothing live above it, keeps its own reason
 			}
 		default:
-			// the lowest live record not mining at or above the account's nonce stalls the rest
-			h, err := height()
-			if i == 0 && cause == nil && err == nil && rec.Nonce >= chainNonce && h >= rec.SubmittedHeight+stallBlocks {
-				ok, err := l.cfg.DB.SetOrgTxDrainCause(rec.ID)
-				if err != nil || !ok {
-					log.Warnw("could not start an org tx drain", "org", org.Hex(), "error", err)
-					continue
-				}
-				log.Warnw("org tx stalled, draining", "org", org.Hex(), "nonce", rec.Nonce)
-				cause = &rec
-			}
 			continue
 		}
 		// a record that changed since it was read settles nothing, and so causes no drain
@@ -205,6 +229,65 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 			cause = &rec
 		}
 	}
+}
+
+// stallAction is what the confirmer does with a stalled record (resendStalled).
+type stallAction int
+
+const (
+	// stallDrain drains the organization: resending cannot help, or did not.
+	stallDrain stallAction = iota + 1
+	// stallWait leaves the record as it is: resent, or to resend later.
+	stallWait
+	// stallRefused kills the record as rejected: the node refused its own bytes.
+	stallRefused
+)
+
+// resendStalled resends a stalled record's stored bytes unchanged (same nonce and hash: it can
+// apply once at most), at most maxStallResends times, stallBlocks apart, outside a maintenance
+// window. A tx above the account's nonce waits on a nonce no record holds: resending cannot help.
+func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction {
+	last, resent := l.resends[rec.ID]
+	switch {
+	case rec.Nonce != chainNonce || len(rec.SignedTx) == 0 || last.count >= maxStallResends:
+		return stallDrain
+	case l.paused() || (resent && h < last.height+stallBlocks):
+		return stallWait
+	}
+	// under the lock, so a Resubmit's newer version is recorded before these bytes can be refused
+	ctx, cancel := context.WithTimeout(context.Background(), resendLockWait)
+	defer cancel()
+	unlock, err := l.cfg.Lock(ctx, rec.OrgAddress)
+	if err != nil {
+		return stallWait
+	}
+	defer unlock()
+	l.resends[rec.ID] = stallResend{count: last.count + 1, height: h}
+	results, err := l.cfg.Chain.SubmitSignedTxBatch([][]byte{rec.SignedTx})
+	refused := ""
+	switch {
+	case errors.Is(err, account.ErrBatchRefused):
+		refused = err.Error()
+	case err != nil || len(results) != 1:
+		log.Warnw("could not resend a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", err)
+		return stallWait
+	case results[0].Status == account.BatchFailed && !results[0].InCache:
+		refused = results[0].Err
+	}
+	if refused == "" {
+		log.Infow("resent a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce)
+		if _, err := l.cfg.DB.SetOrgTxSent(rec.ID, h, rec.SignedTx); err != nil {
+			log.Warnw("could not record a resent org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", err)
+		}
+		return stallWait
+	}
+	// a nonce taken meanwhile is refused too: the hash lookups decide that record next pass
+	if n, err := l.cfg.Chain.AccountNonce(rec.OrgAddress); err != nil || n != chainNonce {
+		return stallWait
+	}
+	log.Warnw("node refused a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", refused)
+	rec.DeadDetail = refused
+	return stallRefused
 }
 
 // resolve applies the resolution rules to a live record and returns its new state (live when the

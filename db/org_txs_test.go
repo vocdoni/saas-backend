@@ -42,9 +42,11 @@ func TestOrgTxNonces(t *testing.T) {
 	// a dead nonce can be recorded again, and moving a record onto a held nonce is refused
 	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{b.ID}, ""), qt.IsNil)
 	c.Assert(testDB.InsertOrgTxs([]OrgTx{newOrgTx(org, 6)}), qt.IsNil)
-	_, err = testDB.ResignOrgTx(a.ID, 6, internal.HexBytes{9})
+	a.Nonce, a.Hashes = 6, []internal.HexBytes{{9}}
+	_, err = testDB.ResignOrgTx(&a)
 	c.Assert(err, qt.Equals, ErrConflict)
-	ok, err := testDB.ResignOrgTx(b.ID, 9, internal.HexBytes{9})
+	b.Nonce, b.Hashes = 9, []internal.HexBytes{{9}}
+	ok, err := testDB.ResignOrgTx(&b)
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsFalse) // dead: not live anymore
 
@@ -74,7 +76,7 @@ func TestSettleOrgTx(t *testing.T) {
 	c.Assert(ok, qt.IsTrue)
 	// a record resent since it was read does not die on the height it was read with
 	stale := high
-	c.Assert(func() error { _, err := testDB.SetOrgTxSent(high.ID, 50); return err }(), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxSent(high.ID, 50, nil); return err }(), qt.IsNil)
 	stale.State, stale.DeadReason = OrgTxDead, OrgTxExpired
 	ok, err = testDB.SettleOrgTx(&stale)
 	c.Assert(err, qt.IsNil)
@@ -149,7 +151,7 @@ func TestOrgTxDrainAndLiveQuestions(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(live[0].Hashes, qt.DeepEquals, []internal.HexBytes{{1}, {7}})
 	c.Assert(live[0].SubmittedHeight, qt.Equals, rec.SubmittedHeight)
-	ok, err = testDB.SetOrgTxSent(rec.ID, 99)
+	ok, err = testDB.SetOrgTxSent(rec.ID, 99, []byte{7})
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsTrue)
 	live, err = testDB.LiveOrgTxs()

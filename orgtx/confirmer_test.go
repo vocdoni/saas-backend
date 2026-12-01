@@ -576,7 +576,7 @@ func TestDrainCauseOnlyWhenSettled(t *testing.T) {
 	chain.set(func(f *fakeChain) {
 		f.onLookup = func(hash internal.HexBytes) {
 			if hash.String() == low.Hashes[0].String() { // a Resubmit lands meanwhile
-				_, err := testDB.SetOrgTxSent(low.ID, 50)
+				_, err := testDB.SetOrgTxSent(low.ID, 50, nil)
 				c.Check(err, qt.IsNil)
 			}
 		}
@@ -602,4 +602,88 @@ func TestRejectedKeepsNodeReason(t *testing.T) {
 	c.Assert(out[0].Record.DeadDetail, qt.Equals, "refused")
 	ledger.tick()
 	c.Assert(job(c, "j").Result.Questions[0].Error, qt.Equals, "rejected by the chain: refused")
+}
+
+// TestStallResent: a tx whose send failed in transit is resent unchanged once it stalls, so the
+// organization does not drain and the tx after it mines too.
+func TestStallResent(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	chain.batchErr = fmt.Errorf("connection reset")
+	first, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("a", 1), Sign: signAs("a")})
+	c.Assert(err, qt.IsNil)
+	pendingJob(c, "a", db.JobTypeSetProcessStatus, first[0].Record)
+	chain.set(func(f *fakeChain) { f.batchErr = nil })
+	second, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("b", 1), Sign: signAs("b")})
+	c.Assert(err, qt.IsNil)
+	pendingJob(c, "b", db.JobTypeSetProcessStatus, second[0].Record)
+	c.Assert(nonces(append(first, second...)), qt.DeepEquals, []uint32{0, 1})
+
+	chain.set(func(f *fakeChain) { f.height = stallBlocks })
+	ledger.tick()
+	draining, err := testDB.OrgTxDraining(testOrg)
+	c.Assert(err, qt.IsNil)
+	c.Assert(draining, qt.IsFalse)
+	c.Assert(chain.sentTxs(), qt.DeepEquals, [][]byte{signed("b", 0, 1), signed("a", 0, 0)})
+	c.Assert(stored(c, first[0].Record).SubmittedHeight, qt.Equals, stallBlocks)
+
+	chain.mine(signed("a", 0, 0), 0)
+	chain.mine(signed("b", 0, 1), 1)
+	ledger.tick()
+	c.Assert(job(c, "a").Status, qt.Equals, db.JobStatusCompleted)
+	c.Assert(job(c, "b").Status, qt.Equals, db.JobStatusCompleted)
+}
+
+// TestStallResendBounded: a stalled tx the node takes but never mines is resent maxStallResends
+// times, stallBlocks apart and never in a maintenance window, then its organization drains.
+func TestStallResendBounded(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	paused := true
+	ledger.cfg.Paused = func() bool { return paused }
+	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("a", 1), Sign: signAs("a")})
+	c.Assert(err, qt.IsNil)
+	rec := out[0].Record
+	draining := func() bool {
+		d, err := testDB.OrgTxDraining(testOrg)
+		c.Assert(err, qt.IsNil)
+		return d
+	}
+	chain.set(func(f *fakeChain) { f.height = stallBlocks })
+	ledger.tick()
+	c.Assert(chain.sentTxs(), qt.HasLen, 1) // paused: neither resent nor drained
+	c.Assert(draining(), qt.IsFalse)
+
+	paused = false
+	for k := range maxStallResends {
+		chain.set(func(f *fakeChain) { f.height = stallBlocks * uint32(k+1) })
+		ledger.tick()
+		ledger.tick() // not again before stallBlocks
+		c.Assert(chain.sentTxs(), qt.HasLen, k+2)
+		c.Assert(draining(), qt.IsFalse)
+	}
+	chain.set(func(f *fakeChain) { f.height = stallBlocks * (maxStallResends + 1) })
+	ledger.tick()
+	c.Assert(draining(), qt.IsTrue)
+	c.Assert(stored(c, rec).State, qt.Equals, db.OrgTxLive)
+}
+
+// TestStallResendRefused: a stalled tx whose own bytes the node refuses dies as rejected, with the
+// node's reason.
+func TestStallResendRefused(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("r", 1), Sign: signAs("r")})
+	c.Assert(err, qt.IsNil)
+	pendingJob(c, "r", db.JobTypeSetProcessStatus, out[0].Record)
+	chain.set(func(f *fakeChain) {
+		f.height = stallBlocks
+		f.refuse = func([]byte) bool { return true }
+	})
+	ledger.tick()
+	r := stored(c, out[0].Record)
+	c.Assert(r.State, qt.Equals, db.OrgTxDead)
+	c.Assert(r.DeadReason, qt.Equals, db.OrgTxRejected)
+	c.Assert(r.DeadDetail, qt.Equals, "refused")
+	c.Assert(job(c, "r").Result.Questions[0].Error, qt.Equals, "rejected by the chain: refused")
 }

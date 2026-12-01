@@ -54,7 +54,7 @@ type Config struct {
 	// behind a gap; without it such a resize fails its entry.
 	ResendCensus func(rec db.OrgTx) error
 	// Paused, when set, reports a maintenance window: the background senders (SubmitWhenFree, the census
-	// resend) wait it out. The confirmer runs on: a chain read error or a height that does not move settles nothing.
+	// resend, the stall resend) wait it out. The confirmer runs on: a chain read error or a height that does not move settles nothing.
 	Paused func() bool
 	// Hold and Release count the jobs this process will finish, so they are heartbeated meanwhile.
 	// The creator of a ledger job holds it; FinishJob releases it.
@@ -65,14 +65,19 @@ type Config struct {
 type Ledger struct {
 	cfg Config
 	// notFound marks records whose hashes the last pass found unmined past their nonce; unfinished
-	// marks jobs whose outcome is still to write. Only the confirmer goroutine uses them.
+	// marks jobs whose outcome is still to write; resends counts the resends of stalled records.
+	// Only the confirmer goroutine uses them.
 	notFound   map[bson.ObjectID]bool
 	unfinished map[string]bool
+	resends    map[bson.ObjectID]stallResend
 }
 
 // New returns a ledger.
 func New(cfg Config) *Ledger {
-	return &Ledger{cfg: cfg, notFound: map[bson.ObjectID]bool{}, unfinished: map[string]bool{}}
+	return &Ledger{
+		cfg: cfg, notFound: map[bson.ObjectID]bool{}, unfinished: map[string]bool{},
+		resends: map[bson.ObjectID]stallResend{},
+	}
 }
 
 // paused reports whether the background senders must wait (Config.Paused).
@@ -152,6 +157,7 @@ func (l *Ledger) Submit(ctx context.Context, b Batch) ([]Outcome, error) {
 		}
 		recs[i] = db.OrgTx{
 			ID: bson.NewObjectID(), OrgAddress: b.Org, Nonce: next + uint32(i), Hashes: []internal.HexBytes{txHash(stxs[i])},
+			SignedTx:        stxs[i],
 			SubmittedHeight: height, SubmittedAt: now, Kind: tx.Kind, JobID: tx.JobID, ProcessID: tx.ProcessID,
 			QuestionID: tx.QuestionID, Target: tx.Target, State: db.OrgTxLive, Attempt: cmp.Or(tx.Attempt, 1),
 		}
@@ -272,12 +278,13 @@ func (l *Ledger) resign(b Batch, out []Outcome, stxs [][]byte) bool {
 			log.Warnw("could not re-sign an org tx", "org", b.Org.Hex(), "error", err)
 			return false
 		}
-		hash := txHash(stx)
-		if ok, err := l.cfg.DB.ResignOrgTx(rec.ID, rec.Nonce-1, hash); err != nil || !ok {
+		moved := *rec
+		moved.Nonce, moved.Hashes, moved.SignedTx = rec.Nonce-1, []internal.HexBytes{txHash(stx)}, stx
+		if ok, err := l.cfg.DB.ResignOrgTx(&moved); err != nil || !ok {
 			log.Warnw("could not record a re-signed org tx", "org", b.Org.Hex(), "error", err)
 			return false
 		}
-		rec.Nonce, rec.Hashes, stxs[k] = rec.Nonce-1, []internal.HexBytes{hash}, stx
+		*rec, stxs[k] = moved, stx
 	}
 	return true
 }
@@ -345,11 +352,11 @@ func (l *Ledger) Resubmit(ctx context.Context, b Batch, recs []db.OrgTx) ([]Outc
 		if results[0].Status == account.BatchFailed && !results[0].InCache {
 			continue // refused: its expiry and stall still count from the last version the node took
 		}
-		if _, err := l.cfg.DB.SetOrgTxSent(recs[i].ID, height); err != nil {
+		if _, err := l.cfg.DB.SetOrgTxSent(recs[i].ID, height, stxs[i]); err != nil {
 			log.Warnw("could not record a resent org tx", "org", b.Org.Hex(), "nonce", recs[i].Nonce, "error", err)
 			continue
 		}
-		out[i].Record.SubmittedHeight = height
+		out[i].Record.SubmittedHeight, out[i].Record.SignedTx = height, stxs[i]
 	}
 	return out, nil
 }
