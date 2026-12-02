@@ -1392,6 +1392,11 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 				log.Warnw("voting process election already pending on the node, will retry",
 					"processId", pw.vp.ID.Hex(), "jobId", pw.jobID, "questionId", id, "error", res.Err)
 				cause = fmt.Errorf("election for question %s already submitted, awaiting confirmation", id)
+			} else if !account.CheckTxRejected(res.Err) {
+				// undecided: the tx may still mine
+				log.Warnw("voting process election not confirmed by the node yet, will retry",
+					"processId", pw.vp.ID.Hex(), "jobId", pw.jobID, "questionId", id, "error", res.Err)
+				cause = fmt.Errorf("election for question %s sent, awaiting confirmation", id)
 			} else {
 				log.Warnw("voting process election rejected by the node, will retry",
 					"processId", pw.vp.ID.Hex(), "jobId", pw.jobID, "questionId", id, "error", res.Err)

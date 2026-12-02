@@ -168,7 +168,7 @@ func TestConfirmBatchCause(t *testing.T) {
 	c.Run("rejected by node", func(c *qt.C) {
 		pending := []*db.VotingProcessQuestion{{ID: bson.NewObjectID()}}
 		ok, err := pw.confirmBatch(pending, []account.BatchItemResult{
-			{Status: account.BatchFailed, Err: "tx check failed: some reason"},
+			{Status: account.BatchFailed, Err: "vochain replied with error code: some reason"},
 		})
 		c.Assert(ok, qt.IsFalse)
 		c.Assert(err, qt.Not(qt.IsNil))
@@ -180,7 +180,7 @@ func TestConfirmBatchCause(t *testing.T) {
 	c.Run("pending does not overwrite the rejection", func(c *qt.C) {
 		pending := []*db.VotingProcessQuestion{{ID: bson.NewObjectID()}, {ID: bson.NewObjectID()}}
 		ok, err := pw.confirmBatch(pending, []account.BatchItemResult{
-			{Status: account.BatchFailed, Err: "tx check failed: first reason"},
+			{Status: account.BatchFailed, Err: "vochain replied with error code: first reason"},
 			{Status: account.BatchPending},
 		})
 		c.Assert(ok, qt.IsFalse)
