@@ -245,7 +245,7 @@ func TestGrowthCheckoutExpired(t *testing.T) {
 	first := f.createMember(t, newOrgMember())
 	second := f.createMember(t, newOrgMember())
 	c.Assert(growthOp(c, first.OperationID).Status, qt.Equals, db.GrowthOpDropped)
-	c.Assert(f.fake.expired, qt.Contains, first.Payment.SessionID)
+	c.Assert(f.fake.expired, qt.DeepEquals, []string{first.Payment.SessionID}) // expired once
 
 	c.Assert(postSignedStripeEvent(t, testWebhookSecret, "evt_growth_expired", "checkout.session.expired",
 		f.session(second.GrowthChargeResponse, "unpaid")), qt.Equals, http.StatusOK)
@@ -276,6 +276,27 @@ func TestGrowthCheckoutKeepsACompletedOne(t *testing.T) {
 		f.session(first.GrowthChargeResponse, "paid")), qt.Equals, http.StatusOK)
 	op := growthOp(c, first.OperationID)
 	c.Assert(op.Status, qt.Equals, db.GrowthOpApplied, qt.Commentf("refusal: %+v, error: %s", op.Refusal, op.LastError))
+}
+
+// TestGrowthCheckoutReplacedExpireFails: a newer checkout keeps the older op whose open checkout it
+// cannot expire, and drops the one Stripe already expired, without expiring it again.
+func TestGrowthCheckoutReplacedExpireFails(t *testing.T) {
+	c := qt.New(t)
+	f := newGrowthCheckoutFixture(t, "growthexpirefail")
+	first := f.createMember(t, newOrgMember())
+	f.fake.expireErr = fmt.Errorf("stripe unreachable")
+	second := f.createMember(t, newOrgMember())
+	f.fake.expireErr = nil
+	c.Assert(growthOp(c, first.OperationID).Status, qt.Equals, db.GrowthOpPending)
+	c.Assert(growthOp(c, second.OperationID).Status, qt.Equals, db.GrowthOpPending)
+
+	// both stay payable until a third replaces them; Stripe already expired the second on its own
+	f.fake.setSessionStatus(second.Payment.SessionID, stripe.SessionStatusExpired)
+	third := f.createMember(t, newOrgMember())
+	c.Assert(growthOp(c, first.OperationID).Status, qt.Equals, db.GrowthOpDropped)
+	c.Assert(growthOp(c, second.OperationID).Status, qt.Equals, db.GrowthOpDropped)
+	c.Assert(growthOp(c, third.OperationID).Status, qt.Equals, db.GrowthOpPending)
+	c.Assert(f.fake.expired, qt.DeepEquals, []string{first.Payment.SessionID})
 }
 
 // TestGrowthCheckoutRetriesAfterAFailedDebit (AC6, AC15): a member reaching two processes, and a
