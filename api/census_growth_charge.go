@@ -193,8 +193,9 @@ func (a *API) openGrowthCheckout(c growthCheckout) (*apicommon.GrowthChargeRespo
 }
 
 // dropReplacedGrowthOps drops the user's earlier pending ops of c's kind and expires their checkouts,
-// only once c's own is bound, so a failed open keeps the previous checkout payable. An op whose
-// checkout completed (a delayed payment still clearing) or cannot be read is kept, to run once paid.
+// only once c's own is bound, so a failed open keeps the previous checkout payable. Each checkout is
+// expired before its op is dropped: Stripe refuses to expire a completed one (a delayed payment still
+// clearing), and that op is kept, to run once paid.
 func (a *API) dropReplacedGrowthOps(c growthCheckout) {
 	params := db.DropPendingParams{Org: c.org.Address, RequestedBy: c.user.Email, Kind: c.op.Kind, Except: c.op.ID}
 	pending, err := a.db.PendingCensusGrowthOps(params)
@@ -202,23 +203,27 @@ func (a *API) dropReplacedGrowthOps(c growthCheckout) {
 		log.Warnw("cannot list replaced census growth ops", "operationId", c.op.ID.Hex(), "error", err)
 		return
 	}
+	expired := map[string]bool{}
 	for _, old := range pending {
 		if old.SessionID == "" {
+			continue // still opening: once dropped, its bind fails and it expires its own session
+		}
+		if err := a.paymentGW.ExpirePaymentSession(old.SessionID); err != nil {
+			log.Infow("replaced census growth checkout kept", "operationId", old.ID.Hex(), "sessionId", old.SessionID,
+				"error", err)
+			params.Keep = append(params.Keep, old.ID)
 			continue
 		}
-		if session, err := a.paymentGW.GetPaymentSession(old.SessionID); err != nil || session.Status == stripe.SessionStatusComplete {
-			params.Keep = append(params.Keep, old.ID)
-		}
+		expired[old.SessionID] = true
 	}
-	// an op bound after the listing is dropped and expired below; paid in between, its webhook keeps the credit
 	dropped, err := a.db.DropPendingCensusGrowthOps(params)
 	if err != nil {
 		log.Warnw("cannot drop replaced census growth ops", "operationId", c.op.ID.Hex(), "error", err)
 		return
 	}
 	for _, old := range dropped {
-		// paid anyway, its webhook finds the op dropped and keeps the credit
-		if old.SessionID != "" {
+		// bound after the listing: its client got the session only after the bind, so it is not paid yet
+		if old.SessionID != "" && !expired[old.SessionID] {
 			if err := a.paymentGW.ExpirePaymentSession(old.SessionID); err != nil {
 				log.Warnw("cannot expire a replaced census growth checkout", "sessionId", old.SessionID, "error", err)
 			}

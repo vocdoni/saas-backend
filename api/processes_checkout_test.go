@@ -104,6 +104,10 @@ func (f *fakePaymentGW) ExpirePaymentSession(sessionID string) error {
 	if !ok {
 		return fmt.Errorf("session %s not found", sessionID)
 	}
+	// as Stripe: a completed session can no longer be expired
+	if session.Status == stripe.SessionStatusComplete {
+		return fmt.Errorf("session %s is complete", sessionID)
+	}
 	session.Status = stripe.SessionStatusExpired
 	f.expired = append(f.expired, sessionID)
 	if fn := f.expireFn; fn != nil {

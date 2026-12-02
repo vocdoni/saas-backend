@@ -231,7 +231,7 @@ type DropPendingParams struct {
 	// Except is the op that replaces them: only older ops are dropped; bson.NilObjectID drops every
 	// pending op.
 	Except bson.ObjectID
-	// Keep are ops never dropped: their checkout completed and its payment may still be clearing.
+	// Keep are ops never dropped: their checkout could not be expired, so it may still be paid.
 	Keep []bson.ObjectID
 }
 
