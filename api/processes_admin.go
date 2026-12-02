@@ -604,10 +604,17 @@ func (a *API) resolveVoteStatuses(ctx context.Context, rows []db.CSPProcess) (ma
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
-//	@Description	With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
-//	@Description	census growth is debited from the payer's wallet instead of refused, in one step for every
-//	@Description	process it reaches, and checked before anything is debited: chargedCents is what was debited
-//	@Description	(0 when nothing was due). A wallet that falls short gets the 402 above.
+//	@Description	With charge, the census growth is debited from the payer's wallet instead of refused, in one
+//	@Description	step for every process it reaches, and checked before anything is debited: chargedCents is what
+//	@Description	was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+//	@Description	permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+//	@Description	otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+//	@Description	organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+//	@Description	and operationId: once paid, the webhook debits the growth and runs the write, and GET
+//	@Description	/wallet/checkout/{sessionId} reports the outcome under operation.
+//	@Description	One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+//	@Description	With charge, memberIds holds at most 10 000 ids, each a member of the organization (400
+//	@Description	otherwise, nothing written), even when the wallet covers it.
 //	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
 //	@Description	leaves out (reported in errors); the size paid for stays available.
 //	@Tags			processes
@@ -617,14 +624,14 @@ func (a *API) resolveVoteStatuses(ctx context.Context, rows []db.CSPProcess) (ma
 //	@Param			processId	path		string													true	"Process ID"
 //	@Param			request		body		apicommon.AddCensusParticipantsRequest					true	"Member IDs to add"
 //	@Success		200			{object}	apicommon.UpdateProcessCensusResponse					"Members added; no on-chain resize needed"
-//	@Success		202			{object}	apicommon.UpdateProcessCensusResponse					"Members added; maxCensusSize update enqueued"
+//	@Success		202			{object}	apicommon.UpdateProcessCensusResponse					"Resize enqueued, or held for a checkout (payment)"
 //	@Failure		400			{object}	errors.Error											"Invalid input data"
-//	@Failure		401			{object}	errors.Error											"Unauthorized"
-//	@Failure		403			{object}	errors.Error											"API key without voting:write sending charge"
+//	@Failure		401			{object}	errors.Error											"Unauthorized, or a non-admin charging a growth that is due"
+//	@Failure		403			{object}	errors.Error											"API key without voting:write charging a growth that is due"
 //	@Failure		404			{object}	errors.Error											"Process not found"
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessCensusGrowthQuote}	"Census growth beyond the price paid"
 //	@Failure		422			{object}	errors.Error											"Census size requires a custom quote"
-//	@Failure		409			{object}	errors.Error											"Process is not published"
+//	@Failure		409			{object}	errors.Error											"Process is not published, or a newer charge replaced it (40901)"
 //	@Failure		500			{object}	errors.Error											"Internal server error"
 //	@Failure		503			{object}	errors.Error											"Busy (50302), retry after Retry-After"
 //	@Router			/processes/{processId}/census [put]
@@ -675,12 +682,18 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 	} else {
-		cents, err := a.chargeProcessCensusAdd(r, vp, req.MemberIDs)
+		paid, err := a.chargeProcessCensusAdd(r, vp, &req, growthLock)
 		if err != nil {
 			writeAPIError(w, err)
 			return
 		}
-		charged = &cents
+		if paid.Payment != nil {
+			// nothing was added: no job to poll
+			apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted,
+				&apicommon.UpdateProcessCensusResponse{GrowthChargeResponse: *paid})
+			return
+		}
+		charged = paid.ChargedCents
 	}
 	resp, err := a.growProcessCensus(vp, questions, req.MemberIDs, growthLock)
 	if err != nil {
@@ -696,26 +709,44 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
 }
 
-// chargeProcessCensusAdd pays the census growth of adding memberIDs to the census of the published
-// process vp (payGrowth), under censusGrowthLocks.
-func (a *API) chargeProcessCensusAdd(r *http.Request, vp *db.VotingProcess, memberIDs []string) (pricing.Cents, error) {
-	if len(memberIDs) > db.MaxGrowthOpMemberIDs {
-		return 0, errors.ErrInvalidData.Withf("a charged census update adds at most %d members", db.MaxGrowthOpMemberIDs)
+// chargeProcessCensusAdd pays the census growth of adding req's members to the census of the
+// published process vp (payGrowth), under censusGrowthLocks, once every id is checked to be a
+// member. A wallet that falls short opens a checkout (Payment set).
+func (a *API) chargeProcessCensusAdd(
+	r *http.Request, vp *db.VotingProcess, req *apicommon.AddCensusParticipantsRequest, growthLock *orgTxLock,
+) (*apicommon.GrowthChargeResponse, error) {
+	if len(req.MemberIDs) > db.MaxGrowthOpMemberIDs {
+		return nil, errors.ErrInvalidData.Withf("a charged census update adds at most %d members", db.MaxGrowthOpMemberIDs)
 	}
-	bill, err := a.censusGrowthBill(growthScope{vp: vp, memberIDs: memberIDs})
+	if err := a.validateOrgMembers(vp.OrgAddress, req.MemberIDs); err != nil {
+		return nil, err
+	}
+	bill, err := a.censusGrowthBill(growthScope{vp: vp, memberIDs: req.MemberIDs})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
+	var user *db.User
 	if len(bill.Lines) > 0 {
-		user, ok := apicommon.UserFromContext(r.Context())
-		if !ok {
-			return 0, errors.ErrUnauthorized
+		var ok bool
+		if user, ok = apicommon.UserFromContext(r.Context()); !ok {
+			return nil, errors.ErrUnauthorized
 		}
 		if err := growthChargeAuth(r, user, vp.OrgAddress); err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
-	return a.payGrowth(r.Context(), bill)
+	charged, err := a.payGrowth(r.Context(), bill)
+	if !errors.Is(err, errGrowthCheckout) {
+		return &apicommon.GrowthChargeResponse{ChargedCents: &charged}, err
+	}
+	org, err := a.db.Organization(vp.OrgAddress)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the organization: %w", err)
+	}
+	return a.openGrowthCheckout(growthCheckout{
+		user: user, org: org, charge: req.Charge, bill: bill, growthLock: growthLock,
+		op: &db.CensusGrowthOp{Kind: db.GrowthOpProcessCensusAdd, ProcessID: vp.ID, MemberIDs: req.MemberIDs},
+	})
 }
 
 // growProcessCensus adds memberIDs to vp's census, releases growthLock (held by the caller) and enqueues

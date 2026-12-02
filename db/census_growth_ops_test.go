@@ -63,12 +63,14 @@ func TestCensusGrowthOpLifecycle(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsTrue)
 
-	// a released claim is taken at once, and keeps the error
+	// a released claim is taken at once, and keeps the error and the debits recorded before it
+	c.Assert(testDB.AddCensusGrowthOpDebits(op.ID, op.Bill), qt.IsNil)
 	c.Assert(testDB.ReleaseCensusGrowthOp(op.ID, "busy"), qt.IsNil)
 	got, ok, err = testDB.ClaimCensusGrowthOp(op.ID, now)
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsTrue)
 	c.Assert(got.LastError, qt.Equals, "busy")
+	c.Assert(got.Result.Debited, qt.DeepEquals, op.Bill)
 
 	result := &GrowthOpResult{Added: 2, Debited: op.Bill}
 	done, err := testDB.FinishCensusGrowthOp(op.ID, GrowthOpOutcome{Status: GrowthOpApplied, Result: result})

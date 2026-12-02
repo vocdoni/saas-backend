@@ -253,18 +253,30 @@ type ProcessCensusGrowthQuote struct {
 	TotalDueCents pricing.Cents      `json:"totalDueCents"`
 }
 
-// GrowthChargeRequest authorizes charging the payer's wallet for the census growth of the write
-// it is sent with. Only an admin may send it, and an API key needs the voting:write scope too.
-// ReturnURL and Locale are for the card top-up a wallet that falls short opens.
+// GrowthChargeRequest authorizes charging the payer's wallet for the census growth of the write it is
+// sent with. Only when a growth is due must the caller be an admin, and an API key hold the voting:write
+// scope too. ReturnURL and Locale are for the card top-up a wallet that falls short opens.
 type GrowthChargeRequest struct {
 	ReturnURL string `json:"returnURL,omitempty"`
 	Locale    string `json:"locale,omitempty"`
 }
 
 // GrowthChargeResponse is what a write sent with charge reports about its payment: ChargedCents,
-// what the wallet was debited for the growth (0 when nothing was due).
+// what the wallet was debited for the growth (0 when nothing was due). When the wallet fell short,
+// the answer is a 202 with only Payment, the top-up to pay, and OperationID: nothing was written.
 type GrowthChargeResponse struct {
 	ChargedCents *pricing.Cents `json:"chargedCents,omitempty"`
+	Payment      *GrowthPayment `json:"payment,omitempty"`
+	OperationID  string         `json:"operationId,omitempty"`
+}
+
+// GrowthPayment is the top-up checkout a census growth waits on. Once paid, the webhook debits the
+// growth and runs the write; GET /wallet/checkout/{sessionId} reports it under operation.
+type GrowthPayment struct {
+	SessionID    string        `json:"sessionId"`
+	ClientSecret string        `json:"clientSecret"`
+	AmountCents  pricing.Cents `json:"amountCents"`
+	Currency     string        `json:"currency"`
 }
 
 // ProcessGrowthDue is what a census growth leaves due on one process it reaches.

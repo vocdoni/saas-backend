@@ -170,8 +170,23 @@ func (ms *MongoStorage) ReleaseCensusGrowthOp(id bson.ObjectID, lastError string
 	return nil
 }
 
+// AddCensusGrowthOpDebits records lines debited by the applying op, so a retry or a later refusal
+// still reports what earlier attempts paid.
+func (ms *MongoStorage) AddCensusGrowthOpDebits(id bson.ObjectID, debited []GrowthOpCharge) error {
+	if len(debited) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.censusGrowthOps.UpdateOne(ctx, bson.M{"_id": id, "status": GrowthOpApplying},
+		bson.M{"$push": bson.M{"result.debited": bson.M{"$each": debited}}}); err != nil {
+		return fmt.Errorf("failed to record census growth op debits: %w", err)
+	}
+	return nil
+}
+
 // GrowthOpOutcome is how an applying op ends: applied with its result, or refused. ClearPayload
-// drops the member data, for a refusal that debited nothing.
+// drops the member data, once applied or for a refusal that debited nothing.
 type GrowthOpOutcome struct {
 	Status       GrowthOpStatus
 	Refusal      *TopUpRefusal

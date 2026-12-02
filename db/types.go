@@ -1087,7 +1087,8 @@ type GrowthOpCharge struct {
 
 // GrowthOpResult is what applying a growth op did: the write's outcome, and the debits it made.
 type GrowthOpResult struct {
-	MemberID     string           `json:"memberId,omitempty" bson:"memberId,omitempty"`
+	MemberID string `json:"memberId,omitempty" bson:"memberId,omitempty"`
+	// Added is the number of members the write was sent with, so a retry reports the same count.
 	Added        int              `json:"added,omitempty" bson:"added,omitempty"`
 	CensusJobIDs []string         `json:"censusJobIds,omitempty" bson:"censusJobIds,omitempty"`
 	Errors       []string         `json:"errors,omitempty" bson:"errors,omitempty"`

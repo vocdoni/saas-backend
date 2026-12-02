@@ -89,8 +89,8 @@ func TestChargeChangesNothingWhenNothingIsDue(t *testing.T) {
 	c.Assert(*edited.ChargedCents, qt.Equals, pricing.Cents(0))
 }
 
-// TestChargeNeedsAnAdmin (AC9, request): a manager may grow the census as before, but not charge
-// the wallet for it.
+// TestChargeNeedsAnAdmin (AC9, request): a charged write with nothing due needs only the write's
+// permission; one with a growth due needs an admin.
 func TestChargeNeedsAnAdmin(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "chargeadmin12345")
@@ -99,6 +99,11 @@ func TestChargeNeedsAnAdmin(t *testing.T) {
 	publishPaidGrowthProcess(t, token, org, ids, growthProcess{})
 	fundWallet(t, org, oneVoterCents(t))
 	manager := testAddOrgManager(t, org)
+
+	edited := requestAndParse[apicommon.UpsertOrgMemberResponse](t, http.MethodPut, manager,
+		withCharge(apicommon.OrgMember{ID: ids[0], Name: "Renamed"}), organizationMembersURL(org.String()))
+	c.Assert(*edited.ChargedCents, qt.Equals, pricing.Cents(0))
+	c.Assert(walletCents(c, org), qt.Equals, oneVoterCents(t))
 
 	apiErr := requestAndExpectError(t, http.MethodPut, manager, withCharge(newOrgMember()),
 		organizationMembersURL(org.String()))
@@ -127,6 +132,10 @@ func TestChargeWithAPIKeys(t *testing.T) {
 
 	fundWallet(t, integrator, due)
 	membersOnly := newIntegratorAPIKey(t, token, integrator, ScopeMembersWrite)
+	edited := requestAndParse[apicommon.UpsertOrgMemberResponse](t, http.MethodPut, membersOnly,
+		withCharge(apicommon.OrgMember{ID: ids[0], Name: "Renamed"}), organizationMembersURL(managed.String()))
+	c.Assert(*edited.ChargedCents, qt.Equals, pricing.Cents(0))
+	c.Assert(walletCents(c, integrator), qt.Equals, due)
 	apiErr = requestAndExpectError(t, http.MethodPut, membersOnly, withCharge(newOrgMember()),
 		organizationMembersURL(managed.String()))
 	c.Assert(apiErr.Code, qt.Equals, errors.ErrAPIKeyNotAllowed.Code)

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	stderrors "errors"
 	"fmt"
 	"time"
@@ -17,6 +18,8 @@ import (
 type censusPropagation struct {
 	JobIDs []string
 	Errors []string
+	// failed is the first census read, write, pricing read or enqueue failure: a retry may clear it, unlike Errors
+	failed error
 }
 
 // propagateMembersToCensuses adds members to every given census and raises the maxCensusSize of the
@@ -56,6 +59,7 @@ func (a *API) propagateMembersToCensuses(
 		if err != nil {
 			log.Warnw("could not add members to census", "census", censusID, "error", err)
 			out.Errors = append(out.Errors, fmt.Sprintf("census %s: %v", censusID, err))
+			out.failed = cmp.Or(out.failed, err)
 			continue
 		}
 		out.Errors = append(out.Errors, memberErrs...)
@@ -68,12 +72,14 @@ func (a *API) propagateMembersToCensuses(
 		if err != nil {
 			log.Warnw("could not reload census after adding members", "census", censusID, "error", err)
 			out.Errors = append(out.Errors, fmt.Sprintf("census %s: %v", censusID, err))
+			out.failed = cmp.Or(out.failed, err)
 			continue
 		}
 		questions, err := a.db.OngoingQuestionsByCensuses([]string{censusID})
 		if err != nil {
 			log.Warnw("could not resolve the questions of a census", "census", censusID, "error", err)
 			out.Errors = append(out.Errors, fmt.Sprintf("census %s: %v", censusID, err))
+			out.failed = cmp.Or(out.failed, err)
 			continue
 		}
 		// a census grown past what its process paid for is not put on chain, which the preflight
@@ -100,6 +106,10 @@ func (a *API) propagateMembersToCensuses(
 				log.Warnw("census resize refused: process not paid for the size",
 					"question", questions[i].ID.Hex(), "process", pid.Hex(), "error", refusal)
 				out.Errors = append(out.Errors, fmt.Sprintf("question %s: %v", questions[i].ID.Hex(), refusal))
+				// an API error below 500 is a refusal; anything else is a read a retry may clear
+				if !growthOpRefused(refusal) {
+					out.failed = cmp.Or(out.failed, refusal)
+				}
 				continue
 			}
 			targets = append(targets, censusSizeTarget{
@@ -113,6 +123,7 @@ func (a *API) propagateMembersToCensuses(
 		log.Warnw("could not enqueue the census resize after adding members",
 			"org", orgAddress, "questions", len(targets), "error", err)
 		out.Errors = append(out.Errors, err.Error())
+		out.failed = cmp.Or(out.failed, err)
 		return out
 	}
 	if jobID != "" {

@@ -534,6 +534,17 @@ definitions:
       returnURL:
         type: string
     type: object
+  apicommon.GrowthPayment:
+    properties:
+      amountCents:
+        type: integer
+      clientSecret:
+        type: string
+      currency:
+        type: string
+      sessionId:
+        type: string
+    type: object
   apicommon.IntegratorInfoResponse:
     properties:
       canCreateManagedOrg:
@@ -1571,6 +1582,10 @@ definitions:
         items:
           type: string
         type: array
+      operationId:
+        type: string
+      payment:
+        $ref: '#/definitions/apicommon.GrowthPayment'
     type: object
   apicommon.UpdateOrganizationMemberGroupsRequest:
     properties:
@@ -1614,6 +1629,10 @@ definitions:
         type: array
       jobId:
         type: string
+      operationId:
+        type: string
+      payment:
+        $ref: '#/definitions/apicommon.GrowthPayment'
       removed:
         description: |-
           Removed is how many census participants the DELETE actually removed — an id naming nobody
@@ -1720,6 +1739,10 @@ definitions:
       id:
         description: Member's internal unique ID
         type: string
+      operationId:
+        type: string
+      payment:
+        $ref: '#/definitions/apicommon.GrowthPayment'
     type: object
   apicommon.UserInfo:
     properties:
@@ -4109,12 +4132,20 @@ paths:
         integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
         spend cap its integrator set (data: capCents, spentCents, requiredCents).
         422 when the grown census needs a custom quote.
-        With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
-        census growth is debited from the payer's wallet instead of refused, in one step for every
-        process it reaches, and checked before anything is debited: chargedCents is what was debited
-        (0 when nothing was due). A wallet that falls short gets the 402 above.
+        With charge, the census growth is debited from the payer's wallet instead of refused, in one
+        step for every process it reaches, and checked before anything is debited: chargedCents is what
+        was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+        permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+        otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+        organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+        and operationId: once paid, the webhook debits the growth and runs the write, and GET
+        /wallet/checkout/{sessionId} reports the outcome under operation.
+        One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+        With charge, at most 10 000 of addMembers may be new to the group (400 otherwise), even if the wallet covers it.
         chargedCents covers every member sent that is not in the census yet, including one the census
         leaves out (reported in errors); the size paid for stays available.
+        A group update held for a checkout may only add members: with removeMembers, title or
+        description it is refused with 400.
         409 (40903) while a process built on a census the change grows holds its publish claim:
         nothing is written; retry once the claim is released: when its publish job ends, or up to 15
         minutes after a service restart (PublishStaleAfter), as for POST /processes/{processId}/publish.
@@ -4143,12 +4174,16 @@ paths:
           description: Census resize jobs and errors; bare OK if neither
           schema:
             $ref: '#/definitions/apicommon.UpdateOrganizationMemberGroupResponse'
+        "202":
+          description: Held for a checkout (payment)
+          schema:
+            $ref: '#/definitions/apicommon.UpdateOrganizationMemberGroupResponse'
         "400":
           description: Invalid input data, or organization/group not found
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Unauthorized
+          description: Unauthorized, or a non-admin charging a growth that is due
           schema:
             $ref: '#/definitions/errors.Error'
         "402":
@@ -4161,11 +4196,13 @@ paths:
                   $ref: '#/definitions/apicommon.ProcessCensusGrowthQuote'
               type: object
         "403":
-          description: Auto-generated group membership cannot be modified
+          description: Auto-generated group, or an API key without voting:write for
+            a due growth
           schema:
             $ref: '#/definitions/errors.Error'
         "409":
-          description: A process on the census is being published (40903)
+          description: Census process being published (40903), or a newer charge replaced
+            it (40901)
           schema:
             $ref: '#/definitions/errors.Error'
         "422":
@@ -4468,10 +4505,17 @@ paths:
         integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
         spend cap its integrator set (data: capCents, spentCents, requiredCents).
         422 when the grown census needs a custom quote.
-        With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
-        census growth is debited from the payer's wallet instead of refused, in one step for every
-        process it reaches, and checked before anything is debited: chargedCents is what was debited
-        (0 when nothing was due). A wallet that falls short gets the 402 above.
+        With charge, the census growth is debited from the payer's wallet instead of refused, in one
+        step for every process it reaches, and checked before anything is debited: chargedCents is what
+        was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+        permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+        otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+        organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+        and operationId: once paid, the webhook debits the growth and runs the write, and GET
+        /wallet/checkout/{sessionId} reports the outcome under operation.
+        One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+        On a 202, id is the one the member will get: no member has it until the operation runs, and it is
+        guaranteed to exist once operation.status reads applied.
         chargedCents covers every member sent that is not in the census yet, including one the census
         leaves out (reported in errors); the size paid for stays available.
         409 (40903) while a process built on a census the change grows holds its publish claim:
@@ -4505,12 +4549,16 @@ paths:
           description: Member id, plus any census resize jobs and errors
           schema:
             $ref: '#/definitions/apicommon.UpsertOrgMemberResponse'
+        "202":
+          description: Held for a checkout (payment)
+          schema:
+            $ref: '#/definitions/apicommon.UpsertOrgMemberResponse'
         "400":
           description: Invalid input data
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Unauthorized
+          description: Unauthorized, or a non-admin charging a growth that is due
           schema:
             $ref: '#/definitions/errors.Error'
         "402":
@@ -4523,11 +4571,12 @@ paths:
                   $ref: '#/definitions/apicommon.ProcessCensusGrowthQuote'
               type: object
         "403":
-          description: API key without voting:write sending charge
+          description: API key without voting:write charging a growth that is due
           schema:
             $ref: '#/definitions/errors.Error'
         "409":
-          description: A process on the census is being published (40903)
+          description: Census process being published (40903), or a newer charge replaced
+            it (40901)
           schema:
             $ref: '#/definitions/errors.Error'
         "422":
@@ -6132,10 +6181,17 @@ paths:
         integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
         spend cap its integrator set (data: capCents, spentCents, requiredCents).
         422 when the grown census needs a custom quote.
-        With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
-        census growth is debited from the payer's wallet instead of refused, in one step for every
-        process it reaches, and checked before anything is debited: chargedCents is what was debited
-        (0 when nothing was due). A wallet that falls short gets the 402 above.
+        With charge, the census growth is debited from the payer's wallet instead of refused, in one
+        step for every process it reaches, and checked before anything is debited: chargedCents is what
+        was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+        permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+        otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+        organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+        and operationId: once paid, the webhook debits the growth and runs the write, and GET
+        /wallet/checkout/{sessionId} reports the outcome under operation.
+        One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+        With charge, memberIds holds at most 10 000 ids, each a member of the organization (400
+        otherwise, nothing written), even when the wallet covers it.
         chargedCents covers every member sent that is not in the census yet, including one the census
         leaves out (reported in errors); the size paid for stays available.
       parameters:
@@ -6158,7 +6214,7 @@ paths:
           schema:
             $ref: '#/definitions/apicommon.UpdateProcessCensusResponse'
         "202":
-          description: Members added; maxCensusSize update enqueued
+          description: Resize enqueued, or held for a checkout (payment)
           schema:
             $ref: '#/definitions/apicommon.UpdateProcessCensusResponse'
         "400":
@@ -6166,7 +6222,7 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Unauthorized
+          description: Unauthorized, or a non-admin charging a growth that is due
           schema:
             $ref: '#/definitions/errors.Error'
         "402":
@@ -6179,7 +6235,7 @@ paths:
                   $ref: '#/definitions/apicommon.ProcessCensusGrowthQuote'
               type: object
         "403":
-          description: API key without voting:write sending charge
+          description: API key without voting:write charging a growth that is due
           schema:
             $ref: '#/definitions/errors.Error'
         "404":
@@ -6187,7 +6243,7 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "409":
-          description: Process is not published
+          description: Process is not published, or a newer charge replaced it (40901)
           schema:
             $ref: '#/definitions/errors.Error'
         "422":

@@ -46,6 +46,8 @@ func installStripeWebhookService(t *testing.T) {
 	service := newStripeService(t)
 	service.OnProcessTopUp = testAPI.applyProcessTopUp
 	service.OnProcessCheckoutDropped = testAPI.dropProcessCheckout
+	service.OnGrowthTopUp = testAPI.applyGrowthOp
+	service.OnGrowthCheckoutDropped = testAPI.dropGrowthOp
 	previous := testAPI.stripeHandlers
 	testAPI.stripeHandlers = NewStripeHandlers(service)
 	t.Cleanup(func() { testAPI.stripeHandlers = previous })

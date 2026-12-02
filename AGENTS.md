@@ -182,6 +182,12 @@ Component packages (each is a focused service composed in `main.go`):
   refund or dispute them (subscription, invoice and product events are acknowledged and ignored).
   `stripe/topup/` issues a manual top-up as a Stripe invoice (validation, customer resolution and
   evidence, the 7-day duplicate guard, the invoice); `cmd/topup` and the staff dashboard both run it.
+  A member/group/process-census write sent with `charge` bills its growth under `censusGrowthLocks` and
+  debits the wallet in the request; a short wallet stores a `censusGrowthOps` op (prepared member, no
+  plaintext) and opens a top-up whose `growth_op_id` webhook applies it as the requester
+  (`api/census_growth_charge.go`, `api/census_growth_ops.go`, `db/census_growth_ops.go`). An API key or
+  a managed organization never gets that checkout (402). Charge needs an admin (plus `voting:write` for a
+  key) only when a growth is due, by design: don't report that as a hole or make it unconditional.
 - **`objectstorage/`** — S3-like object storage (images) backed by Mongo, with upload/download handlers.
 - **`errors/`** — typed API `Error` (code + HTTP status + optional data), JSON-serializable; handlers
   return these. Predefined errors in `errors_definition.go`.

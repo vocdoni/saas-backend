@@ -11,11 +11,18 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
+	"github.com/vocdoni/saas-backend/stripe"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.vocdoni.io/dvote/log"
 )
 
 // errGrowthWalletShort is debitGrowthBill's answer when the payer's wallet does not cover the
 // whole bill: nothing was debited.
 var errGrowthWalletShort = fmt.Errorf("the wallet does not cover the census growth")
+
+// errGrowthCheckout is payGrowth's answer when the wallet falls short and the rest can be paid by
+// card: the caller stores the write as an op and opens its checkout (openGrowthCheckout).
+var errGrowthCheckout = fmt.Errorf("the census growth waits on a top-up checkout")
 
 // growthChargeAuth refuses a charge the caller may not make: only an admin of org spends its
 // wallet (401), and an API key needs the voting:write scope on top of the write's own (403).
@@ -29,16 +36,27 @@ func growthChargeAuth(r *http.Request, user *db.User, org common.Address) error 
 	return nil
 }
 
-// payGrowth pays bill, the growth of a write sent with charge, before that write: nothing for an
-// empty bill, otherwise every line from the payer's wallet at once (debitGrowthBill). The caller
-// holds censusGrowthLocks and authorized the charge (growthChargeAuth). A wallet that falls short
-// refuses with the 402 the write answers without charge. It returns what it debited.
+// validateOrgMembers refuses ids that are not members of org with 400.
+func (a *API) validateOrgMembers(org common.Address, ids []string) error {
+	err := a.db.ValidateOrgMembers(org, ids)
+	if errors.Is(err, db.ErrInvalidData) {
+		return errors.ErrInvalidData.WithErr(err)
+	}
+	return err
+}
+
+// payGrowth debits bill before the write sent with charge and returns what it debited. A short
+// wallet is errGrowthCheckout for a user session of a self-paying organization, the uncharged 402
+// otherwise. The caller holds censusGrowthLocks and, when bill has lines, passed growthChargeAuth.
 func (a *API) payGrowth(ctx context.Context, bill growthBill) (pricing.Cents, error) {
 	if len(bill.Lines) == 0 {
 		return 0, nil
 	}
 	debited, err := a.debitGrowthBill(ctx, bill)
 	if errors.Is(err, errGrowthWalletShort) {
+		if _, isKey := apicommon.APIKeyFromContext(ctx); !isKey && bill.Lines[0].org.ManagedBy == (common.Address{}) {
+			return 0, errGrowthCheckout
+		}
 		return 0, a.growthBillError(bill)
 	}
 	var total pricing.Cents
@@ -104,4 +122,105 @@ func (a *API) createMemberWithGrowth(
 		return censusPropagation{}, err
 	}
 	return a.propagateMembersToCensuses(org.Address, autoCensuses, []string{member.ID.Hex()}), nil
+}
+
+// growthCheckout is a write sent with charge whose bill the wallet does not cover: op holds the
+// write, prepared and validated, and gets the bill when stored. growthLock, the caller's
+// censusGrowthLocks hold, is released once op is stored, before Stripe is called.
+type growthCheckout struct {
+	user       *db.User
+	org        *db.Organization
+	charge     *apicommon.GrowthChargeRequest
+	bill       growthBill
+	op         *db.CensusGrowthOp
+	growthLock *orgTxLock
+}
+
+// openGrowthCheckout stores c's op and opens the top-up that pays for it, the bill less the balance
+// (at least the minimum charge), then drops the user's earlier pending op of the same kind. Nothing
+// is written: the webhook runs the op once paid (applyGrowthOp).
+func (a *API) openGrowthCheckout(c growthCheckout) (*apicommon.GrowthChargeResponse, error) {
+	if a.paymentGW == nil {
+		return nil, errors.ErrStripeError.Withf("stripe service not available")
+	}
+	wallet, err := a.db.Wallet(c.org.Address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the wallet: %w", err)
+	}
+	c.op.OrgAddress, c.op.RequestedBy, c.op.DueCents = c.org.Address, c.user.Email, c.bill.TotalDueCents
+	for _, line := range c.bill.Lines {
+		c.op.Bill = append(c.op.Bill, db.GrowthOpCharge{
+			ProcessID: line.ProcessID, FromCents: line.FromCents, TargetCents: line.TargetCents, DueCents: line.DueCents,
+		})
+	}
+	if err := a.db.InsertCensusGrowthOp(c.op); err != nil {
+		return nil, err
+	}
+	c.growthLock.Unlock() // the op holds its bill, and applyGrowthOp re-bills under its own hold
+	amount := max(c.bill.TotalDueCents-wallet.BalanceCents, pricing.MinimumChargeCents)
+	session, err := a.openWalletTopUp(walletTopUp{
+		wallet:      *c.org,
+		user:        c.user,
+		amountCents: amount,
+		description: "wallet top-up for a census growth",
+		metadata:    map[string]string{stripe.MetadataKeyGrowthOpID: c.op.ID.Hex()},
+		returnURL:   c.charge.ReturnURL,
+		locale:      c.charge.Locale,
+	})
+	if err != nil {
+		a.discardGrowthOp(c.op.ID, "")
+		return nil, errors.ErrStripeError.Withf("cannot create census growth top-up checkout").WithErr(err)
+	}
+	bound, err := a.db.SetCensusGrowthOpSession(c.op.ID, session.ID)
+	if err != nil {
+		a.discardGrowthOp(c.op.ID, session.ID)
+		return nil, fmt.Errorf("failed to bind census growth op %s to its checkout: %w", c.op.ID.Hex(), err)
+	}
+	if !bound {
+		// a newer request of the same kind dropped the op while its checkout was opening
+		a.discardGrowthOp(c.op.ID, session.ID)
+		return nil, errors.ErrDuplicateConflict.Withf("a newer request of the same kind replaced this one; nothing was written")
+	}
+	a.dropReplacedGrowthOps(c)
+	log.Infow("census growth top-up checkout opened", "organization", c.org.Address.Hex(), "operationId", c.op.ID.Hex(),
+		"kind", c.op.Kind, "dueCents", c.bill.TotalDueCents, "chargedCents", amount, "sessionId", session.ID)
+	return &apicommon.GrowthChargeResponse{
+		Payment: &apicommon.GrowthPayment{
+			SessionID: session.ID, ClientSecret: session.ClientSecret, AmountCents: amount, Currency: "eur",
+		},
+		OperationID: c.op.ID.Hex(),
+	}, nil
+}
+
+// dropReplacedGrowthOps drops the user's earlier pending ops of c's kind and expires their checkouts,
+// only once c's own is bound, so a failed open keeps the previous checkout payable.
+func (a *API) dropReplacedGrowthOps(c growthCheckout) {
+	dropped, err := a.db.DropPendingCensusGrowthOps(db.DropPendingParams{
+		Org: c.org.Address, RequestedBy: c.user.Email, Kind: c.op.Kind, Except: c.op.ID,
+	})
+	if err != nil {
+		log.Warnw("cannot drop replaced census growth ops", "operationId", c.op.ID.Hex(), "error", err)
+		return
+	}
+	for _, old := range dropped {
+		// paid anyway, its webhook finds the op dropped and keeps the credit
+		if old.SessionID != "" {
+			if err := a.paymentGW.ExpirePaymentSession(old.SessionID); err != nil {
+				log.Warnw("cannot expire a replaced census growth checkout", "sessionId", old.SessionID, "error", err)
+			}
+		}
+	}
+}
+
+// discardGrowthOp undoes an op whose checkout could not be opened or bound: the session, if one
+// opened, is expired first, so it cannot be paid for an op that is gone.
+func (a *API) discardGrowthOp(id bson.ObjectID, sessionID string) {
+	if sessionID != "" {
+		if err := a.paymentGW.ExpirePaymentSession(sessionID); err != nil {
+			log.Warnw("cannot expire an unbound census growth checkout", "sessionId", sessionID, "error", err)
+		}
+	}
+	if err := a.db.DeleteCensusGrowthOp(id); err != nil {
+		log.Warnw("cannot delete an unbound census growth op", "operationId", id.Hex(), "error", err)
+	}
 }

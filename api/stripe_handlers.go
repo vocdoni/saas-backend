@@ -161,6 +161,8 @@ func (a *API) InitializeStripeService() error {
 	a.paymentGW = service
 	service.OnProcessTopUp = a.applyProcessTopUp
 	service.OnProcessCheckoutDropped = a.dropProcessCheckout
+	service.OnGrowthTopUp = a.applyGrowthOp
+	service.OnGrowthCheckoutDropped = a.dropGrowthOp
 
 	log.Infof("Stripe service initialized successfully")
 	return nil

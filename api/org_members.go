@@ -408,10 +408,17 @@ func (a *API) addOrganizationMembersHandler(w http.ResponseWriter, r *http.Reque
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
-//	@Description	With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
-//	@Description	census growth is debited from the payer's wallet instead of refused, in one step for every
-//	@Description	process it reaches, and checked before anything is debited: chargedCents is what was debited
-//	@Description	(0 when nothing was due). A wallet that falls short gets the 402 above.
+//	@Description	With charge, the census growth is debited from the payer's wallet instead of refused, in one
+//	@Description	step for every process it reaches, and checked before anything is debited: chargedCents is what
+//	@Description	was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+//	@Description	permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+//	@Description	otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+//	@Description	organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+//	@Description	and operationId: once paid, the webhook debits the growth and runs the write, and GET
+//	@Description	/wallet/checkout/{sessionId} reports the outcome under operation.
+//	@Description	One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+//	@Description	On a 202, id is the one the member will get: no member has it until the operation runs, and it is
+//	@Description	guaranteed to exist once operation.status reads applied.
 //	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
 //	@Description	leaves out (reported in errors); the size paid for stays available.
 //	@Description	409 (40903) while a process built on a census the change grows holds its publish claim:
@@ -433,11 +440,12 @@ func (a *API) addOrganizationMembersHandler(w http.ResponseWriter, r *http.Reque
 //	@Param			orgAddress	path		string													true	"Organization address"
 //	@Param			request		body		apicommon.UpsertOrgMemberRequest						true	"Member data to insert or update"
 //	@Success		200			{object}	apicommon.UpsertOrgMemberResponse						"Member id, plus any census resize jobs and errors"
+//	@Success		202			{object}	apicommon.UpsertOrgMemberResponse						"Held for a checkout (payment)"
 //	@Failure		400			{object}	errors.Error											"Invalid input data"
-//	@Failure		401			{object}	errors.Error											"Unauthorized"
-//	@Failure		403			{object}	errors.Error											"API key without voting:write sending charge"
+//	@Failure		401			{object}	errors.Error											"Unauthorized, or a non-admin charging a growth that is due"
+//	@Failure		403			{object}	errors.Error											"API key without voting:write charging a growth that is due"
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessCensusGrowthQuote}	"Census growth beyond the price paid"
-//	@Failure		409			{object}	errors.Error											"A process on the census is being published (40903)"
+//	@Failure		409			{object}	errors.Error											"Census process being published (40903), or a newer charge replaced it (40901)"
 //	@Failure		422			{object}	errors.Error											"Census size requires a custom quote"
 //	@Failure		500			{object}	errors.Error											"Internal server error"
 //	@Failure		503			{object}	errors.Error											"Server busy hashing or locked, retry after Retry-After (50302)"
@@ -497,9 +505,9 @@ func (a *API) upsertOrganizationMemberHandler(w http.ResponseWriter, r *http.Req
 	}
 	// the growth check and the census write it allows are one step (censusGrowthLocks). Only a
 	// creation runs that check, so an edit does not queue behind a bulk import holding the lock.
+	var growthLock *orgTxLock
 	if !isUpdate {
-		growthLock, err := a.censusGrowthLocks.lockOrBusy(r.Context(), org.Address)
-		if err != nil {
+		if growthLock, err = a.censusGrowthLocks.lockOrBusy(r.Context(), org.Address); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -520,7 +528,10 @@ func (a *API) upsertOrganizationMemberHandler(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if member.Charge != nil {
-			a.createChargedMember(w, r, chargedMember{user: user, org: org, update: update, autoCensuses: autoCensuses})
+			a.createChargedMember(w, r, chargedMember{
+				user: user, org: org, update: update, charge: member.Charge, autoCensuses: autoCensuses,
+				growthLock: growthLock,
+			})
 			return
 		}
 		if err := a.preflightCensusGrowth(org, autoCensuses, 1); err != nil {
@@ -583,12 +594,14 @@ type chargedMember struct {
 	user         *db.User
 	org          *db.Organization
 	update       *db.OrgMemberUpdate
+	charge       *apicommon.GrowthChargeRequest
 	autoCensuses []string
+	growthLock   *orgTxLock
 }
 
 // createChargedMember creates c's member and pays the growth of the censuses it joins
 // (payGrowth). Everything that can refuse the creation runs before the payment: the member is
-// prepared (validated and hashed) first, and written as prepared.
+// prepared (validated and hashed) first, and written as prepared, or stored so when a checkout opens.
 func (a *API) createChargedMember(w http.ResponseWriter, r *http.Request, c chargedMember) {
 	// a new member is in no census yet, so a count of one is exact
 	bill, err := a.censusGrowthBill(growthScope{org: c.org, censusIDs: c.autoCensuses, count: 1})
@@ -634,6 +647,20 @@ func (a *API) createChargedMember(w http.ResponseWriter, r *http.Request, c char
 		}
 	}
 	charged, err := a.payGrowth(r.Context(), bill)
+	if errors.Is(err, errGrowthCheckout) {
+		payment, err := a.openGrowthCheckout(growthCheckout{
+			user: c.user, org: c.org, charge: c.charge, bill: bill, growthLock: c.growthLock,
+			op: &db.CensusGrowthOp{Kind: db.GrowthOpMemberCreate, Member: member},
+		})
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		// the id the member gets once the checkout is paid
+		apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted,
+			apicommon.UpsertOrgMemberResponse{GrowthChargeResponse: *payment, ID: member.ID.Hex()})
+		return
+	}
 	if err != nil {
 		writeAPIError(w, err)
 		return

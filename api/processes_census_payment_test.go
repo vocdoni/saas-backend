@@ -1088,6 +1088,7 @@ func TestPropagationDoesNotResizePastThePrice(t *testing.T) {
 	out := testAPI.propagateMembersToCensuses(orgAddress, []string{vp.CensusID.Hex()}, grown)
 	c.Assert(out.JobIDs, qt.HasLen, 0)
 	c.Assert(out.Errors, qt.HasLen, 1)
+	c.Assert(out.failed, qt.IsNil) // a 402 refusal is reported, never retried
 	c.Assert(out.Errors[0], qt.Contains, vp.QuestionIDs[0].Hex())
 	c.Assert(out.Errors[0], qt.Contains, "cannot grow beyond the size it was paid for")
 
