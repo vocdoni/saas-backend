@@ -810,3 +810,18 @@ func TestSupersededNoDrain(t *testing.T) {
 	_, err = ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("n", 1), Sign: signAs("n")})
 	c.Assert(err, qt.IsNil)
 }
+
+// TestStatusJobOutcomeCountsAttempted: a failed status job counts only the questions it tried to
+// change, not the no-op ones.
+func TestStatusJobOutcomeCountsAttempted(t *testing.T) {
+	c := qt.New(t)
+	ledger, _ := newTestLedger(t)
+	job := &db.Job{Type: db.JobTypeSetProcessStatus, Result: &db.JobResult{Questions: []db.QuestionJobResult{
+		{QuestionID: "a", Status: db.JobStatusCompleted, NoOp: true},
+		{QuestionID: "b", Status: db.JobStatusFailed, Error: "expired"},
+		{QuestionID: "c", Status: db.JobStatusCompleted},
+	}}}
+	status, msg := ledger.jobOutcome(job, nil)
+	c.Assert(status, qt.Equals, db.JobStatusFailed)
+	c.Assert(msg, qt.Equals, "1 of 2 questions failed to change status")
+}

@@ -571,7 +571,7 @@ func (l *Ledger) jobOutcome(job *db.Job, recs []db.OrgTx) (db.JobStatus, string)
 	switch job.Type {
 	case db.JobTypeSetProcessStatus:
 		if len(failures) > 0 {
-			return db.JobStatusFailed, fmt.Sprintf("%d of %d questions failed to change status", len(failures), len(entries))
+			return db.JobStatusFailed, fmt.Sprintf("%d of %d questions failed to change status", len(failures), attempted)
 		}
 	case db.JobTypeSetProcessEndDate:
 		if err := EndDateOutcome(entries); err != nil {
