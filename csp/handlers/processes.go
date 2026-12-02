@@ -438,8 +438,8 @@ type signContext struct {
 	process  *db.VotingProcess
 	memberID string
 	weight   internal.HexBytes
-	// anonymous is the census mode: true for a blind (OFF_CHAIN_CA_V2) census, which is served by
-	// the two-round blind-point/blind-sign endpoints instead of the plain ECDSA sign endpoints.
+	// anonymous is the census mode: true for a blind census (OFF_CHAIN_CA_V3_BLIND, or
+	// OFF_CHAIN_CA_V2 on legacy questions), served by the two-round blind-point/blind-sign endpoints.
 	anonymous bool
 }
 
@@ -784,11 +784,12 @@ type blindBallotAuth struct {
 //
 //	@Summary		Issue blind points for a blind (anonymous) voting process (round 1)
 //	@Description	Round 1 of the two-round blind CSP signing flow, for a process whose census is
-//	@Description	anonymous (OFF_CHAIN_CA_V2). For each requested on-chain election id the CSP returns a
-//	@Description	fresh blind point R (tokenR) the client uses to blind its CA bundle before calling
-//	@Description	blind-sign, plus the CSP-authorized weight the client must carry in that bundle. The
-//	@Description	batch is authorized as a unit (each election must belong to the process and the member
-//	@Description	be eligible, else 401); per-election issuance failures are reported inline with a code.
+//	@Description	anonymous (OFF_CHAIN_CA_V3_BLIND, or OFF_CHAIN_CA_V2 on legacy questions). For each
+//	@Description	requested on-chain election id the CSP returns a fresh blind point R (tokenR) the client
+//	@Description	uses to blind its CA bundle before calling blind-sign, plus the CSP-authorized weight the
+//	@Description	client must carry in that bundle. The batch is authorized as a unit (each election must
+//	@Description	belong to the process and the member be eligible, else 401); per-election issuance
+//	@Description	failures are reported inline with a code.
 //	@Description	Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
 //	@Description	non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
 //	@Description	temporarily unavailable") while the service has anonymous voting off.
