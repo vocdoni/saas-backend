@@ -215,11 +215,12 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 			switch {
 			case cause != nil && rec.Nonce > cause.Nonce:
 				rec.DeadReason = db.OrgTxGap
-			case cause == nil && i < len(recs)-1:
+			case cause == nil && i < len(recs)-1 && reason != db.OrgTxSuperseded:
 				// the live records above can never mine past this nonce
 				rec.DrainCause = true
 			default:
-				// the cause, or a record with nothing live above it, keeps its own reason
+				// the cause, a record with nothing live above it, or a superseded one (its nonce was
+				// consumed, so those above can still mine) keeps its own reason
 			}
 		default:
 			continue

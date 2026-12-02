@@ -805,3 +805,23 @@ func TestStallNeverResendsUnsent(t *testing.T) {
 	c.Assert(chain.sentTxs(), qt.HasLen, 0)
 	c.Assert(stored(c, live[0]).State, qt.Equals, db.OrgTxLive)
 }
+
+// TestSupersededNoDrain: a record superseded under live ones does not drain its organization: its
+// nonce was consumed, so the records above it can still mine.
+func TestSupersededNoDrain(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	low, high := liveRec(db.OrgTxStatus, "low", 3, 0), liveRec(db.OrgTxStatus, "high", 4, 0)
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{low, high}), qt.IsNil)
+	chain.nonce = 4
+	ledger.tick()
+	ledger.tick() // not found twice running
+	c.Assert(stored(c, low).DeadReason, qt.Equals, db.OrgTxSuperseded)
+	c.Assert(stored(c, low).DrainCause, qt.IsFalse)
+	c.Assert(stored(c, high).State, qt.Equals, db.OrgTxLive)
+	draining, err := testDB.OrgTxDraining(testOrg)
+	c.Assert(err, qt.IsNil)
+	c.Assert(draining, qt.IsFalse)
+	_, err = ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("n", 1), Sign: signAs("n")})
+	c.Assert(err, qt.IsNil)
+}
