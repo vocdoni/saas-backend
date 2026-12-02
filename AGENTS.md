@@ -160,7 +160,7 @@ Component packages (each is a focused service composed in `main.go`):
   Docker for Mongo, with a fake chain.
 - **`statussync/`** — enqueue-driven worker reconciling a published question's stored on-chain status
   with the Vochain (no timer sweep). Fed by two triggers: a status change via the API (confirm the tx
-  landed) and a read of a process/question (catch direct on-chain changes). Wired in
+  landed; a dead status tx reconciles instead) and a read of a process/question (catch direct on-chain changes). Wired in
   `cmd/service/main.go` into `api.Config.StatusSyncer` (a nil enqueuer — as in tests — makes enqueues
   no-ops). The managed-org delete guard deliberately reads the chain *synchronously* rather than
   trusting the stored status.

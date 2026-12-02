@@ -687,3 +687,31 @@ func TestStallResendRefused(t *testing.T) {
 	c.Assert(r.DeadDetail, qt.Equals, "refused")
 	c.Assert(job(c, "r").Result.Questions[0].Error, qt.Equals, "rejected by the chain: refused")
 }
+
+// TestHandleReconcilesDeadStatus: a dead status record asks for a reconcile of its question; a
+// mined one confirms instead.
+func TestHandleReconcilesDeadStatus(t *testing.T) {
+	c := qt.New(t)
+	ledger, _ := newTestLedger(t)
+	var got []string
+	ledger.cfg.Reconcile = func(up internal.HexBytes, known string) { got = append(got, up.String()+":"+known) }
+	confirmed := 0
+	ledger.cfg.Confirm = func(internal.HexBytes, string) { confirmed++ }
+
+	q := &db.VotingProcessQuestion{ProcessID: bson.NewObjectID(), Status: db.QuestionStatusReady, UpstreamID: internal.HexBytes{7}}
+	_, err := testDB.SetQuestion(q)
+	c.Assert(err, qt.IsNil)
+	dead, mined := liveRec(db.OrgTxStatus, "dead", 0, 0), liveRec(db.OrgTxStatus, "mined", 1, 0)
+	dead.QuestionID, mined.QuestionID = q.ID, q.ID
+	dead.State, dead.DeadReason = db.OrgTxDead, db.OrgTxExpired
+	mined.State = db.OrgTxMined
+	pendingJob(c, "dead", db.JobTypeSetProcessStatus, dead)
+	pendingJob(c, "mined", db.JobTypeSetProcessStatus, mined)
+
+	c.Assert(ledger.handle(mined), qt.IsNil)
+	c.Assert(got, qt.HasLen, 0)
+	c.Assert(confirmed, qt.Equals, 1)
+	c.Assert(ledger.handle(dead), qt.IsNil)
+	c.Assert(got, qt.DeepEquals, []string{internal.HexBytes{7}.String() + ":PAUSED"}) // the mined record set it
+	c.Assert(confirmed, qt.Equals, 1)
+}

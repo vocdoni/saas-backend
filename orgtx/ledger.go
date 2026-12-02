@@ -61,6 +61,9 @@ type Config struct {
 	Lock func(ctx context.Context, org common.Address) (unlock func(), err error)
 	// Confirm, when set, asks the status syncer to confirm a question's status once its tx mined.
 	Confirm func(upstreamID internal.HexBytes, status string)
+	// Reconcile, when set, asks the status syncer to compare a question's stored status with the chain
+	// once its status tx died; known is the stored status, which guards the syncer's write.
+	Reconcile func(upstreamID internal.HexBytes, known string)
 	// ResendCensus, when set, prepares again and submits (Attempt 2) a census resize that died
 	// behind a gap; without it such a resize fails its entry.
 	ResendCensus func(rec db.OrgTx) error

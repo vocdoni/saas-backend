@@ -445,6 +445,9 @@ func (l *Ledger) handle(rec db.OrgTx) error {
 	}
 	entry := db.QuestionJobResult{QuestionID: rec.QuestionID.Hex(), Status: db.JobStatusCompleted}
 	if rec.State == db.OrgTxDead {
+		if rec.Kind == db.OrgTxStatus {
+			l.reconcile(rec.QuestionID)
+		}
 		entry.Status, entry.Error = db.JobStatusFailed, deadReasonMessages[rec.DeadReason]
 		if rec.DeadReason == db.OrgTxRejected && rec.DeadDetail != "" {
 			entry.Error += ": " + rec.DeadDetail
@@ -465,6 +468,17 @@ func (l *Ledger) handle(rec db.OrgTx) error {
 		}
 	}
 	return l.cfg.DB.SetJobQuestionEntry(rec.JobID, entry)
+}
+
+// reconcile asks the status syncer to compare a question's stored status with the chain: a dead
+// status tx may still have mined (expiry margin) or the chain may differ. Best effort.
+func (l *Ledger) reconcile(questionID bson.ObjectID) {
+	if l.cfg.Reconcile == nil {
+		return
+	}
+	if q, err := l.cfg.DB.Question(questionID); err == nil && len(q.UpstreamID) > 0 {
+		l.cfg.Reconcile(q.UpstreamID, q.Status)
+	}
 }
 
 // FinishJob writes a ledger job's outcome (completed unless an entry failed; an end date job stores

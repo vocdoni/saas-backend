@@ -273,6 +273,7 @@ func (a *API) startLedger() {
 			return l.Unlock, nil
 		},
 		Confirm:      a.enqueueConfirm,
+		Reconcile:    a.enqueueReconcile, // unthrottled: a dead tx is rare and must converge now
 		ResendCensus: a.resendCensusResize,
 		Paused:       func() bool { return a.maintenance.Active(time.Now()) },
 		Hold:         a.heldTxJobs.hold,
