@@ -1066,6 +1066,58 @@ const (
 	GrowthOpDropped  GrowthOpStatus = "dropped"
 )
 
+// GrowthOpKind is the census write a CensusGrowthOp runs once its checkout is paid.
+type GrowthOpKind string
+
+// Kinds of census growth op.
+const (
+	GrowthOpMemberCreate     GrowthOpKind = "member_create"
+	GrowthOpGroupAdd         GrowthOpKind = "group_add"
+	GrowthOpProcessCensusAdd GrowthOpKind = "process_census_add"
+)
+
+// GrowthOpCharge is one process a growth op pays for: from what it paid to what the grown census
+// costs.
+type GrowthOpCharge struct {
+	ProcessID   bson.ObjectID `json:"processId" bson:"processId"`
+	FromCents   pricing.Cents `json:"fromCents" bson:"fromCents"`
+	TargetCents pricing.Cents `json:"targetCents" bson:"targetCents"`
+	DueCents    pricing.Cents `json:"dueCents" bson:"dueCents"`
+}
+
+// GrowthOpResult is what applying a growth op did: the write's outcome, and the debits it made.
+type GrowthOpResult struct {
+	MemberID     string           `json:"memberId,omitempty" bson:"memberId,omitempty"`
+	Added        int              `json:"added,omitempty" bson:"added,omitempty"`
+	CensusJobIDs []string         `json:"censusJobIds,omitempty" bson:"censusJobIds,omitempty"`
+	Errors       []string         `json:"errors,omitempty" bson:"errors,omitempty"`
+	Debited      []GrowthOpCharge `json:"debited,omitempty" bson:"debited,omitempty"`
+}
+
+// CensusGrowthOp is a census write whose growth a card top-up pays for, stored until the webhook
+// runs it as RequestedBy. Member is prepared (hashed, ID assigned), never in plaintext.
+type CensusGrowthOp struct {
+	ID          bson.ObjectID    `bson:"_id"`
+	SessionID   string           `bson:"sessionId,omitempty"`
+	OrgAddress  common.Address   `bson:"orgAddress"`
+	RequestedBy string           `bson:"requestedBy"`
+	Kind        GrowthOpKind     `bson:"kind"`
+	Member      *OrgMember       `bson:"member,omitempty"`
+	GroupID     string           `bson:"groupId,omitempty"`
+	ProcessID   bson.ObjectID    `bson:"processId,omitempty"`
+	MemberIDs   []string         `bson:"memberIds,omitempty"`
+	Bill        []GrowthOpCharge `bson:"bill"`
+	// DueCents is the total agreed: applying never debits more
+	DueCents  pricing.Cents   `bson:"dueCents"`
+	Status    GrowthOpStatus  `bson:"status"`
+	ClaimedAt time.Time       `bson:"claimedAt,omitempty"`
+	Refusal   *TopUpRefusal   `bson:"refusal,omitempty"`
+	LastError string          `bson:"lastError,omitempty"`
+	Result    *GrowthOpResult `bson:"result,omitempty"`
+	ExpiresAt time.Time       `bson:"expiresAt"`
+	CreatedAt time.Time       `bson:"createdAt"`
+}
+
 // TopUpFollowUp is the outcome of the headroom debit a topup paid for. Pending means the last
 // delivery failed with LastError and Stripe redelivers; applied and refused are final.
 type TopUpFollowUp struct {

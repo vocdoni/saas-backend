@@ -37,6 +37,7 @@ func (ms *MongoStorage) collectionsMap() map[string]**mongo.Collection {
 		"cspCounters":         &ms.cspCounters,
 		"certAuthAssertions":  &ms.certAuthAssertions,
 		"certGatewayRequests": &ms.certGatewayRequests,
+		"censusGrowthOps":     &ms.censusGrowthOps,
 		"jobs":                &ms.jobs,
 		"orgTxs":              &ms.orgTxs,
 		"apiKeys":             &ms.apiKeys,

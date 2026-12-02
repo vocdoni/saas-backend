@@ -611,6 +611,9 @@ func (a *API) deleteManagedOrganizationHandler(w http.ResponseWriter, r *http.Re
 	if _, _, err := a.db.DeleteAllOrgMembers(managedAddr); err != nil {
 		log.Warnw("could not delete org members", "org", managedAddr.Hex(), "error", err)
 	}
+	if err := a.db.DeleteCensusGrowthOpsOfOrg(managedAddr); err != nil {
+		log.Warnw("could not delete census growth ops", "org", managedAddr.Hex(), "error", err)
+	}
 	if _, err := a.db.DeleteJobsByOrg(managedAddr); err != nil {
 		log.Warnw("could not delete jobs", "org", managedAddr.Hex(), "error", err)
 	}
