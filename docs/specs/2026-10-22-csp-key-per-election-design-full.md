@@ -4,13 +4,14 @@ Status: approved 2026-10-22 (controller, owner-authorized autonomous mode)   Cla
 Epic: vocdoni/saas-backend#769 (label `epic-csp-key-per-election`)
 Short version for review: [2026-10-22-csp-key-per-election-design.md](2026-10-22-csp-key-per-election-design.md)
 Owner decisions (2026-10-22):
-- D1. The chain side is vochain-sequencer (not vocdoni-node).
-- D2. Soft transition. From the deploy of the new sequencer on, new CSP elections are created only
-  with the new scheme. Elections already open (`OFF_CHAIN_CA`, `OFF_CHAIN_CA_V2`) keep today's salted signing and
-  verification until they end: on LTS, valid elections run past the flag day (11 `OFF_CHAIN_CA`
-  elections of one organization end 2026-11-07). Removing the legacy paths is a follow-up.
-- D2b. Target: deploy to LTS on 2026-11-02 (flag day), the afternoon after that morning's LTS
-  cutover from vocdoni-node to vochain-sequencer, once the cutover is verified.
+- D1. The chain side is vocdoni-sequencer (not vocdoni-node).
+- D2. Soft transition, as expand/contract. The sequencer first accepts V3 next to the legacy
+  origins; saas-backend then publishes every new CSP election as V3; only after that does a separate
+  sequencer change reject new legacy processes. Elections already open (`OFF_CHAIN_CA`,
+  `OFF_CHAIN_CA_V2`) keep today's salted signing and verification until they end. Removing the
+  legacy paths is a follow-up (#797).
+- D2b. Sequencer and saas-backend deploy independently, so there is no flag day. The first V3
+  election is the only step that cannot be rolled back (see Compatibility and rollout).
 - D2c. No fork height. The rules apply unconditionally from the deploy of the new sequencer binary:
   vochain-sequencer is a single node that never re-executes past blocks (`--importGenesis` copies
   the state as is and continues at the next height, `recoverHeight` re-executes nothing, and the
@@ -187,11 +188,13 @@ For a vote on an `OFF_CHAIN_CA_V3_*` election, after the existing bundle address
   signature, must equal `process.CensusRoot`. Then `blind.Verify(keccak256(bundleBytes), sig, X)`
   must hold. Weight = `w`.
 
-`NewProcessTxCheck`: CSP origins must be `V3_ECDSA` or `V3_BLIND`, and the census root must be a
-valid 33-byte compressed point. New `OFF_CHAIN_CA` and `OFF_CHAIN_CA_V2` processes are rejected with
-`census origin %s retired for new processes`. `VerifyProof` keeps verifying votes on existing
-`OFF_CHAIN_CA`/`V2` processes exactly as today. A `ProofCA` carrying a `weightCertificate` is
-rejected on those legacy origins.
+`NewProcessTxCheck`: `V3_ECDSA` and `V3_BLIND` processes need a valid 33-byte compressed census
+root. `VerifyProof` keeps verifying votes on `OFF_CHAIN_CA`/`V2` processes exactly as today. A
+`ProofCA` carrying a `weightCertificate` is rejected on those legacy origins.
+
+Contract step, a separate commit and deploy made after saas-backend publishes V3: new
+`OFF_CHAIN_CA` and `OFF_CHAIN_CA_V2` processes are rejected with `census origin %s retired for new
+processes`.
 
 These rules have no activation height: they apply on every chain from the deploy of the binary
 that carries them (D2c). The REST API
@@ -289,25 +292,27 @@ and marks `OFF_CHAIN_CA_V2` as deprecated as well.
 | Legacy client → V3 election | Rejected cleanly (PIDSALTED type or missing certificate). Clients are deployed before saas-backend. |
 | New client → legacy election | Works: the CSP returns the legacy `proofType` and no certificate. |
 | New client (V3 proof) → old sequencer | Not applicable: V3 elections exist only on the new sequencer. |
-| Old saas (legacy publish) → new sequencer | Rejected cleanly at CheckTx (`census origin %s retired for new processes`); the idempotent publish retries and succeeds once the new saas-backend is deployed. |
-| New saas (V3 publish) → old sequencer | Not applicable: saas-backend is deployed after the sequencer. |
-| Old proto decoder reading ProofCA with field 4 | The unknown field is ignored; only old nodes would read it, and none runs after the flag day. |
+| Old saas (legacy publish) → expand sequencer | Accepted as today. |
+| Old saas (legacy publish) → contract sequencer | Rejected cleanly at CheckTx (`census origin %s retired for new processes`). The contract step ships only after the new saas-backend runs everywhere. |
+| New saas (V3 publish) → old sequencer | Rejected at CheckTx (unknown origin); the publish job fails and retries. saas-backend is deployed after the expand sequencer. |
+| Old proto decoder reading ProofCA with field 4 | The unknown field is ignored. |
 | Legacy question → new saas sign | Signed as today, with the legacy `proofType`. |
 
-Rollout, around the LTS flag day on 2026-11-02 (each step needs the owner's OK):
-1. Beforehand: merge and tag dvote-protobuf v1.18.0 (npm + Go), and re-pin the consumers to it.
-2. Beforehand: release vocdoni-sdk and the integrator-sdk packages, and deploy vocdoni-app with
-   them. They are backward compatible with legacy elections and the current saas-backend.
-3. Morning of 2026-11-02: the LTS cutover from vocdoni-node to vochain-sequencer (single sequencer)
-   runs and is verified. It is a separate operation and carries none of these rules.
-4. Afternoon of 2026-11-02, once the cutover is verified: deploy the vochain-sequencer release with
-   the new rules, then saas-backend, back to back. In the minutes between the two, a publish by the
-   old saas-backend is rejected cleanly at CheckTx and the idempotent publish retries it, so it
-   lands as V3 once the new saas-backend runs.
+Rollout, per environment (DEV, STG, LTS); each step needs the owner's OK:
+1. Expand clients: merge and tag dvote-protobuf v1.18.0 (npm + Go) and re-pin the consumers;
+   release vocdoni-sdk and the integrator-sdk packages, and deploy vocdoni-app and the Decidim booth
+   with them. They are backward compatible with legacy elections and the current saas-backend.
+2. Expand sequencer: deploy the sequencer that accepts V3 and still accepts new legacy processes.
+3. Switch: deploy saas-backend, which publishes every new CSP question as V3. From the first V3
+   election on, the sequencer can only roll forward.
+4. Reopen anonymous voting: remove `VOCDONI_DISABLE_BLINDCSP` (saas-backend) and
+   `DISABLE_ANONYMOUS_VOTING` (vocdoni-app) once clients that send the certificate are live.
+5. Contract sequencer: deploy the change that rejects new legacy processes.
+6. Contract legacy paths (#797): once no legacy CSP election is open, remove the salted signers
+   from saas-backend and the legacy verifiers from the sequencer.
 
-Rollback: before saas-backend is deployed, redeploy the previous sequencer. The clients are
-backward compatible and need no rollback. After V3 elections exist, only rolling forward is
-possible.
+Rollback: before step 3, redeploy the previous sequencer; the clients need no rollback. After V3
+elections exist, only rolling forward is possible. Step 5 rolls back to the step 2 binary.
 
 ## Failure modes and security
 
@@ -316,7 +321,7 @@ elections and weights, sees every public key, root and certificate, and controls
 proofs. They must not get a valid proof for an election or weight the CSP did not authorize for them.
 The CSP root secret and saas-backend are trusted.
 
-- Legacy elections still open after the flag day keep the #769 weakness until they end (accepted, D2).
+- Legacy elections still open after step 3 keep the #769 weakness until they end (accepted, D2).
   No V3 key or certificate is ever related to a legacy key, so a legacy authorization cannot be
   turned into a V3 one, or the other way round.
 - Re-targeting across elections: keys of different elections are independent hash outputs, so no

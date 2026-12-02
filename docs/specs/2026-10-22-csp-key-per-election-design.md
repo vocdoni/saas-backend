@@ -39,7 +39,7 @@ certificate = eth personal-sign by dB of
 The certificate is deterministic and public. It cannot be confused with a bundle signature,
 because the message is not a valid bundle encoding.
 
-## Chain (vochain-sequencer)
+## Chain (vocdoni-sequencer)
 
 Two new census origins, and each one accepts a single proof type:
 
@@ -51,9 +51,9 @@ Two new census origins, and each one accepts a single proof type:
 The chain never derives a key. New elections must have a valid 33-byte census root.
 
 Legacy origins (`OFF_CHAIN_CA`, `OFF_CHAIN_CA_V2`):
-- New processes are rejected.
-- Votes on already-open legacy elections keep verifying as today, until they end.
+- Votes on legacy elections keep verifying as today, until they end.
 - A certificate on a legacy origin is rejected.
+- New legacy processes are rejected only by a separate contract step, after saas-backend publishes V3.
 
 There is no fork height. vochain-sequencer is a single node and never re-executes past blocks, so
 the rules apply from the deploy of the binary.
@@ -83,19 +83,19 @@ returns. Without it they fall back to today's behaviour. vocdoni-app only bumps 
 
 ## Transition and rollout
 
-The transition is soft. Legacy elections open on the flag day keep working until they end; on LTS,
-some run to 2026-11-07. A follow-up (#797) removes the legacy signers afterwards.
+The transition is soft, as expand/contract, so the sequencer and saas-backend deploy independently.
+Legacy elections keep working until they end. Per environment, each step with the owner's OK:
 
-On 2026-11-02:
-1. **Beforehand:** tag proto 1.18.0, and release the SDKs and the app. They are backward
-   compatible with legacy elections.
-2. **Morning:** the LTS cutover from vocdoni-node to vochain-sequencer (#789).
-3. **Afternoon,** once the cutover is verified: deploy the sequencer, then saas-backend, back to
-   back. In between, a legacy publish from the old saas is rejected, and the idempotent publish
-   retries it as V3.
+1. **Expand clients:** tag proto 1.18.0, release the SDKs, the app and the Decidim booth. They are
+   backward compatible with legacy elections.
+2. **Expand sequencer:** accepts V3 and still accepts new legacy processes.
+3. **Switch saas-backend:** every new CSP question is published as V3.
+4. **Reopen anonymous voting:** remove `VOCDONI_DISABLE_BLINDCSP` and `DISABLE_ANONYMOUS_VOTING`.
+5. **Contract sequencer:** reject new legacy processes.
+6. **Contract legacy paths (#797):** once no legacy CSP election is open.
 
-Rollback: redeploy the previous sequencer before saas-backend goes out. Once V3 elections exist,
-only rolling forward is possible.
+Rollback: redeploy the previous sequencer before step 3. Once V3 elections exist, only rolling
+forward is possible.
 
 ## Security
 
@@ -114,8 +114,8 @@ only rolling forward is possible.
 
 | Pau | Here | Why |
 |---|---|---|
-| vocdoni-node | vochain-sequencer | LTS moves to the sequencer the same morning |
+| vocdoni-node | vocdoni-sequencer | LTS runs on the sequencer |
 | Fork height in `config/forks.go` | none | single node, no replay; the deploy is the switch |
-| Chain-side salting goes away | kept for open legacy elections only | soft transition; removed by #797 |
+| Chain-side salting goes away | kept for open legacy elections only | soft transition (expand/contract); removed by #797 |
 | Separate key for ECDSA | separate derived key (`dE`), same root secret | no new secret to store; a leaked root exposes all, as today |
 | Proof type must match the origin | two origins (`V3_ECDSA`, `V3_BLIND`) | the rule is per origin, and the processIDs differ |
