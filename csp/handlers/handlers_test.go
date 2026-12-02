@@ -128,8 +128,8 @@ func electionGrid(base time.Time, margin time.Duration) []struct {
 		{name: "no dates"},
 		{name: "starts at the grace", start: base.Add(startGrace - margin)},
 		{name: "not started", start: base.Add(startGrace + margin), notStarted: true},
-		{name: "ends at the grace", end: base.Add(-endGrace + margin)},
-		{name: "ended", end: base.Add(-endGrace - margin), ended: true},
+		{name: "ends at the grace", end: base.Add(-db.EndGrace + margin)},
+		{name: "ended", end: base.Add(-db.EndGrace - margin), ended: true},
 	}
 	var out []struct {
 		name   string
@@ -183,7 +183,7 @@ func TestElectionStateReason(t *testing.T) {
 	c := qt.New(t)
 	ready := &db.VotingProcessQuestion{Status: db.QuestionStatusReady}
 	c.Assert(electionStateReason(&db.VotingProcess{StartDate: now.Add(startGrace)}, ready, now), qt.Equals, VoteReason(""))
-	c.Assert(electionStateReason(&db.VotingProcess{EndDate: now.Add(-endGrace)}, ready, now), qt.Equals, VoteReasonClosed)
+	c.Assert(electionStateReason(&db.VotingProcess{EndDate: now.Add(-db.EndGrace)}, ready, now), qt.Equals, VoteReasonClosed)
 }
 
 func TestUnvotableElectionMatchesState(t *testing.T) {

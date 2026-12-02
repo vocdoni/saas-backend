@@ -818,6 +818,17 @@ func (vp *VotingProcess) PublishInProgress() bool {
 	return !vp.Publishing.IsZero() && time.Since(vp.Publishing) < PublishStaleAfter
 }
 
+// EndGrace keeps a process taking votes a little past its stored EndDate. The chain closes later
+// than it: an immediate-start election's duration is computed when its tx is built, so it ends
+// EndDate plus the time that tx took to be mined.
+const EndGrace = time.Minute
+
+// TakesVotes reports whether the process can still take votes at now: it has no end date, or now
+// is before EndDate plus EndGrace. Past that the CSP signs nothing, so its census never grows.
+func (vp *VotingProcess) TakesVotes(now time.Time) bool {
+	return vp.EndDate.IsZero() || now.Before(vp.EndDate.Add(EndGrace))
+}
+
 // ProcessAddOns are the paid per-process options of the pay-per-process pricing model.
 type ProcessAddOns struct {
 	SignedCertificate bool `json:"signedCertificate,omitempty" bson:"signedCertificate,omitempty"`

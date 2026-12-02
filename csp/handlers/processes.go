@@ -66,15 +66,11 @@ func memberEligibleForQuestion(q *db.VotingProcessQuestion, memberID string) boo
 // it has to err toward letting a real voter through.
 const startGrace = time.Minute
 
-// endGrace keeps signing open a little past the stored EndDate. The chain closes later than it:
-// an immediate-start election's duration is computed when its tx is built, so it ends EndDate plus
-// the time that tx took to be mined. A signature issued in that window can still be cast, and one
-// issued after the chain closed is only wasted: it carries no right the chain would honour.
-const endGrace = time.Minute
-
-// processEnded reports whether the process is past its end (plus endGrace), when it has one.
+// processEnded reports whether the process is past its end (plus db.EndGrace), when it has one. A
+// signature issued in that grace can still be cast, and one issued after the chain closed is only
+// wasted: it carries no right the chain would honour.
 func processEnded(vp *db.VotingProcess, now time.Time) bool {
-	return !vp.EndDate.IsZero() && !now.Before(vp.EndDate.Add(endGrace))
+	return !vp.TakesVotes(now)
 }
 
 // processNotStarted reports whether the process start (minus startGrace) is still ahead.

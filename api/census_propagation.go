@@ -3,6 +3,7 @@ package api
 import (
 	stderrors "errors"
 	"fmt"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/account"
@@ -91,6 +92,10 @@ func (a *API) propagateMembersToCensuses(
 				refusal = a.resizePaymentError(pid, census)
 				refused[pid] = refusal
 			}
+			// an ended process signs no one: its election is neither priced nor resized
+			if stderrors.Is(refusal, errProcessTakesNoVotes) {
+				continue
+			}
 			if refusal != nil {
 				// logged too: the async import reports no propagation errors (#628)
 				log.Warnw("census resize refused: process not paid for the size",
@@ -117,13 +122,20 @@ func (a *API) propagateMembersToCensuses(
 	return out
 }
 
+// errProcessTakesNoVotes is resizePaymentError's answer for a process past its end date (plus
+// db.EndGrace): there is nothing to resize.
+var errProcessTakesNoVotes = fmt.Errorf("process no longer takes votes")
+
 // resizePaymentError is censusGrowthPaymentError at census's current size for the process
-// processID: the refusal of a resize pushing that size on chain.
+// processID: the refusal of a resize pushing that size on chain, or errProcessTakesNoVotes.
 func (a *API) resizePaymentError(processID bson.ObjectID, census *db.Census) error {
 	vp, err := a.db.VotingProcess(processID)
 	if err != nil {
 		log.Warnw("could not load the process of an ongoing question", "process", processID.Hex(), "error", err)
 		return err
+	}
+	if !vp.TakesVotes(time.Now()) {
+		return errProcessTakesNoVotes
 	}
 	return a.censusGrowthPaymentError(censusGrowth{vp: vp, census: census})
 }
@@ -177,9 +189,12 @@ func (a *API) preflightCensusGrowth(org *db.Organization, censusIDs []string, co
 	for _, q := range ongoing {
 		live[q.ProcessID] = true
 	}
+	// a stored-ongoing question of a process past its end date (plus db.EndGrace) is not live: the
+	// CSP signs no one there, and statussync only marks it ended when something reads it
+	now := time.Now()
 	priced := make(map[bson.ObjectID][]*db.VotingProcess, len(censusIDs))
 	for i := range processes {
-		if live[processes[i].ID] {
+		if live[processes[i].ID] && processes[i].TakesVotes(now) {
 			priced[processes[i].CensusID] = append(priced[processes[i].CensusID], &processes[i])
 		}
 	}
