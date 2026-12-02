@@ -103,7 +103,7 @@ it never waits for mining. Callers build and fund their txs before it; `Sign` on
   updates, runs each settle handler once (`HandledAt`), and finishes the job (`FinishJob`, conditional
   on `pending`). A stall at the next nonce is first resent unchanged from the record's stored bytes,
   stored only right before its send (`resendStalled`, 3 times at most; it dies only when CheckTx
-  refuses those bytes, `checkTxRejected`); a dead nonce under live ones (not a `superseded` one: its
+  refuses those bytes, `account.CheckTxRejected`, and one never sent dies `notSent`); a dead nonce under live ones (not a `superseded` one: its
   nonce was consumed), or a stall resending did not cure,
   drains the organization:
   `Submit` answers 503 until no record is live (a publish is refused before its debit), `Resubmit` too

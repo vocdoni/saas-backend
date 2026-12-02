@@ -82,7 +82,10 @@ type OrgTx struct {
 	// DrainCause marks the record that holds its organization in drain, until no record is live.
 	DrainCause bool `bson:"drainCause,omitempty"`
 	// Attempt is 1, or 2 for a census resize sent again after a gap.
-	Attempt   int       `bson:"attempt"`
+	Attempt int `bson:"attempt"`
+	// Adopted marks a publish record adopted from a question's publish txs: they may have been sent
+	// although it has no SignedTx.
+	Adopted   bool      `bson:"adopted,omitempty"`
 	HandledAt time.Time `bson:"handledAt,omitempty"`
 	// SettledAt starts the record's 30-day TTL. A mined record gets it only once a higher nonce of
 	// its organization is mined, so the highest mined nonce is never forgotten.

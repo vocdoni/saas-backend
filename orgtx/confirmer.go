@@ -201,6 +201,8 @@ func (l *Ledger) resolveOrg(org common.Address, recs, causes []db.OrgTx) {
 				continue
 			case stallRefused:
 				state, reason = db.OrgTxDead, db.OrgTxRejected
+			case stallNotSent:
+				state, reason = db.OrgTxDead, db.OrgTxNotSent
 			default:
 				if ok, err := l.cfg.DB.SetOrgTxDrainCause(rec.ID); err != nil || !ok {
 					log.Warnw("could not start an org tx drain", "org", org.Hex(), "error", err)
@@ -247,7 +249,15 @@ const (
 	stallWait
 	// stallRefused kills the record as rejected: the node's CheckTx refused its own bytes.
 	stallRefused
+	// stallNotSent kills the record as never sent (neverSent).
+	stallNotSent
 )
+
+// neverSent reports whether rec never left this service: no bytes stored before a send, its only
+// version, and not adopted from publish txs (those may have been sent).
+func neverSent(rec *db.OrgTx) bool {
+	return len(rec.SignedTx) == 0 && len(rec.Hashes) == 1 && !rec.Adopted
+}
 
 // resendStalled resends a stalled record's stored bytes unchanged (same nonce and hash: it can
 // apply once at most), at most maxStallResends times, stallBlocks apart, outside a maintenance
@@ -255,6 +265,8 @@ const (
 func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction {
 	last, resent := l.resends[rec.ID]
 	switch {
+	case rec.Nonce == chainNonce && neverSent(rec):
+		return stallNotSent
 	case rec.Nonce != chainNonce || len(rec.SignedTx) == 0 || last.count >= maxStallResends:
 		return stallDrain
 	case l.paused() || (resent && h < last.height+stallBlocks):

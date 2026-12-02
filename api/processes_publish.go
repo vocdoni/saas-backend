@@ -1096,7 +1096,7 @@ func (pw *publishWorker) adoptPublishTxs(q *db.VotingProcessQuestion) (db.OrgTx,
 	nonce := q.PublishTxs[0].Nonce
 	rec := db.OrgTx{
 		ID: bson.NewObjectID(), OrgAddress: pw.vp.OrgAddress, Nonce: nonce, Kind: db.OrgTxPublish, JobID: pw.jobID,
-		ProcessID: pw.vp.ID, QuestionID: q.ID, State: db.OrgTxLive, Attempt: 1,
+		ProcessID: pw.vp.ID, QuestionID: q.ID, State: db.OrgTxLive, Attempt: 1, Adopted: true,
 	}
 	unknownHeight := false
 	for _, tx := range q.PublishTxs {

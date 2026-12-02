@@ -142,12 +142,13 @@ func TestDrain(t *testing.T) {
 	c.Assert(submit(ledger), qt.IsNil)
 }
 
-// TestStallDrains: a record not mining at the account's nonce drains its organization after
-// stallBlocks, staying live (AC6).
+// TestStallDrains: a record not mining at the account's nonce, with nothing to resend, drains its
+// organization after stallBlocks, staying live (AC6).
 func TestStallDrains(t *testing.T) {
 	c := qt.New(t)
 	ledger, chain := newTestLedger(t)
-	stuck := liveRec(db.OrgTxStatus, "", 3, 10)
+	stuck := liveRec(db.OrgTxPublish, "", 3, 10)
+	stuck.Adopted = true
 	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{stuck}), qt.IsNil)
 	chain.nonce, chain.height = 3, 15
 	ledger.tick()
@@ -758,7 +759,7 @@ func TestHandleReconcilesDeadStatus(t *testing.T) {
 }
 
 // TestStallNeverResendsUnsent: a record left live without being sent (a crash or a failed reject
-// after BeforeSend) is never resent by the confirmer: it was refused, or its send never committed.
+// after BeforeSend) is never resent by the confirmer, nor drains: it dies as never sent.
 func TestStallNeverResendsUnsent(t *testing.T) {
 	c := qt.New(t)
 	ledger, chain := newTestLedger(t)
@@ -779,7 +780,15 @@ func TestStallNeverResendsUnsent(t *testing.T) {
 	chain.set(func(f *fakeChain) { f.height = stallBlocks })
 	ledger.tick()
 	c.Assert(chain.sentTxs(), qt.HasLen, 0)
-	c.Assert(stored(c, live[0]).State, qt.Equals, db.OrgTxLive)
+	r := stored(c, live[0])
+	c.Assert(r.State, qt.Equals, db.OrgTxDead)
+	c.Assert(r.DeadReason, qt.Equals, db.OrgTxNotSent)
+	c.Assert(r.DrainCause, qt.IsFalse)
+	draining, err := testDB.OrgTxDraining(testOrg)
+	c.Assert(err, qt.IsNil)
+	c.Assert(draining, qt.IsFalse)
+	_, err = ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("j", 1), Sign: signAs("a")})
+	c.Assert(err, qt.IsNil)
 }
 
 // TestSupersededNoDrain: a record superseded under live ones does not drain its organization: its
