@@ -5762,8 +5762,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Invalid authentication data, cooldown not reached, or invalid
-            challenge
+          description: Unpublished or canceled process, bad auth data, cooldown not
+            reached, or bad challenge
           schema:
             $ref: '#/definitions/errors.Error'
         "404":
@@ -5818,7 +5818,7 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "401":
-          description: Invalid/expired token, token not belonging to the process,
+          description: Canceled process, invalid/expired token, token of another process,
             or contact mismatch
           schema:
             $ref: '#/definitions/errors.Error'
