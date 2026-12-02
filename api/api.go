@@ -60,10 +60,12 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
@@ -78,6 +80,7 @@ import (
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/notifications"
 	"github.com/vocdoni/saas-backend/objectstorage"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"github.com/vocdoni/saas-backend/subscriptions"
 	dvoteapi "go.vocdoni.io/dvote/api"
 	"go.vocdoni.io/dvote/apiclient"
@@ -185,12 +188,14 @@ type API struct {
 	// paymentGW is the seam to Stripe's one-time checkout used by pay-per-process
 	// billing; nil when the Stripe service is unavailable. Tests install a fake.
 	paymentGW paymentGateway
-	// orgTxQueue runs organization-initiated txs (publish, status, census resize);
-	// relayTxQueue runs public vote relays. Separate so neither class starves the other.
+	// orgTxQueue runs publish attempts; relayTxQueue runs public vote relays. Separate so
+	// neither class starves the other.
 	orgTxQueue   *txQueue
 	relayTxQueue *txQueue
 	orgTxLocks   *orgTxMutex
 	heldTxJobs   *heldTxJobs
+	// ledger hands out organization nonces and confirms org txs (orgtx); nil without an account
+	ledger *orgtx.Ledger
 	// walletLocks serializes charges against one integrator's prepaid wallet
 	walletLocks *orgTxMutex
 	// censusGrowthLocks makes the pay-per-process growth check and the census write it
@@ -214,12 +219,16 @@ type API struct {
 	// publishChainOverride, when set, is what resolvePublishTxs asks instead of the account. A test
 	// seam; nil in production.
 	publishChainOverride publishTxChain
-	// publishSubmitFault, when set, runs in a publish round in place of the batch submit once its
-	// txs are recorded, and an error it returns is taken as the submit's own (a lost request);
+	// publishSubmitFault, when set, runs before every batch the org tx ledger sends, once its txs
+	// are recorded, and an error it returns is taken as the send's own (a lost request);
 	// publishSubmittedFault runs right after a batch was submitted and its outcome recorded, and
-	// fails the attempt with what it returns. Test seams; nil in production.
-	publishSubmitFault    func() error
+	// fails the attempt with what it returns. Test seams; nil in production. The first is atomic:
+	// every org tx send, on any goroutine, reads it.
+	publishSubmitFault    atomic.Pointer[func() error]
 	publishSubmittedFault func() error
+	// ledgerTxMinedFault, when set, runs before the ledger confirmer looks up a tx, and an error it
+	// returns is the lookup's own (the record stays live). Test seam; nil in production.
+	ledgerTxMinedFault atomic.Pointer[func(hash internal.HexBytes) error]
 	// writerLocks makes the write-seat cap check (OrgCanAddWriter) and the invitation or role
 	// write it allows one step per organization, so parallel invites cannot pass the same check.
 	// ponytail: in-memory, like orgTxLocks — one API instance; a DB-side conditional write if that changes
@@ -245,6 +254,43 @@ type API struct {
 	// allows one step per organization, so parallel creations cannot pass the same count.
 	// ponytail: in-memory, like orgTxLocks — one API instance; a DB-side conditional write if that changes
 	draftLocks *orgTxMutex
+}
+
+// startLedger starts the org tx ledger and its confirmer. It adopts the jobs a previous process
+// left before superviseTxJobs first sweeps them.
+func (a *API) startLedger() {
+	if a.account == nil {
+		return // cmd/userdel: no chain, no org txs
+	}
+	a.ledger = orgtx.New(orgtx.Config{
+		DB:    a.db,
+		Chain: ledgerChain{Account: a.account, a: a},
+		Lock: func(ctx context.Context, org common.Address) (func(), error) {
+			l, err := a.orgTxLocks.lockCtx(ctx, org)
+			if err != nil {
+				return nil, err
+			}
+			return l.Unlock, nil
+		},
+		Confirm:      a.enqueueConfirm,
+		Reconcile:    a.enqueueReconcile, // unthrottled: a dead tx is rare and must converge now
+		ResendCensus: a.resendCensusResize,
+		Paused:       func() bool { return a.maintenance.Active(time.Now()) },
+		Hold:         a.heldTxJobs.hold,
+		Release:      a.heldTxJobs.release,
+	})
+	// the previous process's jobs go stale only after db.TxJobStaleAfter: retry a slow start
+	for attempt := 1; attempt <= 3; attempt++ {
+		err := a.ledger.Start()
+		if err == nil {
+			break
+		}
+		log.Warnw("could not take over the org txs of a previous process", "attempt", attempt, "error", err)
+		if attempt < 3 {
+			time.Sleep(time.Second)
+		}
+	}
+	go a.ledger.Run(a.ctx)
 }
 
 // enqueueConfirm asks the status syncer to confirm a status change landed on-chain; a no-op when
@@ -360,6 +406,7 @@ func New(ctx context.Context, conf *Config) *API {
 		a.voteOnChain = a.lookupVoteOnChain
 	}
 	a.startTxQueues()
+	a.startLedger()
 	// heartbeat this process's pending tx jobs and close those stranded by a process that died
 	// (see superviseTxJobs).
 	go a.superviseTxJobs()

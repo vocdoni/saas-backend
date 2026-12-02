@@ -57,9 +57,6 @@ func TestElectionStartDuration(t *testing.T) {
 // on the vochain has no interruptible requirement, so a paused election is always
 // resumable), and any status outside the vochain's NewProcess whitelist is rejected
 // without a chain call.
-//
-// The tests pass an explicit Nonce so BuildNewProcessTx skips the client account lookup
-// and no *apiclient.HTTPclient is needed on the receiver.
 func TestBuildNewProcessTxInitialStatus(t *testing.T) {
 	baseParams := func() *db.ElectionParams {
 		return &db.ElectionParams{
@@ -71,17 +68,15 @@ func TestBuildNewProcessTxInitialStatus(t *testing.T) {
 	newParams := func(status models.ProcessStatus, interruptible bool) *NewProcessParams {
 		ep := baseParams()
 		ep.ElectionType.Interruptible = interruptible
-		nonce := uint32(0)
 		return &NewProcessParams{
 			Params:        ep,
 			CensusRoot:    []byte{0x01},
 			CensusURI:     "https://example.invalid",
 			MetadataURL:   "https://example.invalid/meta.json",
-			Nonce:         &nonce,
 			InitialStatus: status,
 		}
 	}
-	a := &Account{} // client is not touched when Nonce is set
+	a := &Account{} // building reads nothing from the chain
 
 	t.Run("default resolves to READY", func(t *testing.T) {
 		c := qt.New(t)
@@ -202,4 +197,16 @@ func TestBuildElectionMetadataMeta(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(string(stamped), qt.Contains, `"meta":{"questionId":"0123456789abcdef01234567"}`)
 	c.Assert(string(stamped), qt.Not(qt.Equals), string(plain))
+}
+
+// TestSetTxNonce covers the nonce the ledger sets on a prepared tx right before signing it.
+func TestSetTxNonce(t *testing.T) {
+	c := qt.New(t)
+	np := &models.Tx{Payload: &models.Tx_NewProcess{NewProcess: &models.NewProcessTx{}}}
+	c.Assert(SetTxNonce(np, 7), qt.IsNil)
+	c.Assert(np.GetNewProcess().Nonce, qt.Equals, uint32(7))
+	sp := &models.Tx{Payload: &models.Tx_SetProcess{SetProcess: &models.SetProcessTx{}}}
+	c.Assert(SetTxNonce(sp, 8), qt.IsNil)
+	c.Assert(sp.GetSetProcess().Nonce, qt.Equals, uint32(8))
+	c.Assert(SetTxNonce(&models.Tx{Payload: &models.Tx_Vote{}}, 1), qt.ErrorMatches, "cannot set the nonce of .*")
 }

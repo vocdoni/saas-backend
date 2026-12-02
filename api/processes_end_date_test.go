@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -23,11 +22,9 @@ func endDateBody(t time.Time) *apicommon.SetProcessEndDateRequest {
 
 // TestProcessEndDateExtendsOnChain extends a really published process on the in-process chain:
 // every question's election ends at the new date and the stored end date follows (AC2); the same
-// call again is a completed job of no-ops (AC3); nothing is charged (AC7); a request validated
-// against an end that changed before its job runs fails (AC-R4), while a duplicate of the change is
-// a repeat; when one question's election cannot be read the job sends nothing and the stored end
-// date does not move (AC4); a retry then extends both; and a closed question is skipped while the
-// open one is extended.
+// call again is a completed job of no-ops (AC3); nothing is charged (AC7); when one question's
+// election cannot be read the job sends nothing and the stored end date does not move (AC4); a
+// retry then extends both; and a closed question is skipped while the open one is extended.
 func TestProcessEndDateExtendsOnChain(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "enddatechain1234")
@@ -63,9 +60,19 @@ func TestProcessEndDateExtendsOnChain(t *testing.T) {
 		c.Assert(entry.NoOp, qt.IsTrue)
 	}
 
+	// 503 while the organization's tx lock stays busy, after the elections are read; no job is left
+	shortenOrgTxLockWait(t)
+	held := testAPI.orgTxLocks.lock(orgAddress)
+	requestAndAssertError(errors.ErrOrgTxBusy, t, http.MethodPut, token,
+		endDateBody(vp.EndDate.Add(time.Hour)), "processes", pid, "endDate")
+	held.Unlock()
+	jobType := db.JobTypeSetProcessEndDate
+	n, _, err := testDB.Jobs(orgAddress, 1, 10, &jobType)
+	c.Assert(err, qt.IsNil)
+	c.Assert(n, qt.Equals, int64(1)) // the repeat above
+
 	// AC2: the job moves every election and then the stored end date; the funder's surcharge is
 	// exact, so the organization's on-chain balance does not move
-	origEnd := vp.EndDate
 	newEnd := vp.EndDate.Add(30 * 24 * time.Hour).Truncate(time.Second).UTC()
 	balanceBefore := balance()
 	job = enqueueAndPollJob(t, http.MethodPut, token, endDateBody(newEnd), "processes", pid, "endDate")
@@ -95,27 +102,6 @@ func TestProcessEndDateExtendsOnChain(t *testing.T) {
 		c.Assert(entry.NoOp, qt.IsTrue)
 	}
 
-	// AC-R4: a request validated against the old end whose job runs after the extension fails
-	// before sending anything and names the current end; one that asked for that same end is a repeat
-	stale := *vp
-	stale.EndDate = origEnd
-	staleJob := func(end time.Time) apicommon.JobResponse {
-		rec := httptest.NewRecorder()
-		testAPI.enqueueEndDateChange(rec, httptest.NewRequest(http.MethodPut, "/", nil), &stale, end)
-		c.Assert(rec.Code, qt.Equals, http.StatusAccepted, qt.Commentf("resp: %s", rec.Body))
-		var enq apicommon.EnqueuedResponse
-		c.Assert(json.Unmarshal(rec.Body.Bytes(), &enq), qt.IsNil)
-		return pollJob(t, enq.JobID)
-	}
-	job = staleJob(origEnd)
-	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
-	c.Assert(job.Errors, qt.DeepEquals, []string{"the process end date changed to " + newEnd.Format(time.RFC3339) +
-		" since this request was validated; send a new request"})
-	job = staleJob(newEnd)
-	c.Assert(job.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("job errors: %v", job.Errors))
-	for _, entry := range job.Result.Questions {
-		c.Assert(entry.NoOp, qt.IsTrue)
-	}
 	for i := range got.Questions {
 		election, err := testAPI.account.Election(got.Questions[i].UpstreamID)
 		c.Assert(err, qt.IsNil)
@@ -185,6 +171,48 @@ func TestProcessEndDateExtendsOnChain(t *testing.T) {
 	vp, err = testDB.VotingProcess(oid)
 	c.Assert(err, qt.IsNil)
 	c.Assert(vp.EndDate.Equal(latest), qt.IsTrue, qt.Commentf("stored %s, want %s", vp.EndDate, latest))
+}
+
+// TestProcessEndDateRefusedBehindLaterMinedEnd: a change read before a later end of one of its
+// questions mined (and was handled) is refused with 409 before sending, so it cannot shorten it.
+func TestProcessEndDateRefusedBehindLaterMinedEnd(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "enddatelater1234")
+	orgAddress := testCreateProvisionedOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, orgAddress, newOrgMembers(2)...))
+	pid, got := publishedProcess(t, token, orgAddress, ids)
+	vp, err := testDB.VotingProcess(objectID(c, pid))
+	c.Assert(err, qt.IsNil)
+	q := got.Questions[0]
+	chainEnds := func() []int64 {
+		ends := make([]int64, len(got.Questions))
+		for i := range got.Questions {
+			election, err := testAPI.account.Election(got.Questions[i].UpstreamID)
+			c.Assert(err, qt.IsNil)
+			ends[i] = election.EndDate.Unix()
+		}
+		return ends
+	}
+	before := chainEnds()
+
+	// the chain still at the stored end, as for a stale read; no other org tx follows this insert
+	newEnd := vp.EndDate.Add(time.Hour).Truncate(time.Second).UTC()
+	nonce, err := testDB.OrgTxNonceFloor(orgAddress)
+	c.Assert(err, qt.IsNil)
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{{
+		ID: bson.NewObjectID(), OrgAddress: orgAddress, Nonce: nonce, Hashes: []internal.HexBytes{{1}},
+		SubmittedAt: time.Now(), Kind: db.OrgTxEndDate, ProcessID: vp.ID, QuestionID: q.ID,
+		Target: newEnd.Add(10 * time.Minute).UTC().Format(time.RFC3339), State: db.OrgTxMined,
+		Attempt: 1, HandledAt: time.Now(),
+	}}), qt.IsNil)
+
+	requestAndAssertError(errors.ErrQuestionChangePending, t, http.MethodPut, token, endDateBody(newEnd),
+		"processes", pid, "endDate")
+	jobType := db.JobTypeSetProcessEndDate
+	n, _, err := testDB.Jobs(orgAddress, 1, 10, &jobType)
+	c.Assert(err, qt.IsNil)
+	c.Assert(n, qt.Equals, int64(0))
+	c.Assert(chainEnds(), qt.DeepEquals, before)
 }
 
 // TestProcessEndDateRepair pins the repair of a split process on the in-process chain: the same
@@ -389,19 +417,6 @@ func TestProcessEndDateRefusals(t *testing.T) {
 	strangerToken := testCreateUser(t, "enddatestranger1")
 	requestAndAssertError(errors.ErrUnauthorized, t, http.MethodPut, strangerToken, endDateBody(valid),
 		"processes", pid, "endDate")
-
-	// 503 while the organization lock is held; no job is created
-	restore := orgTxLockTimeout
-	t.Cleanup(func() { orgTxLockTimeout = restore })
-	orgTxLockTimeout = 50 * time.Millisecond
-	held := testAPI.orgTxLocks.lock(orgAddress)
-	requestAndAssertError(errors.ErrOrgTxBusy, t, http.MethodPut, token, endDateBody(valid), "processes", pid, "endDate")
-	held.Unlock()
-	orgTxLockTimeout = restore
-	jobType := db.JobTypeSetProcessEndDate
-	n, _, err := testDB.Jobs(orgAddress, 1, 10, &jobType)
-	c.Assert(err, qt.IsNil)
-	c.Assert(n, qt.Equals, int64(0))
 
 	// AC6: a voting:write key whose user is admin is accepted (the job then fails on the fake
 	// election ids and leaves the stored end date alone)...

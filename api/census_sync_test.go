@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/hex"
 	"net/http"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/proto/build/go/models"
@@ -1364,9 +1366,54 @@ func TestResizeRecordsAlreadyLargeElectionAsNoOp(t *testing.T) {
 	orgSigner, err := account.OrganizationSigner(testSecret, org.SignerSeedValue(), org.Nonce)
 	c.Assert(err, qt.IsNil)
 
-	result, err := testAPI.setProcessCensusSizes(orgSigner, []censusSizeTarget{{question: question, size: 1}})
+	jobID := "noop-resize-" + question.ID.Hex()
+	c.Assert(testDB.CreateTxJobWithResult(jobID, db.JobTypeSetProcessCensus, orgAddress, &db.JobResult{
+		Questions: []db.QuestionJobResult{{QuestionID: question.ID.Hex(), Status: db.JobStatusPending}},
+	}), qt.IsNil)
+	batch := testAPI.prepareCensusResize(censusResize{
+		jobID: jobID, org: orgAddress, signer: orgSigner, attempt: 1,
+		targets: []censusSizeTarget{{question: question, size: 1}},
+	})
+	c.Assert(batch.Txs, qt.HasLen, 0)
+	job, err := testDB.Job(jobID)
 	c.Assert(err, qt.IsNil)
-	c.Assert(result.Questions, qt.DeepEquals, []db.QuestionJobResult{
+	c.Assert(job.Result.Questions, qt.DeepEquals, []db.QuestionJobResult{
 		{QuestionID: question.ID.Hex(), Status: db.JobStatusCompleted, NoOp: true},
+	})
+}
+
+// TestResizeEndedBeforePreparingFails: a census resize whose wait ends while its organization drains
+// prepared nothing; its job fails every target instead of completing with nothing sent.
+func TestResizeEndedBeforePreparingFails(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "adminpassword123")
+	orgAddress := testCreateProvisionedOrganization(t, token)
+	members := postOrgMembers(t, token, orgAddress, newOrgMembers(2)...)
+	_, got := publishedProcess(t, token, orgAddress, memberIDs(members))
+	question := got.Questions[0]
+
+	org, err := testDB.Organization(orgAddress)
+	c.Assert(err, qt.IsNil)
+	orgSigner, err := account.OrganizationSigner(testSecret, org.SignerSeedValue(), org.Nonce)
+	c.Assert(err, qt.IsNil)
+	jobID := "drained-resize-" + question.ID.Hex()
+	c.Assert(testDB.CreateTxJobWithResult(jobID, db.JobTypeSetProcessCensus, orgAddress, &db.JobResult{
+		Questions: []db.QuestionJobResult{{QuestionID: question.ID.Hex(), Status: db.JobStatusPending}},
+	}), qt.IsNil)
+
+	endDrain := drainOrgTxs(t, orgAddress)
+	defer endDrain()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	testAPI.heldTxJobs.hold(jobID)
+	testAPI.runCensusResize(ctx, censusResize{
+		jobID: jobID, org: orgAddress, signer: orgSigner, attempt: 1,
+		targets: []censusSizeTarget{{question: question, size: 10}},
+	})
+	job, err := testDB.Job(jobID)
+	c.Assert(err, qt.IsNil)
+	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(job.Result.Questions, qt.DeepEquals, []db.QuestionJobResult{
+		{QuestionID: question.ID.Hex(), Status: db.JobStatusFailed, Error: orgtx.NotSentError},
 	})
 }

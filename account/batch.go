@@ -2,13 +2,17 @@ package account
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/internal"
 	dvoteapi "go.vocdoni.io/dvote/api"
+	"go.vocdoni.io/dvote/apiclient"
 	dvotetypes "go.vocdoni.io/dvote/types"
 )
 
@@ -37,19 +41,34 @@ type BatchItemResult struct {
 	InCache bool
 }
 
+// ErrBatchRefused is a batch the node refused as a whole (a 4xx answer) before sending any of it.
+var ErrBatchRefused = fmt.Errorf("node refused the tx batch")
+
 // SubmitSignedTxBatch submits several already-signed transactions at once, in order, via
 // the node's batch endpoint (POST /chain/transactions/batch). The transactions must carry
-// contiguous account nonces (see BuildNewProcessTx with an explicit Nonce). It returns a
-// per-input result in input order; "submitted" means mempool-accepted, not confirmed —
-// callers must confirm each submitted item on-chain (WaitTxMined) and resubmit the rest.
+// contiguous account nonces. It returns a per-input result in input order; "submitted" means
+// mempool-accepted, not confirmed. A 4xx answer is ErrBatchRefused: nothing was sent. Any other
+// error may have reached the node.
 func (a *Account) SubmitSignedTxBatch(stxs [][]byte) ([]BatchItemResult, error) {
 	txs := make([]dvoteapi.TransactionPayload, len(stxs))
 	for i, stx := range stxs {
 		txs[i] = dvoteapi.TransactionPayload{Payload: stx}
 	}
-	res, err := a.client.SendTxBatch(txs)
+	// apiclient.SendTxBatch folds the status into its error text, so the request is made here
+	resp, code, err := a.client.Request(apiclient.HTTPPOST, &dvoteapi.TransactionBatch{Transactions: txs},
+		"chain", "transactions", "batch")
 	if err != nil {
 		return nil, fmt.Errorf("could not submit signed tx batch: %w", err)
+	}
+	if code >= http.StatusBadRequest && code < http.StatusInternalServerError {
+		return nil, fmt.Errorf("%w: status %d (%s)", ErrBatchRefused, code, resp)
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("could not submit signed tx batch: status %d (%s)", code, resp)
+	}
+	res := &dvoteapi.TransactionBatchResult{}
+	if err := json.Unmarshal(resp, res); err != nil {
+		return nil, fmt.Errorf("could not decode the tx batch answer: %w", err)
 	}
 	return mapBatchResults(res), nil
 }
@@ -77,8 +96,8 @@ func mapBatchResults(res *dvoteapi.TransactionBatchResult) []BatchItemResult {
 	return out
 }
 
-// AccountNonce returns the current on-chain nonce of an organization account. Used to seed
-// the explicit consecutive nonces of a publish batch with a single read.
+// AccountNonce returns the current on-chain nonce of an organization account: the org tx ledger
+// never hands out a lower one, and publish resolution reads it before any hash lookup.
 func (a *Account) AccountNonce(org common.Address) (uint32, error) {
 	acc, err := a.client.Account(org.String())
 	if err != nil {
@@ -96,4 +115,31 @@ func (a *Account) WaitTxMined(hash internal.HexBytes) error {
 		return fmt.Errorf("could not wait for tx to be mined: %w", err)
 	}
 	return nil
+}
+
+// sendTxFailedPrefix and errorCodePrefix start the batch item errors that carry a CheckTx refusal
+// (dvote api ErrVochainSendTxFailed, and ErrVochainReturnedErrorCode on vocone).
+const (
+	sendTxFailedPrefix = "vochain SendTx failed: "
+	errorCodePrefix    = "vochain replied with error code: "
+)
+
+// notCheckTx are the cometbft mempool and broadcast errors dvote also reports as SendTx failures:
+// the node never judged the tx, so a copy it holds may still mine.
+var notCheckTx = []string{
+	"mempool is full", "mempool is still rechecking", "already exists in cache", "already in mempool",
+	"already received from the same sender", "Tx too large", "tx pre check", "appConn mempool",
+	"broadcast confirmation not received", "broadcast error on transaction validation",
+	"endpoint is closed while node is catching up", "no result returned from broadcast tx",
+	"context deadline exceeded", "context canceled",
+}
+
+// CheckTxRejected reports whether a batch item error is the node's CheckTx refusing the tx itself;
+// any other error (a full mempool, an overloaded or unreachable node) leaves it undecided.
+func CheckTxRejected(msg string) bool {
+	if strings.HasPrefix(msg, errorCodePrefix) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(msg, sendTxFailedPrefix)
+	return ok && !slices.ContainsFunc(notCheckTx, func(s string) bool { return strings.Contains(rest, s) })
 }

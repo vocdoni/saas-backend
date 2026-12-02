@@ -628,3 +628,32 @@ func TestSetVotingProcessEndDate(t *testing.T) {
 	c.Assert(testDB.SetVotingProcessEndDate(id, time.Time{}), qt.Equals, ErrInvalidData)
 	c.Assert(JobTypeSetProcessEndDate.IsValid(), qt.IsTrue)
 }
+
+// TestExtendVotingProcessEndDate pins that a stored end only moves later: an earlier end is a
+// no-op, and a draft reports ErrNotFound.
+func TestExtendVotingProcessEndDate(t *testing.T) {
+	c := qt.New(t)
+	org := common.Address{0x12, 0xe1}
+	setupVotingProcessOrg(c, org)
+	end := time.Now().Add(24 * time.Hour).Truncate(time.Second).UTC()
+	id, err := testDB.SetVotingProcess(&VotingProcess{OrgAddress: org, EndDate: end})
+	c.Assert(err, qt.IsNil)
+	c.Assert(testDB.ExtendVotingProcessEndDate(id, end.Add(time.Hour)), qt.Equals, ErrNotFound)
+	c.Assert(testDB.SetVotingProcessPublished(id, "", time.Now()), qt.IsNil)
+
+	for _, tc := range []struct {
+		name string
+		set  time.Time
+		want time.Time
+	}{
+		{name: "later", set: end.Add(48 * time.Hour), want: end.Add(48 * time.Hour)},
+		{name: "earlier kept", set: end.Add(24 * time.Hour), want: end.Add(48 * time.Hour)},
+		{name: "same", set: end.Add(48 * time.Hour), want: end.Add(48 * time.Hour)},
+	} {
+		c.Assert(testDB.ExtendVotingProcessEndDate(id, tc.set), qt.IsNil, qt.Commentf(tc.name))
+		got, err := testDB.VotingProcess(id)
+		c.Assert(err, qt.IsNil)
+		c.Assert(got.EndDate.Equal(tc.want), qt.IsTrue, qt.Commentf("%s: got %s, want %s", tc.name, got.EndDate, tc.want))
+	}
+	c.Assert(testDB.ExtendVotingProcessEndDate(id, time.Time{}), qt.Equals, ErrInvalidData)
+}

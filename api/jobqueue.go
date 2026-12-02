@@ -12,9 +12,7 @@ import (
 	"go.vocdoni.io/dvote/log"
 )
 
-// orgTxLock is a held per-organization lock. The holder (usually a queue worker that was
-// handed the lock across the async hand-off) releases it with Unlock after the on-chain
-// submit completes.
+// orgTxLock is a held per-organization lock; its holder releases it with Unlock.
 type orgTxLock struct {
 	ch   chan struct{}
 	once sync.Once
@@ -25,16 +23,9 @@ type orgTxLock struct {
 // either block forever on an empty slot or, worse, free the lock of whoever acquired it next.
 func (l *orgTxLock) Unlock() { l.once.Do(func() { <-l.ch }) }
 
-// orgTxMutex hands out a per-organization lock so the build->sign->submit pipeline for
-// backend-submitted txs (publish and status change) is serialized per org. Two concurrent
-// such requests for the same org would otherwise read the same account nonce and sign
-// conflicting transactions. In-process only — a multi-instance deployment would
-// need a distributed lock, matching the single-instance assumption of db.keysLock. The
-// locks map grows unbounded; an org count high enough to matter is not realistic here.
-//
-// The lock is a one-slot channel rather than a sync.Mutex so acquisition can give up: a
-// worker holds it through tx mining (minutes), and a request blocked on a plain mutex
-// for that long would hold a router slot with no way to answer the caller.
+// orgTxMutex hands out a per-organization lock; as orgTxLocks it serializes the ledger's submits
+// (orgtx.Ledger). In-process only, like db.keysLock. A one-slot channel, not a sync.Mutex, so a
+// request can give up instead of holding its router slot; no ordering is promised.
 type orgTxMutex struct {
 	mu    sync.Mutex
 	locks map[common.Address]chan struct{}
@@ -64,27 +55,13 @@ func (o *orgTxMutex) lock(addr common.Address) *orgTxLock {
 	return &orgTxLock{ch: ch}
 }
 
-// tryLock acquires the lock for addr only if it is free right now.
-func (o *orgTxMutex) tryLock(addr common.Address) (*orgTxLock, bool) {
-	ch := o.channel(addr)
-	select {
-	case ch <- struct{}{}:
-		return &orgTxLock{ch: ch}, true
-	default:
-		return nil, false
-	}
-}
-
 // orgTxLockTimeout bounds how long a request waits for its organization's tx lock before
-// answering 503: a worker may legitimately hold the lock through tx mining, and a caller
-// is better served by a clear "busy, retry later" than by a request parked for minutes.
-// It is a var so tests can shorten it.
+// answering 503: the ledger holds it only while it signs and sends, so a longer wait means the
+// node is struggling, and "busy, retry later" serves the caller better. A var for tests.
 var orgTxLockTimeout = 10 * time.Second
 
 // lockCtx acquires the lock for addr, waiting at most orgTxLockTimeout and no longer than
-// the request context allows. It returns errors.ErrOrgTxBusy (503) when the organization
-// already has a transaction in flight and the wait ran out — before any job is created,
-// so a refused request leaves nothing behind.
+// the request context allows. It returns errors.ErrOrgTxBusy (503) when the wait ran out.
 func (o *orgTxMutex) lockCtx(ctx context.Context, addr common.Address) (*orgTxLock, error) {
 	ch := o.channel(addr)
 	select {
@@ -136,18 +113,12 @@ const (
 	// polls to the chain API when all are busy, with no measurable CPU or memory.
 	relayTxQueueWorkers = 128
 
-	// orgTxQueueSize bounds the queued organization-initiated tx tasks (publish, status and
-	// census changes). These enqueue one task per request (a publish batches internally), so a
-	// much smaller buffer than the relay queue already means dozens of organizations waiting.
+	// orgTxQueueSize bounds the queued publish attempts. These enqueue one task per request (a
+	// publish batches internally), so a much smaller buffer than the relay queue already means
+	// dozens of organizations waiting.
 	orgTxQueueSize = 128
-	// orgTxQueueWorkers caps concurrent organization submits. Org tasks serialize per
-	// organization on orgTxLocks anyway, so the pool only bounds how many organizations run at
-	// once — but a publish holds its worker for every mining round, so a pool much smaller than
-	// this lets a few concurrent publishes stall every other organization's status changes and
-	// census resizes for minutes (each queued task already holds its org lock, so that org's
-	// next request meets a 503). Keeping it apart from the relay pool means a flood of public,
-	// unauthenticated POST /votes traffic can never starve an organization's publish or status
-	// change (and vice versa).
+	// orgTxQueueWorkers caps concurrent publish attempts, each holding its worker through every mining
+	// round. Apart from the relay pool, so public POST /votes traffic never starves a publish.
 	orgTxQueueWorkers = 8
 )
 
@@ -340,9 +311,8 @@ func (a *API) superviseTxJobs() {
 	}
 }
 
-// enqueueTx hands an organization-initiated task (publish, status change, census resize)
-// to the org worker pool without blocking. It returns false when the queue is full so the
-// caller can respond 503.
+// enqueueTx hands a publish attempt to the org worker pool without blocking. It returns false
+// when the queue is full.
 func (a *API) enqueueTx(task txTask) bool {
 	return a.orgTxQueue.enqueueBatch([]txTask{task})
 }

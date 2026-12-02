@@ -82,19 +82,50 @@ validate/authorize the **whole** batch before doing anything, then act.
 ### On-chain writes are asynchronous jobs, not request-scoped
 
 Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and the caller polls
-`GET /jobs/{jobId}`. The machinery is `api/jobqueue.go`:
+`GET /jobs/{jobId}`.
 
-- `a.enqueueTx(txTask{...})` / `a.enqueueTxBatch(tasks)` push onto a buffered `txQueue`
-  (512 slots, 16 workers). `enqueueTxBatch` takes all the slots or none; a full queue is a 503 —
-  except for a voting-process publish, which treats it as a transient failure: the job stays
-  `pending` and `publishWorker.finish` re-enqueues with backoff (`publishRetryAttempts`), crediting the
-  payer's wallet back if the retries run out before anything is mined (`reversePublishDebit`).
+**Organization txs go through the ledger (`orgtx/`, collection `orgTxs`).** Every tx signed with an
+organization key (publish, status change, end date, census resize) takes its nonce from
+`a.ledger.Submit` (or `Resubmit`, which re-signs a live record at its own nonce: publish's
+same-nonce rule). Under `a.orgTxLocks` (a one-slot lock, `lockCtx`: 10 s then 503 50303) it reserves
+`max(chain nonce, highest live or mined record + 1)`, inserts the records as `live`, signs and
+sends; it never waits for mining. Callers build and fund their txs before it; `Sign` only sets the
+nonce.
+
+- A question with a change not applied yet (a `live` record, or a `mined` one whose handler has not
+  run; a publish record counts only for publish) refuses another change: 409 40905
+  (`ErrQuestionChangePending`) for a request; the census resize waits (`SubmitWhenFree`). The chain
+  checks a change against mined state, so changes of one question are never pipelined. An end date
+  change is refused the same way when a later end of one of its questions already mined
+  (`db.HasLaterMinedEndDate`, in the batch's `BeforeSend`): the chain would let it shorten the
+  election.
+- The confirmer (`Ledger.Run`, every `account.TxPollInterval`) settles records `mined` or `dead`
+  (`rejected`, `superseded` after two passes, `expired` past `MempoolTTL` + margin; `Submit` itself
+  kills those it never sent as `notSent`, which never drains) with conditional updates, runs each
+  settle handler once (`HandledAt`), and finishes the job (`FinishJob`, conditional on `pending`). A
+  stall at the next nonce is first resent unchanged from the record's stored bytes, stored only
+  right before its send (`resendStalled`, 3 times at most; it dies only when CheckTx refuses those
+  bytes, `account.CheckTxRejected`, and one never sent dies `notSent`); a dead nonce under live ones
+  (not a `superseded` one: its nonce was consumed), or a stall resending did not cure, drains the
+  organization: `Submit` answers 503 until no record is live (a publish is refused before its
+  debit), `Resubmit` too unless its lowest nonce is the account's; the records behind it fail as
+  `gap` (a census resize is resent once). At start (`Ledger.Start`, before `superviseTxJobs`) it
+  adopts the jobs of records left live or unhandled.
+- Deploys must stop the old instance before starting the new one: the lock is in-memory. The partial
+  unique index on (`orgAddress`, `nonce`) refuses a second writer's nonce as a safety net.
+
+The task queues are `api/jobqueue.go`:
+
+- `a.enqueueTx(txTask{...})` pushes a publish attempt onto the organization `txQueue` (128 slots, 8
+  workers); `a.enqueueRelayTxBatch(tasks)` onto the vote relay one (384 slots, 128 workers), taking
+  all the slots or none. A full queue is a 503, except for a voting-process publish, which treats it
+  as a transient failure: the job stays `pending` and `publishWorker.finish` re-enqueues with
+  backoff (`publishRetryAttempts`), crediting the payer's wallet back if the retries run out before
+  anything is mined (`reversePublishDebit`).
 - A `txTask.run` closure does the submit *and* waits for the tx to be mined, so it blocks a worker
   the whole time — never spend one on work that isn't an on-chain submit.
 - `txTask.record` overrides how the outcome is written. Tasks sharing one job (the envelopes of a
   batch relay) need it, or the first to finish would mark the whole job terminal.
-- `a.orgTxLocks.lock(org)` serializes build→sign→submit per organization so two concurrent requests
-  cannot read the same account nonce. The lock is handed to the worker and released after submit.
 
 `statussync/` closes the loop in the other direction: an enqueue-driven worker that reconciles a
 published question's stored status against the Vochain, triggered by API status changes and by
@@ -128,12 +159,15 @@ Component packages (each is a focused service composed in `main.go`):
   matching a configured prefix get a fixed OTP (last 6 digits of the number, e.g. `+442079460123` →
   `"460123"`) without calling Twilio; e2e specs and manual QA use it to pass SMS 2FA. Refused at
   startup in production. Example prefixes are in `example.env`.
-- **`statussync/`** — enqueue-driven worker reconciling a published question's stored on-chain status
-  with the Vochain (no timer sweep). Fed by two triggers: a status change via the API (confirm the tx
-  landed) and a read of a process/question (catch direct on-chain changes). Wired in
-  `cmd/service/main.go` into `api.Config.StatusSyncer` (a nil enqueuer — as in tests — makes enqueues
-  no-ops). The managed-org delete guard deliberately reads the chain *synchronously* rather than
-  trusting the stored status.
+- **`orgtx/`** — the organization tx ledger: nonces, records (`db.OrgTx`) and the confirmer that
+  settles them and finishes their jobs (see "On-chain writes" above). Its unit tests need only
+  Docker for Mongo, with a fake chain.
+- **`statussync/`** — enqueue-driven worker reconciling a published question's stored on-chain
+  status with the Vochain (no timer sweep). Fed by two triggers: a status change via the API
+  (confirm the tx landed; a dead status tx reconciles instead) and a read of a process/question
+  (catch direct on-chain changes). Wired in `cmd/service/main.go` into `api.Config.StatusSyncer` (a
+  nil enqueuer — as in tests — makes enqueues no-ops). The managed-org delete guard deliberately
+  reads the chain *synchronously* rather than trusting the stored status.
 - **`subscriptions/`** — roles and the fixed pay-per-process restrictions, the same for every
   organization (5 admins/managers, 50 000 members, 20 drafts, 15 questions per process,
   90-day processes). Subscription plans no longer limit anything; integrators are an `integrator`

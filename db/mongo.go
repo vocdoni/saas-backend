@@ -65,6 +65,7 @@ type MongoStorage struct {
 	certAuthAssertions  *mongo.Collection
 	certGatewayRequests *mongo.Collection
 	jobs                *mongo.Collection
+	orgTxs              *mongo.Collection
 	apiKeys             *mongo.Collection
 	meteredVotes        *mongo.Collection
 	migrations          *mongo.Collection

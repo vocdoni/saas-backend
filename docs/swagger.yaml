@@ -2898,6 +2898,7 @@ info:
     | 40902 | 409 Conflict | update would create duplicates | `ErrUpdateWouldCreateDuplicates` |
     | 40903 | 409 Conflict | process publish already in progress | `ErrPublishInProgress` |
     | 40904 | 409 Conflict | process is partially published: some questions already have on-chain elections | `ErrProcessPartiallyPublished` |
+    | 40905 | 409 Conflict | a change of this question is being confirmed, retry in a few seconds | `ErrQuestionChangePending` |
     | 50001 | 500 Internal Server Error | server error: failed to process response | `ErrMarshalingServerJSONFailed` |
     | 50002 | 500 Internal Server Error | server error: operation failed | `ErrGenericInternalServerError` |
     | 50003 | 500 Internal Server Error | server error: faucet package creation failed | `ErrCouldNotCreateFaucetPackage` |
@@ -6488,11 +6489,14 @@ paths:
         fails with "n of m questions failed; send the same endDate again to finish the rest" and calling
         again with the same endDate finishes the rest
         (done questions are no-ops). A question found closed on chain is skipped (`noOp`, with the reason
-        in `error`) and its stored status corrected. If the stored end date changed after the request was
-        validated, the job fails before sending anything and names the current end date. The job can also
-        fail before sending anything ("...; nothing was changed"), including "no open question left to
-        extend" when every question is closed on chain.
+        in `error`) and its stored status corrected. The job can also fail before sending anything
+        ("...; nothing was changed"), including "no open question left to extend" when every question is
+        closed on chain. The transactions go out in one batch; the job completes once they are mined
+        (normally within two blocks), and a dropped one fails its question after up to about 15 minutes.
         A 500 is an internal error or a failed blockchain check of a repair; no job was created, so retrying is safe.
+        409 (40905): a question has a change not mined yet, retry in a few seconds. 503 (50303): the
+        organization's transactions stayed busy for 10 s (Retry-After: 10) or it is recovering a dropped one
+        (Retry-After: 60, for up to 30 min); retry after Retry-After.
       parameters:
       - description: Process ID
         in: path
@@ -6525,13 +6529,18 @@ paths:
           description: Process not found
           schema:
             $ref: '#/definitions/errors.Error'
+        "409":
+          description: A question has a change not mined yet (40905); retry in a few
+            seconds
+          schema:
+            $ref: '#/definitions/errors.Error'
         "500":
-          description: Internal error or blockchain check failed; no job was created,
-            retry
+          description: Internal error; no job was created, retry
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Organization transaction in progress (50303), or tx queue full
+          description: Org txs busy for 10 s, or recovering a dropped one (50303);
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6774,8 +6783,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
-          description: Busy (50302 wallet or census growth, 50303 org tx), retry after
-            Retry-After
+          description: Busy (50302 wallet or census growth, 50303 org recovering a
+            dropped tx); Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6924,6 +6933,9 @@ paths:
     put:
       consumes:
       - application/json
+      description: |-
+        Sends the SET_PROCESS_STATUS transaction and answers 202 at once; the job completes once it is
+        mined (see the many-questions endpoint).
       parameters:
       - description: Process ID
         in: path
@@ -6952,8 +6964,14 @@ paths:
           description: Invalid status, or a question in a terminal status cannot change
           schema:
             $ref: '#/definitions/errors.Error'
+        "409":
+          description: A previous change of the question is not mined yet (40905);
+            retry in a few seconds
+          schema:
+            $ref: '#/definitions/errors.Error'
         "503":
-          description: Organization transaction in progress (50303), or tx queue full
+          description: Org txs busy for 10 s, or recovering a dropped one (50303);
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6965,6 +6983,11 @@ paths:
     put:
       consumes:
       - application/json
+      description: |-
+        Sends one SET_PROCESS_STATUS transaction per question that is not already in the status, in one
+        batch, and answers 202 at once. The job completes once they are mined (normally within two blocks);
+        a dropped transaction fails its entry after up to about 15 minutes, or longer while the organization
+        recovers one, so keep polling.
       parameters:
       - description: Process ID
         in: path
@@ -6988,8 +7011,14 @@ paths:
           description: Invalid status, or a question in a terminal status cannot change
           schema:
             $ref: '#/definitions/errors.Error'
+        "409":
+          description: A previous change of a question is not mined yet (40905); retry
+            in a few seconds
+          schema:
+            $ref: '#/definitions/errors.Error'
         "503":
-          description: Organization transaction in progress (50303), or tx queue full
+          description: Org txs busy for 10 s, or recovering a dropped one (50303);
+            retry after Retry-After
           schema:
             $ref: '#/definitions/errors.Error'
       security:

@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -166,7 +168,7 @@ func TestConfirmBatchCause(t *testing.T) {
 	c.Run("rejected by node", func(c *qt.C) {
 		pending := []*db.VotingProcessQuestion{{ID: bson.NewObjectID()}}
 		ok, err := pw.confirmBatch(pending, []account.BatchItemResult{
-			{Status: account.BatchFailed, Err: "tx check failed: some reason"},
+			{Status: account.BatchFailed, Err: "vochain replied with error code: some reason"},
 		})
 		c.Assert(ok, qt.IsFalse)
 		c.Assert(err, qt.Not(qt.IsNil))
@@ -178,7 +180,7 @@ func TestConfirmBatchCause(t *testing.T) {
 	c.Run("pending does not overwrite the rejection", func(c *qt.C) {
 		pending := []*db.VotingProcessQuestion{{ID: bson.NewObjectID()}, {ID: bson.NewObjectID()}}
 		ok, err := pw.confirmBatch(pending, []account.BatchItemResult{
-			{Status: account.BatchFailed, Err: "tx check failed: first reason"},
+			{Status: account.BatchFailed, Err: "vochain replied with error code: first reason"},
 			{Status: account.BatchPending},
 		})
 		c.Assert(ok, qt.IsFalse)
@@ -208,4 +210,37 @@ func TestConfirmBatchCause(t *testing.T) {
 		c.Assert(err.Error(), qt.Contains, pending[0].ID.Hex())
 		c.Assert(err.Error(), qt.Not(qt.Contains), "rejected")
 	})
+}
+
+// TestHeldRecordsAdoptsPublishTxs: a question holding publish txs sent before the org tx ledger gets
+// a live record at their nonce, so Resubmit can resend it; a later round finds that record.
+func TestHeldRecordsAdoptsPublishTxs(t *testing.T) {
+	c := qt.New(t)
+	org := common.HexToAddress(fmt.Sprintf("0x%040x", internal.RandomInt(1000000)))
+	pw := &publishWorker{a: &API{db: testDB}, vp: &db.VotingProcess{ID: bson.NewObjectID(), OrgAddress: org}, jobID: "job"}
+	q := &db.VotingProcessQuestion{ID: bson.NewObjectID(), PublishTxs: []db.PublishTx{
+		{Hash: internal.HexBytes{1}, Nonce: 4, SubmittedHeight: 30},
+		{Hash: internal.HexBytes{2}, Nonce: 4, SubmittedHeight: 50},
+	}}
+	recs, err := pw.heldRecords([]*db.VotingProcessQuestion{q})
+	c.Assert(err, qt.IsNil)
+	c.Assert(recs, qt.HasLen, 1)
+	c.Assert(recs[0].Nonce, qt.Equals, uint32(4))
+	c.Assert(recs[0].Hashes, qt.DeepEquals, []internal.HexBytes{{1}, {2}})
+	c.Assert(recs[0].SubmittedHeight, qt.Equals, uint32(50))
+	again, err := pw.heldRecords([]*db.VotingProcessQuestion{q})
+	c.Assert(err, qt.IsNil)
+	c.Assert(again[0].ID, qt.Equals, recs[0].ID)
+}
+
+// TestDrainRetryAfter: a drain refusal asks clients to come back later than a busy lock does.
+func TestDrainRetryAfter(t *testing.T) {
+	c := qt.New(t)
+	w := httptest.NewRecorder()
+	writeAPIError(w, orgtx.ErrDraining)
+	c.Assert(w.Code, qt.Equals, http.StatusServiceUnavailable)
+	c.Assert(w.Header().Get("Retry-After"), qt.Equals, "60")
+	w = httptest.NewRecorder()
+	writeAPIError(w, errors.ErrOrgTxBusy)
+	c.Assert(w.Header().Get("Retry-After"), qt.Equals, "10")
 }

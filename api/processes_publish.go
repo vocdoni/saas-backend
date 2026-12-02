@@ -3,7 +3,6 @@ package api
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"github.com/vocdoni/saas-backend/pricing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
@@ -302,7 +302,7 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Failure		404			{object}	errors.Error
 //	@Failure		409			{object}	errors.Error	"Publish in progress, out of sync, checkout open, add-on held, org being deleted (40901)"
 //	@Failure		422			{object}	errors.Error	"Census size requires a custom quote"
-//	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org tx), retry after Retry-After"
+//	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org recovering a dropped tx); Retry-After"
 //	@Router			/processes/{processId}/publish [post]
 func (a *API) publishVotingProcessHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -459,8 +459,7 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 	// the census is read again under the organization's census growth lock, held until it is
 	// written back below: that one read is what the debit prices, what is stored and what the job
 	// publishes (maxCensusSize), so a member added concurrently is in all three or lands after
-	// them. Bounded like the growth paths (503 50302), and taken before the tx lock, in their order:
-	// they hold it while they may take the tx lock.
+	// them. Bounded like the growth paths (503 50302).
 	growthLock, err := a.censusGrowthLocks.lockOrBusy(ctx, org.Address)
 	if err != nil {
 		return "", err
@@ -471,20 +470,15 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 	if err != nil {
 		return "", fmt.Errorf("failed to reload the census: %w", err)
 	}
-
-	// acquire the per-org tx lock with a bounded wait before anything is charged: a worker may hold
-	// it through tx mining, and a caller is better served by a prompt 503 than a parked request. A
-	// busy lock so refuses the publish with nothing debited, and nothing to give back.
-	orgLock, err := a.orgTxLocks.lockCtx(ctx, org.Address)
+	// an organization recovering a dropped tx refuses new ones for longer than the worker retries:
+	// refuse now, with nothing debited, so the caller (or Stripe's redelivery) comes back later
+	draining, err := a.db.OrgTxDraining(org.Address)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to read the org tx drain: %w", err)
 	}
-	lockHeld := true
-	defer func() {
-		if lockHeld {
-			orgLock.Unlock()
-		}
-	}()
+	if draining {
+		return "", orgtx.ErrDraining
+	}
 
 	// payment: the process is charged to its payer's wallet here — the only debit of a
 	// publish — after the claim, so two concurrent publishes cannot both debit. A publish that
@@ -547,40 +541,33 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 		minedUnpersisted: make(map[bson.ObjectID]internal.HexBytes),
 		staleAfter:       db.PublishStaleAfter,
 	}
-	// the worker now owns the lock and the publishing claim, including through a full queue:
-	// that is retried like any transient failure, with the job pending meanwhile.
+	// the worker now owns the publishing claim, including through a full queue: that is retried
+	// like any transient failure, with the job pending meanwhile.
 	committed = true
-	lockHeld = false
 	// renewed while the first attempt's task waits in the queue, until run takes over
 	worker.holdClaim()
-	worker.submit(orgLock)
+	worker.submit()
 	return jobID, nil
 }
 
-// submit hands one publish attempt to the tx queue. orgLock is held on entry and released by
-// the task once it has run, or right away when the queue is full, which is a transient failure:
-// finish schedules the next attempt. The lock is never held across the retry delay, so other
-// publishes and status changes of the organization proceed meanwhile.
-func (pw *publishWorker) submit(orgLock *orgTxLock) {
+// submit hands one publish attempt to the tx queue. A full queue is a transient failure: finish
+// schedules the next attempt.
+func (pw *publishWorker) submit() {
 	pw.attemptStart = time.Now()
 	if pw.a.enqueueTx(txTask{jobID: pw.jobID, run: func() (*db.JobResult, error) {
-		defer orgLock.Unlock()
 		pw.attemptStart = time.Now()
 		return pw.run()
 	}, record: pw.finish}) {
 		return
 	}
-	orgLock.Unlock()
 	pw.finish(nil, transient(errors.ErrTxQueueFull))
 }
 
-// retry runs the next attempt after its backoff. It takes the organization's tx lock first, like
-// any publish, on its own goroutine — never a tx worker's, which must not wait on a lock that a
-// task still queued behind it may hold.
+// retry runs the next attempt after its backoff.
 func (pw *publishWorker) retry() {
 	// the hold finish took for the backoff ends once the attempt is handed over
 	defer pw.a.heldTxJobs.release(pw.jobID)
-	pw.submit(pw.a.orgTxLocks.lock(pw.org.Address))
+	pw.submit()
 }
 
 // finish records one attempt's outcome (it is the attempt's txTask.record, so a panic the worker
@@ -631,9 +618,8 @@ func (pw *publishWorker) scheduleRetry(delay time.Duration, err error) {
 	// the job stays held through the backoff, so its heartbeat keeps it from being swept
 	// as interrupted (superviseTxJobs) while no queue holds it
 	pw.a.heldTxJobs.hold(pw.jobID)
-	// and the claim stays fresh through the backoff and the retry's wait for the org tx lock,
-	// or the growth paths would stop answering 409 while the next attempt still mines from
-	// the census stored before them
+	// and the claim stays fresh through the backoff, or the growth paths would stop answering
+	// 409 while the next attempt still mines from the census stored before them
 	pw.holdClaim()
 	time.AfterFunc(delay, pw.retry)
 }
@@ -676,10 +662,9 @@ type publishWorker struct {
 	claimHold   chan struct{}
 }
 
-// holdClaim keeps the publish claim fresh while no attempt runs: while an attempt's task waits
-// in the tx queue, through a retry's backoff and while the retry waits for the org tx lock. run
-// stops it once its own renewal takes over, and the worker's end (finish) stops it for good.
-// Starting it while it runs is a no-op.
+// holdClaim keeps the publish claim fresh while no attempt runs (its task queued, or a retry's
+// backoff). run stops it once its own renewal takes over, and finish stops it for good;
+// starting it while it runs is a no-op.
 func (pw *publishWorker) holdClaim() {
 	pw.claimHoldMu.Lock()
 	defer pw.claimHoldMu.Unlock()
@@ -785,10 +770,7 @@ func (pw *publishWorker) renewClaim(stop <-chan struct{}) {
 func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamID internal.HexBytes) bool {
 	pw.minedUnpersisted[q.ID] = upstreamID
 	initialStatus := publishedQuestionStatus(pw.vp)
-	metadataURL := q.MetadataURL
-	if metadataURL == "" && len(q.PublishTxs) > 0 {
-		metadataURL = q.PublishTxs[0].MetadataURL // the in-memory URL did not survive a reload
-	}
+	metadataURL := questionMetadataURL(q)
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -810,6 +792,31 @@ func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamI
 	log.Warnw("could not persist published question, will retry without resubmitting",
 		"questionId", q.ID.Hex(), "error", err)
 	return false
+}
+
+// questionMetadataURL is q's metadata URL, read from its publish record when the in-memory URL did
+// not survive a reload.
+func questionMetadataURL(q *db.VotingProcessQuestion) string {
+	if q.MetadataURL == "" && len(q.PublishTxs) > 0 {
+		return q.PublishTxs[0].MetadataURL
+	}
+	return q.MetadataURL
+}
+
+// isOwnElection reports whether the on-chain election id carries q's metadata URL; an unreadable
+// election is not proof.
+func (pw *publishWorker) isOwnElection(q *db.VotingProcessQuestion, id internal.HexBytes) bool {
+	url := questionMetadataURL(q)
+	if len(id) == 0 || url == "" {
+		return false
+	}
+	e, err := pw.a.account.Election(id)
+	if err != nil {
+		log.Warnw("could not read a mined election to check it, will resolve it next round",
+			"processId", pw.vp.ID.Hex(), "questionId", q.ID.Hex(), "electionId", id.String(), "error", err)
+		return false
+	}
+	return e.MetadataURL == url
 }
 
 // flushMinedUnpersisted retries the pending SetQuestionPublished writes of questions whose
@@ -864,17 +871,15 @@ func (pw *publishWorker) run() (result *db.JobResult, err error) {
 		// first retry any chain-confirmed election whose DB write is still pending: it must
 		// never be resubmitted, only re-persisted.
 		pw.flushMinedUnpersisted()
-		// the questions were loaded before this worker held the org tx lock, and each round
-		// records the txs it submits. Read them again now that nothing else can be submitting
-		// for this organization: building from an older read would mint a second election for
-		// a question that already has one, or miss the records the round below must resolve.
+		// the questions were loaded before this attempt, and each round records the txs it submits.
+		// Read them again under the claim just renewed: building from an older read would mint a
+		// second election for a question that already has one, or miss the records to resolve.
 		if err := pw.reloadQuestions(); err != nil {
 			return nil, err
 		}
 		// then settle what earlier rounds or attempts submitted: a mined tx is adopted, a dead
 		// one released, and an unresolved question is resubmitted below at its record's nonce
-		resolution, err := a.resolvePublishTxs(pw.vp, pw.questions)
-		if err != nil {
+		if _, err := a.resolvePublishTxs(pw.vp, pw.questions); err != nil {
 			return nil, transient(fmt.Errorf("could not resolve submitted publish txs: %w", err))
 		}
 		pending := pw.pendingQuestions()
@@ -887,44 +892,19 @@ func (pw *publishWorker) run() (result *db.JobResult, err error) {
 			lastErr = fmt.Errorf("could not persist %d mined elections", len(pw.minedUnpersisted))
 			continue
 		}
-		// the nonce the resolution read is reused when it adopted nothing: nothing else submits for
-		// this organization while the worker holds its tx lock. After an adoption it is read again,
-		// since the adopted tx (this worker's own, from an earlier round) may have been mined after
-		// the resolution read it.
-		startNonce := resolution.accountNonce
-		if !resolution.nonceRead {
-			if startNonce, err = a.account.AccountNonce(pw.vp.OrgAddress); err != nil {
-				return nil, transient(fmt.Errorf("could not read account nonce: %w", err))
-			}
-		}
-		stxs, err := pw.buildBatch(pending, startNonce)
+		funded, err := pw.buildBatch(pending)
 		if err != nil {
 			return nil, err
 		}
-		// what is about to be submitted is recorded first, so a crash or a lost answer from here on
-		// can never let it be credited back or submitted twice while it may still mine. Each record
-		// carries the height it is submitted at, what its expiry is counted from: without one the
-		// round does not submit.
-		height, err := a.account.ChainHeight()
+		outcomes, err := pw.send(pending, funded)
 		if err != nil {
-			return nil, transient(fmt.Errorf("could not read the chain height: %w", err))
-		}
-		records := publishRecords(pending, stxs, startNonce, height)
-		if err := pw.recordSubmission(pending, records); err != nil {
 			return nil, err
 		}
-		pw.submitted = true
-		results, err := pw.submitBatch(stxs)
-		if err != nil {
-			// the request may have reached the node: every record stays, and the next round
-			// resubmits each question at the same nonce
-			log.Warnw("voting process batch submit failed, will retry", "processId", pw.vp.ID.Hex(),
-				"jobId", pw.jobID, "error", err)
-			// the transport error stays in the log: it can name internal node addresses
-			lastErr = fmt.Errorf("could not submit the election batch to the node")
-			continue
+		pw.recordBatchOutcome(pending, outcomes)
+		results := make([]account.BatchItemResult, len(outcomes))
+		for i := range outcomes {
+			results[i] = outcomes[i].Result
 		}
-		pw.recordBatchOutcome(pending, records, results)
 		if a.publishSubmittedHook != nil {
 			a.publishSubmittedHook()
 		}
@@ -1006,29 +986,173 @@ func (pw *publishWorker) pendingQuestions() []*db.VotingProcessQuestion {
 	return append(held, fresh...)
 }
 
-// publishRecords builds the record of each signed tx of a batch: its hash (sha256 of the signed
-// bytes, as the node computes it), its nonce, its question's metadata URL and the chain height it
-// is submitted at.
-func publishRecords(pending []*db.VotingProcessQuestion, stxs [][]byte, startNonce, height uint32) []db.PublishTx {
-	records := make([]db.PublishTx, len(stxs))
+// send sends pending's txs through the ledger: held questions are re-signed at their records' nonce
+// (Resubmit: the same-nonce rule), fresh ones take new nonces (Submit), each recorded on its question
+// first (recordSubmission). An error means nothing was sent.
+func (pw *publishWorker) send(pending []*db.VotingProcessQuestion, funded []*models.Tx) ([]orgtx.Outcome, error) {
+	nHeld := 0
+	for nHeld < len(pending) && len(pending[nHeld].PublishTxs) > 0 {
+		nHeld++
+	}
+	held, err := pw.heldRecords(pending[:nHeld])
+	if err != nil {
+		return nil, err
+	}
+	batch := func(qs []*db.VotingProcessQuestion, txs []*models.Tx) orgtx.Batch {
+		prepared := make([]orgtx.PreparedTx, len(qs))
+		for i, q := range qs {
+			prepared[i] = orgtx.PreparedTx{Kind: db.OrgTxPublish, JobID: pw.jobID, ProcessID: pw.vp.ID, QuestionID: q.ID}
+		}
+		return orgtx.Batch{
+			Org: pw.vp.OrgAddress, Txs: prepared, Sign: pw.a.signAt(pw.orgSigner, txs),
+			BeforeSend: func(recs []db.OrgTx) error { return pw.recordSubmission(qs, recs) },
+		}
+	}
+	var recorded []db.OrgTx
+	rb := batch(pending[:nHeld], funded[:nHeld])
+	record := rb.BeforeSend
+	rb.BeforeSend = func(recs []db.OrgTx) error {
+		if err := record(recs); err != nil {
+			return err
+		}
+		recorded = recs
+		return nil
+	}
+	out, err := pw.a.ledger.Resubmit(pw.a.ctx, rb, held)
+	if err != nil {
+		// Resubmit sends nothing on error, so what BeforeSend recorded would block the question until it expires
+		pw.dropUnsentPublishTxs(pending[:nHeld], recorded)
+		return nil, publishSendError(err)
+	}
+	fresh, err := pw.a.ledger.Submit(pw.a.ctx, batch(pending[nHeld:], funded[nHeld:]))
+	if err != nil {
+		if len(out) == 0 || errors.Is(err, errPublishClaimLost) {
+			return nil, publishSendError(err)
+		}
+		log.Warnw("could not send the fresh elections of a publish round, will retry", "processId", pw.vp.ID.Hex(),
+			"jobId", pw.jobID, "error", err)
+		fresh = make([]orgtx.Outcome, len(pending)-nHeld)
+		for i := range fresh {
+			fresh[i].Result.Status = account.BatchPending
+		}
+	}
+	return append(out, fresh...), nil
+}
+
+// publishSendError is the attempt's error for a round the ledger sent nothing of: transient, unless
+// the claim is lost.
+func publishSendError(err error) error {
+	if errors.Is(err, errPublishClaimLost) {
+		return err
+	}
+	var te transientPublishError
+	if errors.As(err, &te) {
+		return err
+	}
+	return transient(fmt.Errorf("could not send the election batch: %w", err))
+}
+
+// heldRecords returns, for each held question, the live ledger record at its records' nonce: the
+// one Resubmit re-signs. One that settled meanwhile is resolved again by the next attempt; a
+// question with none live (sent before the ledger, or its record died) gets one (adoptPublishTxs).
+func (pw *publishWorker) heldRecords(held []*db.VotingProcessQuestion) ([]db.OrgTx, error) {
+	if len(held) == 0 {
+		return nil, nil
+	}
+	ids := make([]bson.ObjectID, len(held))
+	for i, q := range held {
+		ids[i] = q.ID
+	}
+	live, err := pw.a.db.LiveOrgTxsOfQuestions(ids)
+	if err != nil {
+		return nil, transient(err)
+	}
+	recs := make([]db.OrgTx, len(held))
+	for i, q := range held {
+		k := slices.IndexFunc(live, func(r db.OrgTx) bool {
+			return r.QuestionID == q.ID && r.Kind == db.OrgTxPublish && r.Nonce == q.PublishTxs[0].Nonce
+		})
+		if k >= 0 {
+			recs[i] = live[k]
+			continue
+		}
+		rec, adopted, err := pw.adoptPublishTxs(q)
+		if err != nil {
+			return nil, transient(err)
+		}
+		if !adopted {
+			return nil, transient(fmt.Errorf("question %s holds a submitted tx at nonce %d the ledger no longer has live",
+				q.ID.Hex(), q.PublishTxs[0].Nonce))
+		}
+		recs[i] = rec
+	}
+	return recs, nil
+}
+
+// adoptPublishTxs records q's publish txs as a live ledger record at their nonce, reporting whether it
+// did: not when q has a live or mined publish record, or another record holds the nonce. A record of
+// unknown height (sent before the ledger) counts from the current one, so it does not expire at once.
+func (pw *publishWorker) adoptPublishTxs(q *db.VotingProcessQuestion) (db.OrgTx, bool, error) {
+	nonce := q.PublishTxs[0].Nonce
+	rec := db.OrgTx{
+		ID: bson.NewObjectID(), OrgAddress: pw.vp.OrgAddress, Nonce: nonce, Kind: db.OrgTxPublish, JobID: pw.jobID,
+		ProcessID: pw.vp.ID, QuestionID: q.ID, State: db.OrgTxLive, Attempt: 1, Adopted: true,
+	}
+	unknownHeight := false
+	for _, tx := range q.PublishTxs {
+		if tx.Nonce != nonce {
+			continue
+		}
+		rec.Hashes = append(rec.Hashes, tx.Hash)
+		rec.SubmittedHeight = max(rec.SubmittedHeight, tx.SubmittedHeight)
+		unknownHeight = unknownHeight || tx.SubmittedHeight == 0
+		if tx.SubmittedAt.After(rec.SubmittedAt) {
+			rec.SubmittedAt = tx.SubmittedAt
+		}
+	}
+	if unknownHeight {
+		height, err := pw.a.account.ChainHeight()
+		if err != nil {
+			return db.OrgTx{}, false, err
+		}
+		rec.SubmittedHeight = height
+	}
+	adopted, err := pw.a.db.AdoptPublishOrgTx(rec)
+	if errors.Is(err, db.ErrConflict) {
+		return db.OrgTx{}, false, nil
+	}
+	if err != nil {
+		return db.OrgTx{}, false, err
+	}
+	if adopted {
+		log.Infow("adopted a publish tx sent before the org tx ledger", "processId", pw.vp.ID.Hex(),
+			"questionId", q.ID.Hex(), "nonce", nonce)
+	}
+	return rec, adopted, nil
+}
+
+// publishRecords builds each question's record of the tx about to be sent for it: its newest hash
+// (sha256 of the signed bytes, as the node computes it), its nonce, its metadata URL and the chain
+// height it is sent at.
+func publishRecords(pending []*db.VotingProcessQuestion, recs []db.OrgTx) []db.PublishTx {
+	records := make([]db.PublishTx, len(recs))
 	now := time.Now()
-	for i, stx := range stxs {
-		hash := sha256.Sum256(stx)
+	for i, rec := range recs {
 		records[i] = db.PublishTx{
-			Hash:            internal.HexBytes(hash[:]),
-			Nonce:           startNonce + uint32(i),
+			Hash:            rec.Hashes[len(rec.Hashes)-1],
+			Nonce:           rec.Nonce,
 			MetadataURL:     pending[i].MetadataURL,
 			SubmittedAt:     now,
-			SubmittedHeight: height,
+			SubmittedHeight: rec.SubmittedHeight,
 		}
 	}
 	return records
 }
 
-// recordSubmission writes, before a batch is submitted: the process's PublishSubmitted flag, under
-// the claim just renewed, then each question's record. Any write that fails or matches nothing
-// stops the round before anything is submitted.
-func (pw *publishWorker) recordSubmission(pending []*db.VotingProcessQuestion, records []db.PublishTx) error {
+// recordSubmission writes, under the ledger's lock before recs are sent: the process's
+// PublishSubmitted flag, under the claim just renewed, then each question's record. Any write that
+// fails or matches nothing stops the round before anything is sent.
+func (pw *publishWorker) recordSubmission(pending []*db.VotingProcessQuestion, recs []db.OrgTx) error {
 	if err := pw.refreshClaim(); err != nil {
 		return err
 	}
@@ -1041,45 +1165,51 @@ func (pw *publishWorker) recordSubmission(pending []*db.VotingProcessQuestion, r
 	pw.vp.PublishSubmitted = true
 	// not owner-conditional: the claim just renewed and the org tx lock exclude another publisher,
 	// and the nonce filter turns a dispossessed worker's write into a no-op
-	for i, q := range pending {
-		if err := pw.a.db.AppendQuestionPublishTx(pw.vp.ID, q.ID, records[i]); err != nil {
-			return transient(fmt.Errorf("could not record the publish tx of question %s: %w", q.ID.Hex(), err))
+	records := publishRecords(pending, recs)
+	for i, rec := range records {
+		if err := pw.a.db.AppendQuestionPublishTx(pw.vp.ID, pending[i].ID, rec); err != nil {
+			// nothing is sent after this: drop what was recorded, or its question would hold a tx the
+			// ledger no longer has live and could not be resubmitted until it expires
+			pw.dropUnsentPublishTxs(pending[:i], recs[:i])
+			return transient(fmt.Errorf("could not record the publish tx of question %s: %w", pending[i].ID.Hex(), err))
 		}
 	}
+	pw.submitted = true
 	return nil
 }
 
-// submitBatch submits a signed batch, or fails as publishSubmitFault says (a test seam).
-func (pw *publishWorker) submitBatch(stxs [][]byte) ([]account.BatchItemResult, error) {
-	if pw.a.publishSubmitFault != nil {
-		if err := pw.a.publishSubmitFault(); err != nil {
-			return nil, err
+// dropUnsentPublishTxs removes from each question the newest publish tx of its record, never sent.
+func (pw *publishWorker) dropUnsentPublishTxs(qs []*db.VotingProcessQuestion, recs []db.OrgTx) {
+	for k := range recs {
+		if e := pw.a.db.RemoveQuestionPublishTx(qs[k].ID, recs[k].Hashes[len(recs[k].Hashes)-1]); e != nil {
+			log.Warnw("could not drop an unsent publish tx record", "questionId", qs[k].ID.Hex(), "error", e)
 		}
 	}
-	return pw.a.account.SubmitSignedTxBatch(stxs)
 }
 
-// recordBatchOutcome applies the node's answer to the records: a submitted item gets the election
-// id the node predicted, and an item that never entered the mempool (pending, or failed other
-// than as already cached) loses its record at once. A result count that does not match the batch
-// cannot be bound to its questions, so every record is kept. Best effort: a record left behind
-// only stays unresolved until the chain settles it.
-func (pw *publishWorker) recordBatchOutcome(
-	pending []*db.VotingProcessQuestion, records []db.PublishTx, results []account.BatchItemResult,
-) {
-	if len(results) != len(pending) {
+// recordBatchOutcome applies the node's answer to the records, best effort: a submitted item gets the
+// predicted election id, one refused or never sent (its ledger record dead) loses its record, and a live one, or
+// a batch whose results cannot be bound to its questions, keeps them until the chain settles them.
+func (pw *publishWorker) recordBatchOutcome(pending []*db.VotingProcessQuestion, outcomes []orgtx.Outcome) {
+	if len(outcomes) != len(pending) {
 		return
 	}
-	for i, res := range results {
-		q, hash := pending[i], records[i].Hash
+	for i, o := range outcomes {
+		if len(o.Record.Hashes) == 0 {
+			continue // never recorded
+		}
+		q, hash := pending[i], o.Record.Hashes[len(o.Record.Hashes)-1]
 		var err error
 		switch {
-		case res.Status == account.BatchSubmitted:
-			if len(res.UpstreamID) > 0 {
-				err = pw.a.db.SetQuestionPublishTxUpstreamID(q.ID, hash, res.UpstreamID)
+		case o.Result.Status == account.BatchSubmitted:
+			if len(o.Result.UpstreamID) > 0 {
+				err = pw.a.db.SetQuestionPublishTxUpstreamID(q.ID, hash, o.Result.UpstreamID)
 			}
-		case res.Status == account.BatchFailed && res.InCache:
-			// the node holds these very bytes: they may still mine
+		case o.Result.Status == account.BatchFailed && !o.Result.InCache && account.CheckTxRejected(o.Result.Err):
+			// a refused resend's height must not push back the expiry of the versions that may still mine
+			err = pw.a.db.RemoveQuestionPublishTx(q.ID, hash)
+		case o.Record.State == db.OrgTxLive:
+			// the node may hold these very bytes (cached, or an answer lost): they may mine
 		default:
 			err = pw.a.db.RemoveQuestionPublishTx(q.ID, hash)
 		}
@@ -1178,27 +1308,17 @@ func anyMined(questions []db.VotingProcessQuestion) bool {
 	return false
 }
 
-// buildBatch builds, funds, permission-checks and signs a NEW_PROCESS tx per pending
-// question with contiguous nonces starting at startNonce. A question that is not permitted
-// fails the whole attempt with an error (nothing is partially submitted).
-func (pw *publishWorker) buildBatch(
-	pending []*db.VotingProcessQuestion, startNonce uint32,
-) (stxs [][]byte, err error) {
+// buildBatch builds, funds and permission-checks a NEW_PROCESS tx per pending question, unsigned:
+// the ledger hands out the nonces as it signs them. A question that is not permitted fails the
+// whole attempt with an error (nothing is partially submitted).
+func (pw *publishWorker) buildBatch(pending []*db.VotingProcessQuestion) (funded []*models.Tx, err error) {
 	a := pw.a
-	stxs = make([][]byte, 0, len(pending))
+	funded = make([]*models.Tx, 0, len(pending))
 	initialStatus, err := account.ParseInitialStatus(pw.vp.InitialStatus)
 	if err != nil {
 		return nil, err
 	}
-	for i, q := range pending {
-		nonce := startNonce + uint32(i)
-		// the same-nonce rule: a question holding records is resubmitted only at their nonce, and
-		// those nonces are contiguous from the account's. A mismatch means the chain moved since
-		// it was resolved; the next attempt resolves again.
-		if len(q.PublishTxs) > 0 && q.PublishTxs[0].Nonce != nonce {
-			return nil, transient(fmt.Errorf("question %s holds a submitted tx at nonce %d, not %d",
-				q.ID.Hex(), q.PublishTxs[0].Nonce, nonce))
-		}
+	for _, q := range pending {
 		ep, err := electionParamsForQuestion(pw.vp, q, pw.census)
 		if err != nil {
 			return nil, err
@@ -1219,7 +1339,6 @@ func (pw *publishWorker) buildBatch(
 			CensusURI:     a.serverURL,
 			Anonymous:     pw.census.Anonymous,
 			MetadataURL:   q.MetadataURL,
-			Nonce:         &nonce,
 			InitialStatus: initialStatus,
 		})
 		if err != nil {
@@ -1241,13 +1360,9 @@ func (pw *publishWorker) buildBatch(
 			}
 			return nil, fmt.Errorf("voting process publish not permitted")
 		}
-		stx, err := a.account.SignTransaction(fundedTx, pw.orgSigner)
-		if err != nil {
-			return nil, err
-		}
-		stxs = append(stxs, stx)
+		funded = append(funded, fundedTx)
 	}
-	return stxs, nil
+	return funded, nil
 }
 
 // confirmBatch waits for each submitted item to mine and persists the question's on-chain
@@ -1277,6 +1392,11 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 				log.Warnw("voting process election already pending on the node, will retry",
 					"processId", pw.vp.ID.Hex(), "jobId", pw.jobID, "questionId", id, "error", res.Err)
 				cause = fmt.Errorf("election for question %s already submitted, awaiting confirmation", id)
+			} else if !account.CheckTxRejected(res.Err) {
+				// undecided: the tx may still mine
+				log.Warnw("voting process election not confirmed by the node yet, will retry",
+					"processId", pw.vp.ID.Hex(), "jobId", pw.jobID, "questionId", id, "error", res.Err)
+				cause = fmt.Errorf("election for question %s sent, awaiting confirmation", id)
 			} else {
 				log.Warnw("voting process election rejected by the node, will retry",
 					"processId", pw.vp.ID.Hex(), "jobId", pw.jobID, "questionId", id, "error", res.Err)
@@ -1299,6 +1419,14 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 			allConfirmed = false
 			continue
 		}
+		// the node predicts the id from mined state plus the item's place in its own batch, wrong while
+		// other NEW_PROCESS txs of the org are unmined: trust it only when it is this question's election,
+		// else the next round adopts the election by metadata URL (resolvePublishTxs)
+		if !pw.isOwnElection(pending[i], res.UpstreamID) {
+			cause = fmt.Errorf("election for question %s mined, its id is resolved in the next round", id)
+			allConfirmed = false
+			continue
+		}
 		// the election is confirmed on chain: record it in memory first (minedUnpersisted),
 		// then persist. If the DB write keeps failing the question is NOT retried as a new
 		// submission — the next rounds only retry the write — or every DB hiccup after a
@@ -1314,17 +1442,22 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 
 // setVotingProcessQuestionsStatusHandler changes the on-chain status of many questions.
 //
-//	@Summary	Change status of many questions
-//	@Tags		processes
-//	@Accept		json
-//	@Produce	json
-//	@Security	BearerAuth
-//	@Param		processId	path		string								true	"Process ID"
-//	@Param		request		body		apicommon.SetQuestionsStatusRequest	true	"Target status + questions"
-//	@Success	202			{object}	apicommon.EnqueuedResponse
-//	@Failure	400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
-//	@Failure	503			{object}	errors.Error	"Organization transaction in progress (50303), or tx queue full"
-//	@Router		/processes/{processId}/questions/status [put]
+//	@Summary		Change status of many questions
+//	@Description	Sends one SET_PROCESS_STATUS transaction per question that is not already in the status, in one
+//	@Description	batch, and answers 202 at once. The job completes once they are mined (normally within two blocks);
+//	@Description	a dropped transaction fails its entry after up to about 15 minutes, or longer while the organization
+//	@Description	recovers one, so keep polling.
+//	@Tags			processes
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			processId	path		string								true	"Process ID"
+//	@Param			request		body		apicommon.SetQuestionsStatusRequest	true	"Target status + questions"
+//	@Success		202			{object}	apicommon.EnqueuedResponse
+//	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
+//	@Failure		409			{object}	errors.Error	"A previous change of a question is not mined yet (40905); retry in a few seconds"
+//	@Failure		503			{object}	errors.Error	"Org txs busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
+//	@Router			/processes/{processId}/questions/status [put]
 func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
 	if !ok {
@@ -1344,24 +1477,26 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	targets := selectStatusTargets(questions, req.Questions)
-	a.enqueueStatusChange(w, r, vp, targets, status)
+	a.changeQuestionsStatus(w, r, vp, selectStatusTargets(questions, req.Questions), status)
 }
 
 // setVotingProcessQuestionStatusHandler changes the on-chain status of one question.
 //
-//	@Summary	Change status of one question
-//	@Tags		processes
-//	@Accept		json
-//	@Produce	json
-//	@Security	BearerAuth
-//	@Param		processId	path		string								true	"Process ID"
-//	@Param		questionId	path		string								true	"Question ID"
-//	@Param		request		body		apicommon.SetProcessStatusRequest	true	"Target status"
-//	@Success	202			{object}	apicommon.EnqueuedResponse
-//	@Failure	400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
-//	@Failure	503			{object}	errors.Error	"Organization transaction in progress (50303), or tx queue full"
-//	@Router		/processes/{processId}/questions/{questionId}/status [put]
+//	@Summary		Change status of one question
+//	@Description	Sends the SET_PROCESS_STATUS transaction and answers 202 at once; the job completes once it is
+//	@Description	mined (see the many-questions endpoint).
+//	@Tags			processes
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			processId	path		string								true	"Process ID"
+//	@Param			questionId	path		string								true	"Question ID"
+//	@Param			request		body		apicommon.SetProcessStatusRequest	true	"Target status"
+//	@Success		202			{object}	apicommon.EnqueuedResponse
+//	@Failure		400			{object}	errors.Error	"Invalid status, or a question in a terminal status cannot change"
+//	@Failure		409			{object}	errors.Error	"A previous change of the question is not mined yet (40905); retry in a few seconds"
+//	@Failure		503			{object}	errors.Error	"Org txs busy for 10 s, or recovering a dropped one (50303); retry after Retry-After"
+//	@Router			/processes/{processId}/questions/{questionId}/status [put]
 func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
 	if !ok {
@@ -1396,7 +1531,7 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	a.enqueueStatusChange(w, r, vp, targets, status)
+	a.changeQuestionsStatus(w, r, vp, targets, status)
 }
 
 // authorizeStatusChange loads the process + questions and checks the caller's role.
@@ -1445,17 +1580,10 @@ func selectStatusTargets(
 	return targets
 }
 
-// enqueueStatusChange builds+submits a SET_PROCESS_STATUS tx per published target question
-// on the tx worker pool, serialized under the org lock, and updates the stored status.
-//
-// Each question's outcome is recorded individually in the job result (result.questions): a
-// chain rejection of one question no longer abandons the rest of the batch. A question that
-// is already in the requested status is a successful no-op — the chain would reject the
-// redundant transition, so submitting it would make a retry of a half-applied batch fail
-// forever. A question in a terminal status (ENDED/CANCELED/RESULTS) that is asked for a
-// different one is an invalid transition and rejects the whole batch with 400 before
-// anything is submitted.
-func (a *API) enqueueStatusChange(
+// changeQuestionsStatus sends a SET_PROCESS_STATUS tx per published target not already in status
+// (a no-op: the chain refuses it), in one ledger batch, and answers 202 with the job. A terminal
+// target refuses the request with 400, one with a change still being applied with 409.
+func (a *API) changeQuestionsStatus(
 	w http.ResponseWriter, r *http.Request, vp *db.VotingProcess,
 	targets []db.VotingProcessQuestion, status models.ProcessStatus,
 ) {
@@ -1469,11 +1597,104 @@ func (a *API) enqueueStatusChange(
 		errors.ErrMalformedBody.Withf("no published questions to update").Write(w)
 		return
 	}
+	// a target with a change still being confirmed has a stored status about to move: refuse before
+	// judging no-ops, then judge them on a read made after that check
+	ids := make([]bson.ObjectID, len(published))
+	for i := range published {
+		ids[i] = published[i].ID
+	}
+	// a drain outranks a pending change, as Submit checks: its cause is often one of these targets
+	draining, err := a.db.OrgTxDraining(vp.OrgAddress)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	if draining {
+		writeAPIError(w, orgtx.ErrDraining)
+		return
+	}
+	busy, err := a.db.HasUnappliedOrgTx(ids, false)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	if busy {
+		errors.ErrQuestionChangePending.Write(w)
+		return
+	}
+	fresh, err := a.db.QuestionsByProcess(vp.ID)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	for i := range published {
+		if k := slices.IndexFunc(fresh, func(q db.VotingProcessQuestion) bool { return q.ID == published[i].ID }); k >= 0 {
+			published[i].Status = fresh[k].Status
+		}
+	}
 	// stored uppercase to match the vochain (status.String() is already uppercase).
 	statusStr := status.String()
-	// validate every transition before submitting anything, and set aside the no-ops.
-	entries := make([]db.QuestionJobResult, len(published))
-	toSubmit := make([]int, 0, len(published))
+	entries, toSubmit, ok := classifyStatusTargets(w, published, statusStr)
+	if !ok {
+		return
+	}
+	org, err := a.db.Organization(vp.OrgAddress)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	jobID, err := apicommon.NewJobID()
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	if len(toSubmit) == 0 {
+		// everything is already in the requested status: an empty batch, which FinishJob completes
+		a.submitLedgerJob(w, r, ledgerJob{
+			jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address,
+			result: &db.JobResult{Status: statusStr, Questions: entries}, batch: orgtx.Batch{Org: org.Address},
+		})
+		return
+	}
+	orgSigner, err := account.OrganizationSigner(a.secret, org.SignerSeedValue(), org.Nonce)
+	if err != nil {
+		errors.ErrGenericInternalServerError.Withf("could not restore organization signer: %v", err).Write(w)
+		return
+	}
+	// prepared before the ledger's lock: building and funding read the chain
+	var txs []orgtx.PreparedTx
+	var funded []*models.Tx
+	for _, i := range toSubmit {
+		q := &published[i]
+		tx, err := a.account.BuildSetProcessStatusTx(q.UpstreamID, status)
+		if err == nil {
+			tx, _, err = a.account.FundTransaction(tx, org.Address)
+		}
+		if err != nil {
+			log.Warnw("could not prepare a status change", "question", q.ID.Hex(), "error", err)
+			entries[i].Status, entries[i].Error = db.JobStatusFailed, prepareTxFailed
+			continue
+		}
+		funded = append(funded, tx)
+		txs = append(txs, orgtx.PreparedTx{
+			Kind: db.OrgTxStatus, JobID: jobID, ProcessID: vp.ID, QuestionID: q.ID, Target: statusStr,
+		})
+	}
+	a.submitLedgerJob(w, r, ledgerJob{
+		jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address,
+		result: &db.JobResult{Status: statusStr, Questions: entries},
+		batch:  orgtx.Batch{Org: org.Address, Txs: txs, Sign: a.signAt(orgSigner, funded)},
+	})
+}
+
+// classifyStatusTargets validates every transition before anything is submitted and sets aside
+// the no-ops, returning the job entries and the indexes to submit. It answers 400 and reports
+// false when a target in a terminal status is asked for a different one.
+func classifyStatusTargets(
+	w http.ResponseWriter, published []db.VotingProcessQuestion, statusStr string,
+) (entries []db.QuestionJobResult, toSubmit []int, ok bool) {
+	entries = make([]db.QuestionJobResult, len(published))
+	toSubmit = make([]int, 0, len(published))
 	for i := range published {
 		q := &published[i]
 		entries[i] = db.QuestionJobResult{QuestionID: q.ID.Hex()}
@@ -1487,126 +1708,13 @@ func (a *API) enqueueStatusChange(
 			errors.ErrMalformedBody.Withf(
 				"question %s is %s and cannot change to %s", q.ID.Hex(), q.Status, statusStr,
 			).Write(w)
-			return
+			return nil, nil, false
 		default:
 			entries[i].Status = db.JobStatusPending
 			toSubmit = append(toSubmit, i)
 		}
 	}
-	org, err := a.db.Organization(vp.OrgAddress)
-	if err != nil {
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-		return
-	}
-	if len(toSubmit) == 0 {
-		// everything is already in the requested status: record a completed job with the
-		// per-question outcomes without touching the lock, the queue or the chain.
-		jobID, err := apicommon.NewJobID()
-		if err != nil {
-			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-			return
-		}
-		result := &db.JobResult{Status: statusStr, Questions: entries}
-		if err := a.db.CreateTxJobWithResult(jobID, db.JobTypeSetProcessStatus, org.Address, result); err != nil {
-			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-			return
-		}
-		if err := a.db.SetJobStatus(jobID, db.JobStatusCompleted, result, ""); err != nil {
-			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-			return
-		}
-		apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
-		return
-	}
-	orgSigner, err := account.OrganizationSigner(a.secret, org.SignerSeedValue(), org.Nonce)
-	if err != nil {
-		errors.ErrGenericInternalServerError.Withf("could not restore organization signer: %v", err).Write(w)
-		return
-	}
-	// the lock comes before the job: a caller refused for a busy organization gets a clear
-	// 503 and no job row is left behind.
-	orgLock, err := a.orgTxLocks.lockCtx(r.Context(), org.Address)
-	if err != nil {
-		writeAPIError(w, err)
-		return
-	}
-	jobID, err := apicommon.NewJobID()
-	if err != nil {
-		orgLock.Unlock()
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-		return
-	}
-	if err := a.db.CreateTxJob(jobID, db.JobTypeSetProcessStatus, org.Address); err != nil {
-		orgLock.Unlock()
-		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
-		return
-	}
-	run := func() (*db.JobResult, error) {
-		defer orgLock.Unlock()
-		failed := 0
-		for _, i := range toSubmit {
-			if err := a.submitStatusChange(orgSigner, &published[i], status, statusStr); err != nil {
-				entries[i].Status = db.JobStatusFailed
-				entries[i].Error = err.Error()
-				failed++
-				continue
-			}
-			entries[i].Status = db.JobStatusCompleted
-		}
-		result := &db.JobResult{Status: statusStr, Questions: entries}
-		if failed > 0 {
-			return result, fmt.Errorf("%d of %d questions failed to change status", failed, len(toSubmit))
-		}
-		return result, nil
-	}
-	// record keeps the per-question entries on the job even when the task fails as a
-	// whole; the default recorder would drop the result of a failed task.
-	record := func(result *db.JobResult, runErr error) {
-		jobStatus, errMsg := db.JobStatusCompleted, ""
-		if runErr != nil {
-			jobStatus, errMsg = db.JobStatusFailed, runErr.Error()
-		}
-		if e := a.db.SetJobStatus(jobID, jobStatus, result, errMsg); e != nil {
-			log.Warnw("could not record status change job", "jobId", jobID, "error", e)
-		}
-	}
-	if !a.enqueueTx(txTask{jobID: jobID, run: run, record: record}) {
-		orgLock.Unlock()
-		if e := a.db.SetJobStatus(jobID, db.JobStatusFailed, nil, "tx queue full"); e != nil {
-			log.Warnw("could not mark job failed after full queue", "error", e)
-		}
-		errors.ErrTxQueueFull.Write(w)
-		return
-	}
-	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: jobID})
-}
-
-// submitStatusChange builds, funds, signs and submits one SET_PROCESS_STATUS tx and records
-// the question's new stored status on success (confirmed in the background by the status
-// syncer, which corrects the optimistic write if the tx never reaches the requested status).
-func (a *API) submitStatusChange(
-	orgSigner *ethereum.SignKeys, q *db.VotingProcessQuestion, status models.ProcessStatus, statusStr string,
-) error {
-	tx, err := a.account.BuildSetProcessStatusTx(orgSigner.Address(), q.UpstreamID, status)
-	if err != nil {
-		return err
-	}
-	fundedTx, _, err := a.account.FundTransaction(tx, orgSigner.Address())
-	if err != nil {
-		return err
-	}
-	stx, err := a.account.SignTransaction(fundedTx, orgSigner)
-	if err != nil {
-		return err
-	}
-	if _, err := a.account.SubmitSignedTx(stx); err != nil {
-		return err
-	}
-	if err := a.db.SetQuestionStatus(q.ID, statusStr); err != nil {
-		log.Warnw("could not persist question status", "error", err)
-	}
-	a.enqueueConfirm(q.UpstreamID, statusStr)
-	return nil
+	return entries, toSubmit, true
 }
 
 // parseProcessStatus maps a status string to the on-chain enum. Input is accepted case-insensitively

@@ -13,6 +13,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/pricing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -418,50 +419,70 @@ func shortenOrgTxLockWait(t *testing.T) {
 	t.Cleanup(func() { orgTxLockTimeout = restore })
 }
 
-// TestPublishBusyOrgLockDebitsNothing: a publish that finds its organization's tx lock busy is
-// refused with 503 before the wallet is charged: no payment, no history row, the claim released.
-func TestPublishBusyOrgLockDebitsNothing(t *testing.T) {
+// TestPublishWhileOrgLockBusy: a publish does not wait for its organization's tx lock in the
+// request: it answers 202 while the lock is held, and debits once when its job completes. An
+// organization recovering a dropped tx refuses it with 503 before anything is debited.
+func TestPublishWhileOrgLockBusy(t *testing.T) {
 	c := qt.New(t)
 	installFakePaymentGW(t)
-	shortenOrgTxLockWait(t)
 	token := testCreateUser(t, "publishbusylock1")
 	orgAddress := testCreateProvisionedOrganization(t, token)
 	pid := newPricedVotingProcess(t, token, orgAddress)
 	fundWallet(t, orgAddress, pricedProcessCents)
 
-	lock := testAPI.orgTxLocks.lock(orgAddress)
+	cause := drainOrgTxs(t, orgAddress)
 	requestAndAssertError(errors.ErrOrgTxBusy, t, http.MethodPost, token, nil, "processes", pid, "publish")
-	lock.Unlock()
 	assertWallet(t, orgAddress, pricedProcessCents, db.WalletEntryPayment, 0)
 	_, err := testDB.ProcessPayment(objectID(c, pid))
 	c.Assert(err, qt.ErrorIs, db.ErrNotFound)
 	vp, err := testDB.VotingProcess(objectID(c, pid))
 	c.Assert(err, qt.IsNil)
 	c.Assert(vp.PublishInProgress(), qt.IsFalse)
+	cause()
 
-	job := enqueueAndPollJob(t, http.MethodPost, token, nil, "processes", pid, "publish")
+	lock := testAPI.orgTxLocks.lock(orgAddress)
+	enq := requestAndParseWithAssertCode[apicommon.EnqueuedResponse](
+		http.StatusAccepted, t, http.MethodPost, token, nil, "processes", pid, "publish")
+	lock.Unlock()
+	job := pollJob(t, enq.JobID)
 	c.Assert(job.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("publish job error: %s", job.Errors))
 	assertWallet(t, orgAddress, 0, db.WalletEntryPayment, 1)
 }
 
-// TestTopUpWebhookBusyOrgLockRedelivers: a credited top-up whose publish finds the organization's
-// tx lock busy debits nothing and answers 500, the payment left consumed and pending; Stripe's
-// redelivery of the same event publishes it, debiting once.
-func TestTopUpWebhookBusyOrgLockRedelivers(t *testing.T) {
+// drainOrgTxs puts the organization in drain behind a record that never mines nor expires (its
+// submit height is far ahead), and returns what ends the drain.
+func drainOrgTxs(t *testing.T, org common.Address) func() {
+	t.Helper()
+	c := qt.New(t)
+	rec := db.OrgTx{
+		ID: bson.NewObjectID(), OrgAddress: org, Nonce: 1 << 30, Hashes: []internal.HexBytes{{1}}, SubmittedHeight: 1 << 31,
+		Kind: db.OrgTxStatus, State: db.OrgTxLive, Attempt: 1, SubmittedAt: time.Now(),
+	}
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{rec}), qt.IsNil)
+	c.Assert(func() error { _, err := testDB.SetOrgTxDrainCause(rec.ID); return err }(), qt.IsNil)
+	return func() {
+		c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}, db.OrgTxRejected, ""), qt.IsNil)
+		c.Assert(testDB.ClearOrgTxDrain(org), qt.IsNil)
+		c.Assert(testDB.MarkOrgTxHandled(rec.ID), qt.IsNil)
+	}
+}
+
+// TestTopUpWebhookDrainingOrgRedelivers: a credited top-up whose publish finds its organization
+// recovering a dropped tx debits nothing and answers 500, the payment left consumed and pending;
+// Stripe's redelivery once the drain ended publishes it, debiting once.
+func TestTopUpWebhookDrainingOrgRedelivers(t *testing.T) {
 	c := qt.New(t)
 	installStripeWebhookService(t)
 	fake := installFakePaymentGW(t)
-	shortenOrgTxLockWait(t)
-	token := testCreateUser(t, "webhookbusylock1")
+	token := testCreateUser(t, "webhookdraining1")
 	orgAddress := testCreateProvisionedOrganization(t, token)
 	pid := newPricedVotingProcess(t, token, orgAddress)
 	_, paid := openProcessTopUp(t, fake, token, pid)
-	eventID := "evt_busy_" + pid
+	eventID := "evt_draining_" + pid
 
-	lock := testAPI.orgTxLocks.lock(orgAddress)
+	endDrain := drainOrgTxs(t, orgAddress)
 	c.Assert(postSignedStripeEvent(t, testWebhookSecret, eventID, "checkout.session.completed", paid),
 		qt.Equals, http.StatusInternalServerError)
-	lock.Unlock()
 	assertWallet(t, orgAddress, pricedProcessCents, db.WalletEntryTopUp, 1)
 	assertWallet(t, orgAddress, pricedProcessCents, db.WalletEntryPayment, 0)
 	payment, err := testDB.ProcessPayment(objectID(c, pid))
@@ -470,6 +491,7 @@ func TestTopUpWebhookBusyOrgLockRedelivers(t *testing.T) {
 	c.Assert(payment.Consumed, qt.IsTrue)
 	c.Assert(payment.TopUpRefusal, qt.IsNil) // not a refusal: Stripe redelivers
 
+	endDrain()
 	c.Assert(postSignedStripeEvent(t, testWebhookSecret, eventID, "checkout.session.completed", paid),
 		qt.Equals, http.StatusOK)
 	pollProcessPublished(t, token, pid)

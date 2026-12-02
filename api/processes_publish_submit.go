@@ -9,6 +9,7 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	dvoteapi "go.vocdoni.io/dvote/api"
 	"go.vocdoni.io/dvote/log"
 )
@@ -19,18 +20,9 @@ var errPublishNotSettled = errors.ErrPublishInProgress.Withf(
 	"a submitted election of the draft is not settled on chain yet; " +
 		"publish the draft again (it adopts or resubmits at no new charge) or retry later")
 
-const (
-	// publishTxMempoolTTL is the number of blocks the node keeps a tx in its mempool before it is
-	// dropped: vochain's transactionBlocksTTL (dvote vochain/app.go), 6 * 10 blocks.
-	publishTxMempoolTTL = 60
-	// publishTxExpiryMargin is the number of blocks past the TTL before a record none of whose
-	// hashes is in a block is declared dead by height: room for a tx that reached the node later
-	// than the height its record carries, or that a peer re-gossiped.
-	publishTxExpiryMargin = 120
-	// publishTxClockSkew is how much earlier than its record's submit time an election the record
-	// created may have been created on chain: the service and the chain clocks are not the same.
-	publishTxClockSkew = time.Hour
-)
+// publishTxClockSkew is how much earlier than its record's submit time an election the record
+// created may have been created on chain: the service and the chain clocks are not the same.
+const publishTxClockSkew = time.Hour
 
 // publishTxChain is what resolvePublishTxs asks the chain: *account.Account in production, a fake
 // in tests (API.publishChainOverride).
@@ -78,11 +70,6 @@ func publishTxHashes(questions []db.VotingProcessQuestion) []string {
 type publishResolution struct {
 	// unresolved reports that some question is left unresolved or the process flag stays set
 	unresolved bool
-	// accountNonce is the organization's account nonce the resolution read, valid when nonceRead:
-	// a publish round that submits next reuses it instead of reading it again. An adoption clears
-	// nonceRead: the adopted tx may have consumed its nonce after accountNonce was read.
-	accountNonce uint32
-	nonceRead    bool
 }
 
 // asUnresolved returns r marked unresolved.
@@ -95,7 +82,7 @@ func (r publishResolution) asUnresolved() publishResolution {
 // questions of vp that have no election yet (db.PublishTx). Per question: a mined record is
 // adopted (its election recorded on the question, as persistPublished does); records none of
 // which mined are dead and dropped once the account nonce moved past theirs, or once the chain is
-// publishTxMempoolTTL + publishTxExpiryMargin blocks past the height they were submitted at (the
+// orgtx.MempoolTTL + orgtx.PublishExpiryMargin blocks past the height they were submitted at (the
 // mempool dropped them); anything else is unresolved. Once no question holds records, vp's
 // PublishSubmitted flag is cleared.
 //
@@ -129,7 +116,6 @@ func (a *API) resolvePublishTxs(vp *db.VotingProcess, questions []db.VotingProce
 				"processId", vp.ID.Hex(), "error", err)
 			return res.asUnresolved(), nil
 		}
-		res.accountNonce, res.nonceRead = accNonce, true
 		// the height is read at most once, and only when a question needs it
 		chainHeight := sync.OnceValues(chain.ChainHeight)
 		for _, q := range held {
@@ -141,11 +127,6 @@ func (a *API) resolvePublishTxs(vp *db.VotingProcess, questions []db.VotingProce
 			}
 			if !settled {
 				res.unresolved = true
-			}
-			if len(q.UpstreamID) > 0 {
-				// adopted: its tx may have been mined between the nonce read and the hash lookup (a
-				// tx of this worker's that outlived WaitTxMined), so the nonce read is not reused
-				res.nonceRead = false
 			}
 		}
 	}
@@ -176,7 +157,7 @@ type questionResolution struct {
 }
 
 // publishTxsExpired reports whether every record of q was submitted so long ago, in blocks, that
-// the node's mempool has dropped it: the chain is past publishTxMempoolTTL + publishTxExpiryMargin
+// the node's mempool has dropped it: the chain is past orgtx.MempoolTTL + orgtx.PublishExpiryMargin
 // blocks after the newest submit height. Height, not wall-clock time, so a halted chain never
 // expires a tx the mempool still holds. A record without a submit height never expires, and an
 // unreadable height is an error: not expired.
@@ -192,7 +173,7 @@ func (r questionResolution) publishTxsExpired() (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("could not read the chain height: %w", err)
 	}
-	return height > newest+publishTxMempoolTTL+publishTxExpiryMargin, nil
+	return height > newest+orgtx.MempoolTTL+orgtx.PublishExpiryMargin, nil
 }
 
 // resolveQuestionPublishTxs resolves one question's records (see resolvePublishTxs), reporting
