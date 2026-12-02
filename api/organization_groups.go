@@ -10,6 +10,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/pricing"
 	"go.vocdoni.io/dvote/log"
 )
 
@@ -264,6 +265,12 @@ func (a *API) createOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
+//	@Description	With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
+//	@Description	census growth is debited from the payer's wallet instead of refused, in one step for every
+//	@Description	process it reaches, and checked before anything is debited: chargedCents is what was debited
+//	@Description	(0 when nothing was due). A wallet that falls short gets the 402 above.
+//	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
+//	@Description	leaves out (reported in errors); the size paid for stays available.
 //	@Description	409 (40903) while a process built on a census the change grows holds its publish claim:
 //	@Description	nothing is written; retry once the claim is released: when its publish job ends, or up to 15
 //	@Description	minutes after a service restart (PublishStaleAfter), as for POST /processes/{processId}/publish.
@@ -372,9 +379,21 @@ func (a *API) updateOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 		return
 	}
 	defer growthLock.Unlock()
-	if err := a.preflightCensusGrowth(org, group.CensusIDs, len(addedMembers)); err != nil {
-		writeAPIError(w, err)
-		return
+	var charged *pricing.Cents
+	if toUpdate.Charge == nil {
+		if err := a.preflightCensusGrowth(org, group.CensusIDs, len(addedMembers)); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	} else {
+		cents, err := a.chargeGroupUpdate(r, chargedGroupUpdate{
+			user: user, org: org, group: group, req: &toUpdate, added: addedMembers,
+		})
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		charged = &cents
 	}
 
 	resp, err := a.addGroupMembers(org, group, groupUpdate{
@@ -385,12 +404,58 @@ func (a *API) updateOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 		writeAPIError(w, err)
 		return
 	}
-	// the endpoint answered a bare OK before; it still does when there is nothing to report
-	if len(resp.CensusJobIDs) == 0 && len(resp.Errors) == 0 {
+	resp.ChargedCents = charged
+	// nothing to report: keep the bare OK existing clients expect
+	if charged == nil && len(resp.CensusJobIDs) == 0 && len(resp.Errors) == 0 {
 		apicommon.HTTPWriteOK(w)
 		return
 	}
 	apicommon.HTTPWriteJSON(w, resp)
+}
+
+// chargedGroupUpdate is a group update sent with charge, under censusGrowthLocks: added are the
+// members it adds that the group does not hold yet.
+type chargedGroupUpdate struct {
+	user  *db.User
+	org   *db.Organization
+	group *db.OrganizationMemberGroup
+	req   *apicommon.UpdateOrganizationMemberGroupsRequest
+	added []string
+}
+
+// chargeGroupUpdate pays the census growth of a charged group update (payGrowth), exact: only the
+// added members not in each census yet. Everything that can refuse the update runs before the
+// payment: the auto group's membership, the size cap, and that every added id is a member.
+func (a *API) chargeGroupUpdate(r *http.Request, c chargedGroupUpdate) (pricing.Cents, error) {
+	if c.group.IsAutoGroup && (len(c.req.AddMembers) > 0 || len(c.req.RemoveMembers) > 0) {
+		return 0, errors.ErrAutoGroupMembersCannotBeModified
+	}
+	if len(c.added) > db.MaxGrowthOpMemberIDs {
+		return 0, errors.ErrInvalidData.Withf("a charged group update adds at most %d members", db.MaxGrowthOpMemberIDs)
+	}
+	if len(c.req.AddMembers) > 0 {
+		if err := a.db.ValidateOrgMembers(c.org.Address, c.req.AddMembers); err != nil {
+			if errors.Is(err, db.ErrInvalidData) {
+				return 0, errors.ErrInvalidData.WithErr(err)
+			}
+			return 0, err
+		}
+	}
+	bill, err := a.censusGrowthBill(growthScope{org: c.org, censusIDs: c.group.CensusIDs, memberIDs: c.added})
+	if err != nil {
+		return 0, err
+	}
+	if len(bill.Lines) > 0 {
+		if err := growthChargeAuth(r, c.user, c.org.Address); err != nil {
+			return 0, err
+		}
+	}
+	if len(c.added) > 0 && len(c.group.CensusIDs) > 0 {
+		if err := a.signerPreflight(c.org); err != nil {
+			return 0, err
+		}
+	}
+	return a.payGrowth(r.Context(), bill)
 }
 
 // groupUpdate is a group write: its info, the members it adds and removes, and propagate, the

@@ -12,6 +12,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/notifications/mailtemplates"
+	"github.com/vocdoni/saas-backend/pricing"
 	"go.vocdoni.io/dvote/log"
 	"go.vocdoni.io/dvote/util"
 )
@@ -407,6 +408,12 @@ func (a *API) addOrganizationMembersHandler(w http.ResponseWriter, r *http.Reque
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
+//	@Description	With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
+//	@Description	census growth is debited from the payer's wallet instead of refused, in one step for every
+//	@Description	process it reaches, and checked before anything is debited: chargedCents is what was debited
+//	@Description	(0 when nothing was due). A wallet that falls short gets the 402 above.
+//	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
+//	@Description	leaves out (reported in errors); the size paid for stays available.
 //	@Description	409 (40903) while a process built on a census the change grows holds its publish claim:
 //	@Description	nothing is written (except for an edit turned into a creation, below); retry once the claim is
 //	@Description	released: when its publish job ends, or up to 15 minutes after a service restart
@@ -428,6 +435,7 @@ func (a *API) addOrganizationMembersHandler(w http.ResponseWriter, r *http.Reque
 //	@Success		200			{object}	apicommon.UpsertOrgMemberResponse						"Member id, plus any census resize jobs and errors"
 //	@Failure		400			{object}	errors.Error											"Invalid input data"
 //	@Failure		401			{object}	errors.Error											"Unauthorized"
+//	@Failure		403			{object}	errors.Error											"API key without voting:write sending charge"
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessCensusGrowthQuote}	"Census growth beyond the price paid"
 //	@Failure		409			{object}	errors.Error											"A process on the census is being published (40903)"
 //	@Failure		422			{object}	errors.Error											"Census size requires a custom quote"
@@ -511,6 +519,10 @@ func (a *API) upsertOrganizationMemberHandler(w http.ResponseWriter, r *http.Req
 			writeAPIError(w, err)
 			return
 		}
+		if member.Charge != nil {
+			a.createChargedMember(w, r, chargedMember{user: user, org: org, update: update, autoCensuses: autoCensuses})
+			return
+		}
 		if err := a.preflightCensusGrowth(org, autoCensuses, 1); err != nil {
 			writeAPIError(w, err)
 			return
@@ -533,6 +545,10 @@ func (a *API) upsertOrganizationMemberHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	resp := apicommon.UpsertOrgMemberResponse{ID: memberID.Hex()}
+	if member.Charge != nil {
+		// an edit grows no census: nothing to charge
+		resp.ChargedCents = new(pricing.Cents(0))
+	}
 	// Propagate on create only. AddCensusParticipantsByMemberIDs re-adds anything missing, so
 	// running it on an ordinary member edit would silently undo every revocation.
 	if created {
@@ -559,6 +575,76 @@ func (a *API) upsertOrganizationMemberHandler(w http.ResponseWriter, r *http.Req
 		// or whose resize could not be enqueued, must not read the same as a clean one.
 		resp.Errors = propagated.Errors
 	}
+	apicommon.HTTPWriteJSON(w, resp)
+}
+
+// chargedMember is a member creation sent with charge, under censusGrowthLocks.
+type chargedMember struct {
+	user         *db.User
+	org          *db.Organization
+	update       *db.OrgMemberUpdate
+	autoCensuses []string
+}
+
+// createChargedMember creates c's member and pays the growth of the censuses it joins
+// (payGrowth). Everything that can refuse the creation runs before the payment: the member is
+// prepared (validated and hashed) first, and written as prepared.
+func (a *API) createChargedMember(w http.ResponseWriter, r *http.Request, c chargedMember) {
+	// a new member is in no census yet, so a count of one is exact
+	bill, err := a.censusGrowthBill(growthScope{org: c.org, censusIDs: c.autoCensuses, count: 1})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	if len(bill.Lines) > 0 {
+		if err := growthChargeAuth(r, c.user, c.org.Address); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	}
+	member, err := db.PrepareNewOrgMember(r.Context(), c.org, c.update, passwordSalt)
+	switch {
+	case errors.Is(err, internal.ErrHashingBusy):
+		writeHashingBusy(w, err)
+		return
+	case errors.Is(err, db.ErrInvalidData):
+		errors.ErrInvalidData.WithErr(err).Write(w)
+		return
+	case err != nil:
+		errors.ErrGenericInternalServerError.Withf("could not prepare org member: %v", err).Write(w)
+		return
+	default:
+	}
+	// a client-chosen id another organization holds is refused before anything is paid
+	if !c.update.ID.IsZero() {
+		free, err := a.db.OrgMemberIDFree(member.ID)
+		if err != nil {
+			errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+			return
+		}
+		if !free {
+			errors.ErrInvalidData.Withf("the member id belongs to another organization").Write(w)
+			return
+		}
+	}
+	if len(c.autoCensuses) > 0 {
+		if err := a.signerPreflight(c.org); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	}
+	charged, err := a.payGrowth(r.Context(), bill)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	propagated, err := a.createMemberWithGrowth(c.org, member, c.autoCensuses)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	resp := apicommon.UpsertOrgMemberResponse{ID: member.ID.Hex(), CensusJobIDs: propagated.JobIDs, Errors: propagated.Errors}
+	resp.ChargedCents = &charged
 	apicommon.HTTPWriteJSON(w, resp)
 }
 

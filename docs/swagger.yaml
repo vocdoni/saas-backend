@@ -55,6 +55,11 @@ definitions:
     type: object
   apicommon.AddCensusParticipantsRequest:
     properties:
+      charge:
+        allOf:
+        - $ref: '#/definitions/apicommon.GrowthChargeRequest'
+        description: Charge pays the census growth from the wallet instead of refusing
+          it with 402
       memberIds:
         description: List of existing organization member IDs to add to the census
         items:
@@ -520,6 +525,13 @@ definitions:
       jobId:
         description: Opaque job id; poll GET /jobs/{jobId} for the outcome
         example: a1b2c3
+        type: string
+    type: object
+  apicommon.GrowthChargeRequest:
+    properties:
+      locale:
+        type: string
+      returnURL:
         type: string
     type: object
   apicommon.IntegratorInfoResponse:
@@ -1552,6 +1564,8 @@ definitions:
         items:
           type: string
         type: array
+      chargedCents:
+        type: integer
       errors:
         description: Errors are per-census problems that did not stop the group update.
         items:
@@ -1565,6 +1579,11 @@ definitions:
         items:
           type: string
         type: array
+      charge:
+        allOf:
+        - $ref: '#/definitions/apicommon.GrowthChargeRequest'
+        description: Charge pays the census growth from the wallet instead of refusing
+          it with 402
       description:
         description: Updated Description
         type: string
@@ -1586,6 +1605,8 @@ definitions:
   apicommon.UpdateProcessCensusResponse:
     properties:
       added:
+        type: integer
+      chargedCents:
         type: integer
       errors:
         items:
@@ -1634,6 +1655,11 @@ definitions:
       birthDate:
         description: Member's date of birth in format YYYY-MM-DD
         type: string
+      charge:
+        allOf:
+        - $ref: '#/definitions/apicommon.GrowthChargeRequest'
+        description: Charge pays the census growth of a creation from the wallet instead
+          of refusing it with 402
       email:
         description: Member's email address
         type: string
@@ -1680,6 +1706,8 @@ definitions:
         items:
           type: string
         type: array
+      chargedCents:
+        type: integer
       errors:
         description: |-
           Errors are per-census problems that did not stop the member from being written. The member
@@ -4081,6 +4109,12 @@ paths:
         integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
         spend cap its integrator set (data: capCents, spentCents, requiredCents).
         422 when the grown census needs a custom quote.
+        With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
+        census growth is debited from the payer's wallet instead of refused, in one step for every
+        process it reaches, and checked before anything is debited: chargedCents is what was debited
+        (0 when nothing was due). A wallet that falls short gets the 402 above.
+        chargedCents covers every member sent that is not in the census yet, including one the census
+        leaves out (reported in errors); the size paid for stays available.
         409 (40903) while a process built on a census the change grows holds its publish claim:
         nothing is written; retry once the claim is released: when its publish job ends, or up to 15
         minutes after a service restart (PublishStaleAfter), as for POST /processes/{processId}/publish.
@@ -4434,6 +4468,12 @@ paths:
         integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
         spend cap its integrator set (data: capCents, spentCents, requiredCents).
         422 when the grown census needs a custom quote.
+        With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
+        census growth is debited from the payer's wallet instead of refused, in one step for every
+        process it reaches, and checked before anything is debited: chargedCents is what was debited
+        (0 when nothing was due). A wallet that falls short gets the 402 above.
+        chargedCents covers every member sent that is not in the census yet, including one the census
+        leaves out (reported in errors); the size paid for stays available.
         409 (40903) while a process built on a census the change grows holds its publish claim:
         nothing is written (except for an edit turned into a creation, below); retry once the claim is
         released: when its publish job ends, or up to 15 minutes after a service restart
@@ -4482,6 +4522,10 @@ paths:
                 data:
                   $ref: '#/definitions/apicommon.ProcessCensusGrowthQuote'
               type: object
+        "403":
+          description: API key without voting:write sending charge
+          schema:
+            $ref: '#/definitions/errors.Error'
         "409":
           description: A process on the census is being published (40903)
           schema:
@@ -6088,6 +6132,12 @@ paths:
         integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
         spend cap its integrator set (data: capCents, spentCents, requiredCents).
         422 when the grown census needs a custom quote.
+        With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
+        census growth is debited from the payer's wallet instead of refused, in one step for every
+        process it reaches, and checked before anything is debited: chargedCents is what was debited
+        (0 when nothing was due). A wallet that falls short gets the 402 above.
+        chargedCents covers every member sent that is not in the census yet, including one the census
+        leaves out (reported in errors); the size paid for stays available.
       parameters:
       - description: Process ID
         in: path
@@ -6128,6 +6178,10 @@ paths:
                 data:
                   $ref: '#/definitions/apicommon.ProcessCensusGrowthQuote'
               type: object
+        "403":
+          description: API key without voting:write sending charge
+          schema:
+            $ref: '#/definitions/errors.Error'
         "404":
           description: Process not found
           schema:

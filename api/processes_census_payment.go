@@ -144,9 +144,11 @@ type growthBillLine struct {
 	FromCents   pricing.Cents
 	TargetCents pricing.Cents
 	DueCents    pricing.Cents
-	// what the 402 reports: the quote at censusSize, and the payer's organization
+	// what the 402 reports: the quote at censusSize; and what a charge debits: the process and its
+	// organization
 	quote      pricing.Quote
 	censusSize int64
+	vp         *db.VotingProcess
 	org        *db.Organization
 }
 
@@ -167,6 +169,10 @@ type growthTarget struct {
 // The caller holds censusGrowthLocks, so the bill holds until its write.
 func (a *API) censusGrowthBill(s growthScope) (growthBill, error) {
 	var bill growthBill
+	// a memberbase or group write adding no one grows nothing
+	if s.vp == nil && len(s.memberIDs) == 0 && s.count == 0 {
+		return bill, nil
+	}
 	targets, err := a.growthTargets(s)
 	if err != nil {
 		return bill, err
@@ -291,7 +297,7 @@ func (a *API) censusGrowthLine(g censusGrowth) (growthBillLine, error) {
 		return line, errors.ErrQuoteRequired.Withf("the census of process %s would need a custom quote", vp.ID.Hex())
 	}
 	line.FromCents, line.TargetCents = p.paid.cents(), quote.TotalCents
-	line.quote, line.censusSize, line.org = quote, size, p.org
+	line.quote, line.censusSize, line.vp, line.org = quote, size, vp, p.org
 	if quote.TotalCents > line.FromCents {
 		line.DueCents = quote.TotalCents - line.FromCents
 	}

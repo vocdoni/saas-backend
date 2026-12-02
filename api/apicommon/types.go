@@ -438,6 +438,8 @@ type UpdateOrganizationMemberGroupsRequest struct {
 	AddMembers []string `json:"addMembers"`
 	// The IDs of the members to remove from the group
 	RemoveMembers []string `json:"removeMembers"`
+	// Charge pays the census growth from the wallet instead of refusing it with 402
+	Charge *GrowthChargeRequest `json:"charge,omitempty"`
 }
 
 // ListOrganizationMemberGroupResponse represents the response for listing the members of an  organization group.
@@ -837,6 +839,8 @@ func (r *AddMembersRequest) ToDB() ([]*db.OrgMember, error) {
 type AddCensusParticipantsRequest struct {
 	// List of existing organization member IDs to add to the census
 	MemberIDs []string `json:"memberIds"`
+	// Charge pays the census growth from the wallet instead of refusing it with 402
+	Charge *GrowthChargeRequest `json:"charge,omitempty"`
 }
 
 type DeleteMembersRequest struct {
@@ -1007,6 +1011,9 @@ type UpsertOrgMemberRequest struct {
 
 	// Additional custom fields, replaced as a whole
 	Other map[string]any `json:"other,omitempty"`
+
+	// Charge pays the census growth of a creation from the wallet instead of refusing it with 402
+	Charge *GrowthChargeRequest `json:"charge,omitempty"`
 }
 
 // ToDB converts the request into a db.OrgMemberUpdate.
@@ -1092,6 +1099,7 @@ type AddMembersResponse struct {
 // on-chain maxCensusSize had to be raised.
 // swagger:model UpsertOrgMemberResponse
 type UpsertOrgMemberResponse struct {
+	GrowthChargeResponse
 	// Member's internal unique ID
 	ID string `json:"id"`
 
@@ -1112,6 +1120,7 @@ type UpsertOrgMemberResponse struct {
 // unaffected.
 // swagger:model UpdateOrganizationMemberGroupResponse
 type UpdateOrganizationMemberGroupResponse struct {
+	GrowthChargeResponse
 	// CensusJobIDs are the async jobs raising the on-chain maxCensusSize of the elections whose
 	// census just grew or reopened. Poll each with GET /jobs/{jobId}.
 	CensusJobIDs []string `json:"censusJobIds,omitempty"`

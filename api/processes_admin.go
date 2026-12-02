@@ -20,6 +20,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/orgtx"
+	"github.com/vocdoni/saas-backend/pricing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/log"
@@ -603,6 +604,12 @@ func (a *API) resolveVoteStatuses(ctx context.Context, rows []db.CSPProcess) (ma
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
+//	@Description	With charge (admin only; an API key also needs the `voting:write` scope, 403 otherwise), the
+//	@Description	census growth is debited from the payer's wallet instead of refused, in one step for every
+//	@Description	process it reaches, and checked before anything is debited: chargedCents is what was debited
+//	@Description	(0 when nothing was due). A wallet that falls short gets the 402 above.
+//	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
+//	@Description	leaves out (reported in errors); the size paid for stays available.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -613,6 +620,7 @@ func (a *API) resolveVoteStatuses(ctx context.Context, rows []db.CSPProcess) (ma
 //	@Success		202			{object}	apicommon.UpdateProcessCensusResponse					"Members added; maxCensusSize update enqueued"
 //	@Failure		400			{object}	errors.Error											"Invalid input data"
 //	@Failure		401			{object}	errors.Error											"Unauthorized"
+//	@Failure		403			{object}	errors.Error											"API key without voting:write sending charge"
 //	@Failure		404			{object}	errors.Error											"Process not found"
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessCensusGrowthQuote}	"Census growth beyond the price paid"
 //	@Failure		422			{object}	errors.Error											"Census size requires a custom quote"
@@ -640,8 +648,14 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		errors.ErrMalformedBody.Withf("couldn't decode participant IDs").Write(w)
 		return
 	}
+	var charged *pricing.Cents
+	if req.Charge != nil {
+		charged = new(pricing.Cents(0))
+	}
 	if len(req.MemberIDs) == 0 {
-		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Added: 0})
+		resp := &apicommon.UpdateProcessCensusResponse{Added: 0}
+		resp.ChargedCents = charged
+		apicommon.HTTPWriteJSON(w, resp)
 		return
 	}
 	// The growth check and the write are one step per organization (censusGrowthLocks), the census read
@@ -652,26 +666,56 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 	defer growthLock.Unlock()
-	// pay-per-process: the price is a function of the census size, so the census may grow
-	// only as far as the price already paid reaches. Past that the 402 carries what the
-	// growth costs, which POST /processes/{processId}/census/checkout sells — by card, or
-	// from the integrator wallet for a managed organization. A process that no longer takes votes
-	// is not priced.
-	if err := a.censusGrowthRefusal(vp, req.MemberIDs); err != nil {
-		writeAPIError(w, err)
-		return
+	// pay-per-process: the census grows only as far as the price paid reaches; past that the 402 carries
+	// the growth's cost, sold by POST /processes/{processId}/census/checkout (by card, or from a managed
+	// organization's integrator wallet). An ended process is neither priced nor charged; with charge, a priced growth is paid.
+	if req.Charge == nil {
+		if err := a.censusGrowthRefusal(vp, req.MemberIDs); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	} else {
+		cents, err := a.chargeProcessCensusAdd(r, vp, req.MemberIDs)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		charged = &cents
 	}
 	resp, err := a.growProcessCensus(vp, questions, req.MemberIDs, growthLock)
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
+	resp.ChargedCents = charged
 	if resp.JobID == "" {
 		// no whole-census election to resize (subset-only questions): nothing async is pending, so 200.
 		apicommon.HTTPWriteJSON(w, resp)
 		return
 	}
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
+}
+
+// chargeProcessCensusAdd pays the census growth of adding memberIDs to the census of the published
+// process vp (payGrowth), under censusGrowthLocks.
+func (a *API) chargeProcessCensusAdd(r *http.Request, vp *db.VotingProcess, memberIDs []string) (pricing.Cents, error) {
+	if len(memberIDs) > db.MaxGrowthOpMemberIDs {
+		return 0, errors.ErrInvalidData.Withf("a charged census update adds at most %d members", db.MaxGrowthOpMemberIDs)
+	}
+	bill, err := a.censusGrowthBill(growthScope{vp: vp, memberIDs: memberIDs})
+	if err != nil {
+		return 0, err
+	}
+	if len(bill.Lines) > 0 {
+		user, ok := apicommon.UserFromContext(r.Context())
+		if !ok {
+			return 0, errors.ErrUnauthorized
+		}
+		if err := growthChargeAuth(r, user, vp.OrgAddress); err != nil {
+			return 0, err
+		}
+	}
+	return a.payGrowth(r.Context(), bill)
 }
 
 // growProcessCensus adds memberIDs to vp's census, releases growthLock (held by the caller) and enqueues

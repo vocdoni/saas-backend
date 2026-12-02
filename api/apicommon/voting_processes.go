@@ -113,6 +113,7 @@ type ValidateProcessCensusRequest struct {
 // raises each published election's maxCensusSize on-chain (empty when no on-chain update was
 // needed).
 type UpdateProcessCensusResponse struct {
+	GrowthChargeResponse
 	JobID  string   `json:"jobId,omitempty"`
 	Added  uint32   `json:"added"`
 	Errors []string `json:"errors,omitempty"`
@@ -250,6 +251,20 @@ type ProcessCensusGrowthQuote struct {
 	// TotalDueCents their sum: what paying for the growth debits.
 	Processes     []ProcessGrowthDue `json:"processes"`
 	TotalDueCents pricing.Cents      `json:"totalDueCents"`
+}
+
+// GrowthChargeRequest authorizes charging the payer's wallet for the census growth of the write
+// it is sent with. Only an admin may send it, and an API key needs the voting:write scope too.
+// ReturnURL and Locale are for the card top-up a wallet that falls short opens.
+type GrowthChargeRequest struct {
+	ReturnURL string `json:"returnURL,omitempty"`
+	Locale    string `json:"locale,omitempty"`
+}
+
+// GrowthChargeResponse is what a write sent with charge reports about its payment: ChargedCents,
+// what the wallet was debited for the growth (0 when nothing was due).
+type GrowthChargeResponse struct {
+	ChargedCents *pricing.Cents `json:"chargedCents,omitempty"`
 }
 
 // ProcessGrowthDue is what a census growth leaves due on one process it reaches.
