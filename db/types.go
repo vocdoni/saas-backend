@@ -674,8 +674,8 @@ type ElectionParams struct {
 	// (objectstorage.PutJSON) is unique per question and an election can be matched back to its
 	// question from the URL alone. Built at publish time, never stored or exposed.
 	Meta map[string]any `json:"-" bson:"-"`
-	// ProcessTitle and ProcessDescription are the text of the process the election belongs to,
-	// written as meta.process so the heading voters see is covered by the metadata hash.
+	// ProcessTitle and ProcessDescription are the text of the process a question election belongs
+	// to, written as meta.process when the process has no parent election to carry them.
 	// Publish-time only, never persisted.
 	ProcessTitle       MultiLangString `json:"-" bson:"-"`
 	ProcessDescription MultiLangString `json:"-" bson:"-"`
@@ -782,8 +782,8 @@ type VotingProcess struct {
 	StreamURI   string          `json:"streamUri,omitempty" bson:"streamUri,omitempty"`
 	StartDate   time.Time       `json:"startDate,omitempty" bson:"startDate,omitempty"`
 	EndDate     time.Time       `json:"endDate,omitempty" bson:"endDate,omitempty"`
-	// InitialStatus is the on-chain status every question's election is published with.
-	// Empty (default) means READY; "PAUSED" publishes every question's election in the
+	// InitialStatus is the on-chain status every election of the process (each question's and
+	// the parent) is published with. Empty (default) means READY; "PAUSED" publishes them in the
 	// PAUSED state, so voting only opens after an admin sets each question to READY via
 	// SET_PROCESS_STATUS. Only "" / "READY" / "PAUSED" are accepted. Publish-time only:
 	// after publish, each question's status evolves independently and this field is not
@@ -809,18 +809,31 @@ type VotingProcess struct {
 	// claim; renewal and the owner-conditional clear/publish writes match on it, so a worker
 	// whose stale claim was reclaimed cannot overwrite the new claimant's state.
 	PublishingOwner string `json:"-" bson:"publishingOwner,omitempty"`
-	// HasMinedElections is set as soon as a publish persists the first on-chain election of one of
-	// the process's questions, and never cleared. SetVotingProcessDraft refuses to replace such a
-	// process: a draft edit would rewrite the questions and erase their election ids. Keeping the
-	// flag on the process document makes that refusal part of the draft write itself, rather than
-	// a check of the questions collection that a publish could invalidate before the write lands.
+	// HasMinedElections is set once a publish persists the process's first on-chain election (its
+	// parent's or a question's) and never cleared. SetVotingProcessDraft refuses to replace such a
+	// process, which would erase its election ids; the flag lives on the process document so that
+	// refusal is part of the draft write, not a questions check a publish could race.
 	HasMinedElections bool `json:"-" bson:"hasMinedElections,omitempty"`
 	// PublishSubmitted is set by a publish worker before it records and submits a NEW_PROCESS tx,
 	// and cleared only once no question of the process holds a PublishTx any more (see
 	// VotingProcessQuestion.PublishTxs). While it is set a submitted election may exist or still
 	// mine: SetVotingProcessDraft refuses the process, and no credit-back, edit or delete goes
 	// ahead before the records are resolved against the chain.
-	PublishSubmitted bool      `json:"-" bson:"publishSubmitted,omitempty"`
+	PublishSubmitted bool `json:"-" bson:"publishSubmitted,omitempty"`
+	// UpstreamID is the on-chain id of the process's metadata-only parent election, published
+	// before its question elections, which link to it. It carries the process title, description
+	// and media and is never voted on. Only a process with CommitMetadataHash gets one, at publish.
+	UpstreamID internal.HexBytes `json:"upstreamId,omitempty" bson:"upstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"` //nolint:lll
+	// MetadataURL serves the ElectionMetadata document the parent election points to on chain.
+	MetadataURL string `json:"metadataURL,omitempty" bson:"metadataURL,omitempty"`
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, committed on chain by
+	// the parent election.
+	MetadataHash internal.HexBytes `json:"metadataHash,omitempty" bson:"metadataHash,omitempty" swaggertype:"string" format:"hex" example:"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"` //nolint:lll
+	// UpstreamStatus is the stored on-chain status of the parent election, which follows the
+	// process: it moves once every question election has reached the same status.
+	UpstreamStatus string `json:"-" bson:"upstreamStatus,omitempty"`
+	// UpstreamSyncedAt is when the status syncer last reconciled UpstreamStatus with the chain.
+	UpstreamSyncedAt time.Time `json:"-" bson:"upstreamSyncedAt,omitempty"`
 	CreatedAt        time.Time `json:"createdAt" bson:"createdAt"`
 	UpdatedAt        time.Time `json:"updatedAt" bson:"updatedAt"`
 }
@@ -1105,8 +1118,12 @@ type VotingProcessQuestion struct {
 	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, committed on chain at
 	// publish. Every vote envelope must attest it (VoteEnvelope.metadataHash) or the chain rejects it.
 	MetadataHash internal.HexBytes `json:"metadataHash,omitempty" bson:"metadataHash,omitempty" swaggertype:"string" format:"hex" example:"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"`
-	Status       string            `json:"status,omitempty" bson:"status,omitempty"`
-	SyncedAt     time.Time         `json:"-" bson:"syncedAt,omitempty"`
+	// ParentUpstreamID is the on-chain id of the process's parent election this question's election
+	// was published under (the process's upstreamId). A vote must also attest the parent's current
+	// metadata hash (the process's metadataHash).
+	ParentUpstreamID internal.HexBytes `json:"parentUpstreamId,omitempty" bson:"parentUpstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"` //nolint:lll
+	Status           string            `json:"status,omitempty" bson:"status,omitempty"`
+	SyncedAt         time.Time         `json:"-" bson:"syncedAt,omitempty"`
 	// EndedAt is the actual on-chain moment this question's election stopped accepting votes,
 	// set only when the vote was ended early (before its scheduled end, i.e. ManuallyEnded on
 	// the chain). Absent while the vote is open or when it ran to its scheduled end. Recorded by
@@ -1339,6 +1356,9 @@ type JobResult struct {
 	Votes []VoteJobResult `json:"votes,omitempty" bson:"votes,omitempty"`
 	// Questions carries the per-question outcome of a status-change or census-update job, in target order.
 	Questions []QuestionJobResult `json:"questions,omitempty" bson:"questions,omitempty"`
+	// Parent carries the outcome of the process's parent election in a status-change job that
+	// moves it too.
+	Parent *QuestionJobResult `json:"parent,omitempty" bson:"parent,omitempty"`
 }
 
 // Job represents a persistent import or transaction job with its results and errors.

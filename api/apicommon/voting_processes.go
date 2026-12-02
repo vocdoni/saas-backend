@@ -171,6 +171,15 @@ type VotingProcessResponse struct {
 	StartDate   string                     `json:"startDate,omitempty"`
 	EndDate     string                     `json:"endDate,omitempty"`
 	Questions   []db.VotingProcessQuestion `json:"questions"`
+	// UpstreamID is the on-chain id of the process's metadata-only parent election, which holds the
+	// process title, description and media and links the question elections; every vote attests its
+	// metadataHash. Only a process with commitMetadataHash gets one, once published.
+	UpstreamID internal.HexBytes `json:"upstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
+	// MetadataURL serves the ElectionMetadata document the parent election points to on chain.
+	MetadataURL string `json:"metadataURL,omitempty"`
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, as committed on chain by
+	// the parent election.
+	MetadataHash internal.HexBytes `json:"metadataHash,omitempty" swaggertype:"string" format:"hex" example:"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"` //nolint:lll
 	// InitialStatus echoes the draft's initialStatus: the on-chain status every question's
 	// election was (or will be) published with. Empty/absent means READY (the default);
 	// "PAUSED" means every question was published PAUSED. Publish-time only — it does not
@@ -412,7 +421,11 @@ type PublicQuestionResponse struct {
 	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, as committed on chain.
 	// A vote must attest it in its envelope (metadataHash) or it is rejected.
 	MetadataHash internal.HexBytes `json:"metadataHash,omitempty" swaggertype:"string" format:"hex" example:"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"` //nolint:lll
-	Census       CensusSpec        `json:"census"`
+	// ParentUpstreamID is the on-chain id of the process's parent election this question's election
+	// is linked to. A vote must also attest the parent's current metadata hash (the process's
+	// metadataHash, from GET /processes/{processId}).
+	ParentUpstreamID internal.HexBytes `json:"parentUpstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
+	Census           CensusSpec        `json:"census"`
 	// EncryptionKeys are the on-chain vote-encryption public keys (only for secretUntilTheEnd
 	// questions). Because of omitempty the field is absent (not an empty array) until the keykeepers
 	// publish the keys, so clients treat its absence as "not yet published" and poll. Voters seal
@@ -454,6 +467,7 @@ func PublicQuestionResponseFromDB(q *db.VotingProcessQuestion, census *db.Census
 		Status:            q.Status,
 		MetadataURL:       q.MetadataURL,
 		MetadataHash:      q.MetadataHash,
+		ParentUpstreamID:  q.ParentUpstreamID,
 		EncryptionKeys:    q.EncryptionKeys,
 		Results:           q.Results,
 	}
@@ -486,6 +500,9 @@ func VotingProcessResponseFromDB(
 		Header:        vp.Header,
 		StreamURI:     vp.StreamURI,
 		Questions:     questions,
+		UpstreamID:    vp.UpstreamID,
+		MetadataURL:   vp.MetadataURL,
+		MetadataHash:  vp.MetadataHash,
 		InitialStatus: vp.InitialStatus,
 		AddOns:        vp.AddOns,
 		ChainID:       chainID,

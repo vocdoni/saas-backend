@@ -18,6 +18,10 @@ import (
 // prepareTxFailed is the entry error of a target whose tx could not be built or funded.
 const prepareTxFailed = "could not prepare the transaction"
 
+// parentNotFollowing is the parent entry error of a status change whose parent election stays put
+// because one of its questions' txs was not taken.
+const parentNotFollowing = "not sent: a question's change was not taken"
+
 // ledgerJob is a request's job whose txs go out through the org tx ledger.
 type ledgerJob struct {
 	jobID   string
@@ -26,6 +30,9 @@ type ledgerJob struct {
 	// result is the job's full result: one entry per target, pending for those in batch
 	result *db.JobResult
 	batch  orgtx.Batch
+	// then, when set, returns a batch to send once batch was sent, from its outcomes, or nil and the
+	// error of the entries it would have sent: a parent election follows its questions this way
+	then func([]orgtx.Outcome) (*orgtx.Batch, string)
 }
 
 // submitLedgerJob creates j's job, submits its batch and answers 202 with the job, which the ledger
@@ -37,11 +44,16 @@ func (a *API) submitLedgerJob(w http.ResponseWriter, r *http.Request, j ledgerJo
 		return
 	}
 	a.heldTxJobs.hold(j.jobID)
-	sent := true
-	if _, err := a.ledger.Submit(r.Context(), j.batch); err != nil {
+	if j.then != nil {
+		a.ledgerFollowUps.Store(j.jobID, struct{}{})
+	}
+	sent := len(j.batch.Txs) > 0
+	out, err := a.ledger.Submit(r.Context(), j.batch)
+	if err != nil {
 		if errors.Is(err, errors.ErrQuestionChangePending) || errors.Is(err, errors.ErrOrgTxBusy) ||
 			errors.Is(err, orgtx.ErrDraining) {
 			a.heldTxJobs.release(j.jobID)
+			a.ledgerFollowUps.Delete(j.jobID)
 			if e := a.db.DeleteJob(j.jobID); e != nil {
 				log.Warnw("could not delete the job of a refused org tx batch", "jobId", j.jobID, "error", e)
 			}
@@ -51,23 +63,54 @@ func (a *API) submitLedgerJob(w http.ResponseWriter, r *http.Request, j ledgerJo
 		// a chain or storage failure is reported in the job, like a tx the chain rejects, not as a 500
 		log.Warnw("could not send an org tx batch", "jobId", j.jobID, "error", err)
 		sent = false
-		for _, tx := range j.batch.Txs {
-			id := tx.QuestionID.Hex()
-			entry := db.QuestionJobResult{QuestionID: id, Status: db.JobStatusFailed, Error: orgtx.NotSentError}
-			if e := a.db.SetJobQuestionEntry(j.jobID, entry); e != nil {
-				log.Warnw("could not fail a job entry", "jobId", j.jobID, "question", id, "error", e)
-			}
+		a.failJobEntries(j.jobID, j.batch.Txs, orgtx.NotSentError)
+		if j.result.Parent != nil && j.then != nil {
+			a.failJobParent(j.jobID, orgtx.NotSentError)
+		}
+	} else if j.then != nil {
+		next, reason := j.then(out)
+		if next == nil {
+			a.failJobParent(j.jobID, reason)
+		} else if _, err := a.ledger.Submit(r.Context(), *next); err != nil {
+			log.Warnw("could not send a follow-up org tx batch", "jobId", j.jobID, "error", err)
+			a.failJobEntries(j.jobID, next.Txs, "not sent: "+err.Error())
+		} else {
+			sent = true
 		}
 	}
+	a.ledgerFollowUps.Delete(j.jobID)
 	// a job with nothing sent (no txs, or the send failed) is final now; if that write fails, no
 	// record will finish it, so drop the hold and let the stale sweep close it
 	if err := a.ledger.FinishJob(j.jobID); err != nil {
 		log.Warnw("could not finish an org tx job", "jobId", j.jobID, "error", err)
-		if !sent || len(j.batch.Txs) == 0 {
+		if !sent {
 			a.heldTxJobs.release(j.jobID)
 		}
 	}
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, &apicommon.EnqueuedResponse{JobID: j.jobID})
+}
+
+// failJobEntries fails the job entries of txs, never sent, with msg.
+func (a *API) failJobEntries(jobID string, txs []orgtx.PreparedTx, msg string) {
+	for _, tx := range txs {
+		if tx.Kind == db.OrgTxParentStatus {
+			a.failJobParent(jobID, msg)
+			continue
+		}
+		id := tx.QuestionID.Hex()
+		entry := db.QuestionJobResult{QuestionID: id, Status: db.JobStatusFailed, Error: msg}
+		if e := a.db.SetJobQuestionEntry(jobID, entry); e != nil {
+			log.Warnw("could not fail a job entry", "jobId", jobID, "question", id, "error", e)
+		}
+	}
+}
+
+// failJobParent fails the job's parent election entry with msg.
+func (a *API) failJobParent(jobID, msg string) {
+	entry := db.QuestionJobResult{Status: db.JobStatusFailed, Error: msg}
+	if e := a.db.SetJobParentEntry(jobID, entry); e != nil {
+		log.Warnw("could not fail a job's parent entry", "jobId", jobID, "error", e)
+	}
 }
 
 // signAt is the orgtx.SignFunc of funded txs: it sets the nonce the ledger hands out and signs.

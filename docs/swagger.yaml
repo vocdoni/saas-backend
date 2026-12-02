@@ -1427,6 +1427,14 @@ definitions:
         type: string
       parentProcessId:
         type: string
+      parentUpstreamId:
+        description: |-
+          ParentUpstreamID is the on-chain id of the process's parent election this question's election
+          is linked to. A vote must also attest the parent's current metadata hash (the process's
+          metadataHash, from GET /processes/{processId}).
+        example: deadbeef
+        format: hex
+        type: string
       results:
         allOf:
         - $ref: '#/definitions/db.QuestionResults'
@@ -1956,6 +1964,17 @@ definitions:
           Legacy marks a process projected read-only from the deprecated /process generation or from a
           process bundle: not editable through /processes, and its questions may share one upstreamId.
         type: boolean
+      metadataHash:
+        description: |-
+          MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, as committed on chain by
+          the parent election.
+        example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        format: hex
+        type: string
+      metadataURL:
+        description: MetadataURL serves the ElectionMetadata document the parent election
+          points to on chain.
+        type: string
       orgAddress:
         example: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678
         format: hex
@@ -1977,6 +1996,14 @@ definitions:
           UpdatedAt is the process's last-write timestamp, in millisecond precision. Echo it back in a
           PUT to make the update conditional on nothing else having written in between (see
           CreateVotingProcessRequest.UpdatedAt).
+        type: string
+      upstreamId:
+        description: |-
+          UpstreamID is the on-chain id of the process's metadata-only parent election, which holds the
+          process title, description and media and links the question elections; every vote attests its
+          metadataHash. Only a process with commitMetadataHash gets one, once published.
+        example: deadbeef
+        format: hex
         type: string
     type: object
   apicommon.VotingProcessResultsResponse:
@@ -2292,6 +2319,14 @@ definitions:
           election points to on chain.
         type: string
       parentProcessId:
+        type: string
+      parentUpstreamId:
+        description: |-
+          ParentUpstreamID is the on-chain id of the process's parent election this question's election
+          was published under (the process's upstreamId). A vote must also attest the parent's current
+          metadata hash (the process's metadataHash).
+        example: deadbeef
+        format: hex
         type: string
       results:
         allOf:
@@ -6730,8 +6765,15 @@ paths:
       - application/json
       description: |-
         Publish a voting process: one on-chain election per question, submitted as a batch.
-        Requires Admin role (or a `voting:write` key). Returns 202 with a job id; poll
-        GET /jobs/{jobId}. Idempotent once published.
+        A process that commits its metadata hash (commitMetadataHash) first gets a parent
+        election, and each question election is linked to it. The parent is metadata-only:
+        it carries the process title, description and media and commits the hash of that
+        document, is never voted on, and is exposed as the process's upstreamId, metadataURL
+        and metadataHash (each question's parentUpstreamId names it). Without a parent, each
+        question's document carries the process text and media. The process is published
+        only once every election is confirmed; a publish that failed part way resumes with
+        the missing elections when retried. Requires Admin role (or a `voting:write` key).
+        Returns 202 with a job id; poll GET /jobs/{jobId}. Idempotent once published.
         Transient failures (the chain not answering or confirming, a full tx queue) are retried
         by the service up to 5 times, with about 2.5 minutes of backoff between attempts; the job
         stays pending meanwhile. Each attempt runs up to 3 rounds, each waiting up to 40 s per
@@ -6972,6 +7014,8 @@ paths:
       description: |-
         Sends the SET_PROCESS_STATUS transaction and answers 202 at once; the job completes once it is
         mined (see the many-questions endpoint).
+        The process's parent election follows the process: once every question is at the
+        target status, the same batch changes the parent too.
       parameters:
       - description: Process ID
         in: path
@@ -7024,6 +7068,9 @@ paths:
         batch, and answers 202 at once. The job completes once they are mined (normally within two blocks);
         a dropped transaction fails its entry after up to about 15 minutes, or longer while the organization
         recovers one, so keep polling.
+        An empty question list targets every published question. The process's parent
+        election follows the process: once every question is at the target status, the
+        same batch changes the parent too.
       parameters:
       - description: Process ID
         in: path
@@ -7980,7 +8027,8 @@ paths:
         passed in the path. Public endpoint: no authentication is required. The request is
         checked synchronously — the body must decode to a Vote envelope (else 400) for a
         process the backend knows (else 404) attesting the metadata hash the election
-        currently commits to (else 409) — then enqueued for submission on a background
+        currently commits to and, as parentMetadataHash, the one its process's parent
+        election (if any) commits to (else 409) — then enqueued for submission on a background
         worker; the call returns 202 with a job id. The chain's acceptance or rejection of
         the vote (proof, nullifier, election state) is decided when the worker submits it and
         reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
@@ -8038,7 +8086,8 @@ paths:
         The whole batch is checked synchronously and is accepted or rejected as a unit —
         every payload must decode to a Vote envelope (else 400) for a process the backend
         knows (else 404), each must attest the metadata hash its election currently commits
-        to (else 409: the ballot changed and the voter must reload it), all of them must
+        to and, as parentMetadataHash, the one of its process's parent election if it has
+        one (else 409: the ballot changed and the voter must reload it), all of them must
         belong to the same organization (else 400), and the queue must have room for all of
         them (else 503). A rejected batch enqueues nothing. At most 100 votes per call.
         The call returns 202 with a single job id covering the batch. Poll

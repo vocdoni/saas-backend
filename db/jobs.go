@@ -464,6 +464,19 @@ func (ms *MongoStorage) SetJobQuestionEntry(jobID string, entry QuestionJobResul
 	return nil
 }
 
+// SetJobParentEntry sets a pending job's result.parent, the outcome of the process's parent election.
+func (ms *MongoStorage) SetJobParentEntry(jobID string, entry QuestionJobResult) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.jobs.UpdateOne(ctx,
+		bson.M{"jobId": jobID, "status": JobStatusPending},
+		bson.M{"$set": bson.M{"result.parent": entry}},
+	); err != nil {
+		return fmt.Errorf("failed to set job parent entry: %w", err)
+	}
+	return nil
+}
+
 // DeleteJob removes a job, for a request refused after creating it.
 func (ms *MongoStorage) DeleteJob(jobID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)

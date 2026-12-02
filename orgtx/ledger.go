@@ -71,6 +71,9 @@ type Config struct {
 	// resend, the stall resend) wait it out. The confirmer runs on: a chain read error or a height that
 	// does not move settles nothing.
 	Paused func() bool
+	// FollowingUp, when set, reports a job whose submitter has a follow-up batch still to send
+	// (a parent status after its questions'): FinishJob waits for it.
+	FollowingUp func(jobID string) bool
 	// Hold and Release count the jobs this process will finish, so they are heartbeated meanwhile.
 	// The creator of a ledger job holds it; FinishJob releases it.
 	Hold, Release func(jobID string)
@@ -292,7 +295,7 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx) []Outcome {
 			}
 			log.Warnw("node refused an org tx", "org", b.Org.Hex(), "nonce", out[i].Record.Nonce, "error", results[j].Err)
 			l.rejectOutcomes(out[i:i+1], db.OrgTxRejected, results[j].Err)
-			if out[i].Record.Kind == db.OrgTxPublish || !l.resign(b, out[i+1:]) {
+			if out[i].Record.Kind.IsPublish() || !l.resign(b, out[i+1:]) {
 				l.rejectOutcomes(out[i+1:], db.OrgTxNotSent, "")
 				next = len(recs)
 			}

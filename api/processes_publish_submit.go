@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -130,6 +131,23 @@ func (a *API) resolvePublishTxs(vp *db.VotingProcess, questions []db.VotingProce
 			}
 		}
 	}
+	// a parent election tx the ledger holds live may still mine; a mined one is adopted here, as a
+	// publish would, so a delete or a credit-back need not wait for another publish
+	if !res.unresolved && len(vp.UpstreamID) == 0 {
+		rec, err := a.db.ParentPublishOrgTx(vp.ID)
+		if err != nil {
+			return res.asUnresolved(), err
+		}
+		if rec != nil && rec.State == db.OrgTxMined {
+			adopted, err := a.adoptParent(vp, rec)
+			if err != nil {
+				return res.asUnresolved(), err
+			}
+			res.unresolved = !adopted
+		} else {
+			res.unresolved = rec != nil
+		}
+	}
 	if res.unresolved {
 		return res, nil
 	}
@@ -142,6 +160,44 @@ func (a *API) resolvePublishTxs(vp *db.VotingProcess, questions []db.VotingProce
 	}
 	vp.PublishSubmitted = false
 	return res, nil
+}
+
+// adoptParent records on vp the parent election its mined record rec created, as publishParent
+// does. It reports false when that election cannot be found yet.
+func (a *API) adoptParent(vp *db.VotingProcess, rec *db.OrgTx) (bool, error) {
+	chain := a.publishChain()
+	if chain == nil {
+		return false, nil
+	}
+	id, err := a.parentElectionID(vp.OrgAddress, nil, rec)
+	if err != nil || id == nil {
+		log.Warnw("could not find the election of a mined parent election tx", "processId", vp.ID.Hex(),
+			"nonce", rec.Nonce, "error", err)
+		return false, nil
+	}
+	election, err := chain.Election(id)
+	if err != nil {
+		return false, nil
+	}
+	status, err := account.ParseInitialStatus(vp.InitialStatus)
+	if err != nil {
+		return false, err
+	}
+	if err := a.db.MarkVotingProcessMined(vp.ID); err != nil {
+		return false, err
+	}
+	publication := &db.ProcessParentPublication{
+		ID: vp.ID, UpstreamID: id, MetadataURL: rec.Target, MetadataHash: internal.HexBytes(election.MetadataHash),
+		Status: status.String(),
+	}
+	if err := a.db.SetVotingProcessParentPublished(publication); err != nil {
+		return false, err
+	}
+	log.Infow("adopted the parent election of a mined tx", "processId", vp.ID.Hex(), "electionId", id.String())
+	vp.HasMinedElections = true
+	vp.UpstreamID, vp.MetadataURL, vp.MetadataHash = id, rec.Target, publication.MetadataHash
+	vp.UpstreamStatus = publication.Status
+	return true, nil
 }
 
 // questionResolution is one held question of a process under resolution, with the chain to ask
@@ -244,17 +300,19 @@ func (a *API) adoptPublishTx(r questionResolution, tx db.PublishTx) (bool, error
 	}
 	status := publishedQuestionStatus(vp)
 	if err := a.db.SetQuestionPublished(&db.QuestionPublication{
-		ID:           q.ID,
-		UpstreamID:   electionID,
-		MetadataURL:  tx.MetadataURL,
-		MetadataHash: tx.MetadataHash,
-		Status:       status,
+		ID:               q.ID,
+		UpstreamID:       electionID,
+		MetadataURL:      tx.MetadataURL,
+		MetadataHash:     tx.MetadataHash,
+		Status:           status,
+		ParentUpstreamID: vp.UpstreamID,
 	}); err != nil {
 		return false, err
 	}
 	log.Infow("adopted the election of a submitted publish tx", "processId", vp.ID.Hex(),
 		"questionId", q.ID.Hex(), "electionId", electionID.String(), "hash", tx.Hash.String())
 	q.UpstreamID, q.MetadataURL, q.MetadataHash, q.Status, q.PublishTxs = electionID, tx.MetadataURL, tx.MetadataHash, status, nil
+	q.ParentUpstreamID = vp.UpstreamID
 	return true, nil
 }
 

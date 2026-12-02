@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
@@ -64,8 +65,10 @@ func transient(err error) error { return transientPublishError{err: err} }
 var errPublishClaimLost = fmt.Errorf("publish claim lost")
 
 // electionParamsForQuestion builds the single-election params for one question by combining
-// the process's shared params (including its title and description, written as meta.process)
-// with the question's ballot config (translated) and the server-computed maxCensusSize.
+// the process's dates with the question's ballot config (translated) and the server-computed
+// maxCensusSize. For a process that commits its metadata hash the document carries only the
+// question: the process text and media belong to the parent election (electionParamsForParent).
+// Without a parent, every question's document carries them.
 func electionParamsForQuestion(
 	vp *db.VotingProcess, q *db.VotingProcessQuestion, census *db.Census,
 ) (*db.ElectionParams, error) {
@@ -78,11 +81,9 @@ func electionParamsForQuestion(
 		return nil, fmt.Errorf("cannot determine census size for question")
 	}
 	questionMeta, choicesMeta := account.QuestionDisplayMeta(q.Metadata)
-	return &db.ElectionParams{
+	ep := &db.ElectionParams{
 		Title:       q.Title,
 		Description: q.Description,
-		Header:      vp.Header,
-		StreamURI:   vp.StreamURI,
 		StartDate:   vp.StartDate,
 		EndDate:     vp.EndDate,
 		Questions: []db.Question{{
@@ -92,14 +93,37 @@ func electionParamsForQuestion(
 			Meta:        questionMeta,
 			ChoicesMeta: choicesMeta,
 		}},
-		VoteType:           voteType,
-		ElectionType:       account.ElectionTypeFromQuestion(q),
-		MaxCensusSize:      maxCensusSize,
-		ProcessTitle:       vp.Title,
-		ProcessDescription: vp.Description,
+		VoteType:      voteType,
+		ElectionType:  account.ElectionTypeFromQuestion(q),
+		MaxCensusSize: maxCensusSize,
 		// unique per question, so its content-addressed metadata URL is too (see db.ElectionParams.Meta)
 		Meta: map[string]any{"questionId": q.ID.Hex()},
-	}, nil
+	}
+	if !vp.CommitMetadataHash {
+		ep.Header, ep.StreamURI = vp.Header, vp.StreamURI
+		ep.ProcessTitle, ep.ProcessDescription = vp.Title, vp.Description
+	}
+	return ep, nil
+}
+
+// electionParamsForParent builds the params of a process's parent election: a metadata-only
+// election carrying the process-level metadata (title, description, media), so the process is
+// described by one on-chain document and hash. Each question election is linked to it on chain
+// (NewProcessParams.ParentProcessID) and every vote attests its metadata hash. It runs over the
+// process's dates and is never voted on: its document has no questions, and it is built
+// metadata-only (no vote options, envelope or census), which the chain refuses votes on.
+func electionParamsForParent(vp *db.VotingProcess) *db.ElectionParams {
+	return &db.ElectionParams{
+		Title:        vp.Title,
+		Description:  vp.Description,
+		Header:       vp.Header,
+		StreamURI:    vp.StreamURI,
+		StartDate:    vp.StartDate,
+		EndDate:      vp.EndDate,
+		ElectionType: db.ElectionType{Autostart: true, Interruptible: true},
+		// unique per process, so its content-addressed metadata URL names this parent on chain
+		Meta: map[string]any{"processId": vp.ID.Hex()},
+	}
 }
 
 // reconcileStalePublishing clears publishing markers left behind by a crash/restart/deploy
@@ -257,8 +281,15 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //
 //	@Summary		Publish a voting process
 //	@Description	Publish a voting process: one on-chain election per question, submitted as a batch.
-//	@Description	Requires Admin role (or a `voting:write` key). Returns 202 with a job id; poll
-//	@Description	GET /jobs/{jobId}. Idempotent once published.
+//	@Description	A process that commits its metadata hash (commitMetadataHash) first gets a parent
+//	@Description	election, and each question election is linked to it. The parent is metadata-only:
+//	@Description	it carries the process title, description and media and commits the hash of that
+//	@Description	document, is never voted on, and is exposed as the process's upstreamId, metadataURL
+//	@Description	and metadataHash (each question's parentUpstreamId names it). Without a parent, each
+//	@Description	question's document carries the process text and media. The process is published
+//	@Description	only once every election is confirmed; a publish that failed part way resumes with
+//	@Description	the missing elections when retried. Requires Admin role (or a `voting:write` key).
+//	@Description	Returns 202 with a job id; poll GET /jobs/{jobId}. Idempotent once published.
 //	@Description	Transient failures (the chain not answering or confirming, a full tx queue) are retried
 //	@Description	by the service up to 5 times, with about 2.5 minutes of backoff between attempts; the job
 //	@Description	stays pending meanwhile. Each attempt runs up to 3 rounds, each waiting up to 40 s per
@@ -793,11 +824,12 @@ func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamI
 			continue
 		}
 		if err = pw.a.db.SetQuestionPublished(&db.QuestionPublication{
-			ID:           q.ID,
-			UpstreamID:   upstreamID,
-			MetadataURL:  metadataURL,
-			MetadataHash: metadataHash,
-			Status:       initialStatus,
+			ID:               q.ID,
+			UpstreamID:       upstreamID,
+			MetadataURL:      metadataURL,
+			MetadataHash:     metadataHash,
+			Status:           initialStatus,
+			ParentUpstreamID: pw.vp.UpstreamID,
 		}); err == nil {
 			q.UpstreamID = upstreamID
 			delete(pw.minedUnpersisted, q.ID)
@@ -846,8 +878,10 @@ func (pw *publishWorker) flushMinedUnpersisted() bool {
 	return len(pw.minedUnpersisted) == 0
 }
 
-// run is one publish attempt: it builds and submits one election per question in a single
-// batch, confirms them on chain, and resubmits the not-yet-confirmed ones up to maxPublishRounds,
+// run is one publish attempt: it publishes the process's parent election if it gets one
+// (publishParent), then builds and submits one election per question, linked to it, in a single
+// batch, confirms them on
+// chain, and resubmits the not-yet-confirmed ones up to maxPublishRounds,
 // each at the nonce its recorded txs carry (the same-nonce rule) so no question gets two elections.
 // On success it marks the process published. A failure is returned,
 // marked transient when a later attempt may get past it, and finish decides between retrying and
@@ -874,6 +908,11 @@ func (pw *publishWorker) run() (result *db.JobResult, err error) {
 	stopRenew := make(chan struct{})
 	go pw.renewClaim(stopRenew)
 	defer close(stopRenew)
+	// a parent goes first: every question election is created linked to it. Once mined it is
+	// kept, so a later attempt resumes with the questions.
+	if err := pw.publishParent(); err != nil {
+		return nil, err
+	}
 	confirmed := false
 	var lastErr error
 	for round := 0; round < maxPublishRounds && !confirmed; round++ {
@@ -1324,6 +1363,14 @@ func anyMined(questions []db.VotingProcessQuestion) bool {
 	return false
 }
 
+// paidElectionsMined reports whether a question election, which the publish debit pays for, may
+// exist: a recorded one, or the process flagged mined with no parent recorded. Once the unbilled
+// parent is recorded (upstreamId), the flag alone means only the parent exists; a question that
+// mined unrecorded keeps its publishTxs, which resolvePublishTxs adopts or reports unresolved.
+func paidElectionsMined(vp *db.VotingProcess, questions []db.VotingProcessQuestion) bool {
+	return anyMined(questions) || (vp.HasMinedElections && len(vp.UpstreamID) == 0)
+}
+
 // buildBatch builds, funds and permission-checks a NEW_PROCESS tx per pending question, unsigned:
 // the ledger hands out the nonces as it signs them. A question that is not permitted fails the
 // whole attempt with an error (nothing is partially submitted).
@@ -1355,14 +1402,15 @@ func (pw *publishWorker) buildBatch(pending []*db.VotingProcessQuestion) (funded
 			q.MetadataHash = metaHash[:]
 		}
 		tx, err := a.account.BuildNewProcessTx(&account.NewProcessParams{
-			OrgAddress:    pw.vp.OrgAddress,
-			Params:        ep,
-			CensusRoot:    pw.cspPubKey,
-			CensusURI:     a.serverURL,
-			Anonymous:     pw.census.Anonymous,
-			MetadataURL:   q.MetadataURL,
-			MetadataHash:  q.MetadataHash,
-			InitialStatus: initialStatus,
+			OrgAddress:      pw.vp.OrgAddress,
+			Params:          ep,
+			CensusRoot:      pw.cspPubKey,
+			CensusURI:       a.serverURL,
+			Anonymous:       pw.census.Anonymous,
+			MetadataURL:     q.MetadataURL,
+			MetadataHash:    q.MetadataHash,
+			InitialStatus:   initialStatus,
+			ParentProcessID: pw.vp.UpstreamID,
 		})
 		if err != nil {
 			return nil, err
@@ -1463,6 +1511,214 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 	return allConfirmed, cause
 }
 
+// publishParent publishes the process's metadata-only parent election before any question
+// election, through the ledger, up to maxPublishRounds; a parent already on chain is kept. A parent
+// record left live by an earlier round or attempt is waited for, never sent again, so a process
+// never gets two parents. It is not plan-checked or billed: a metadata-only election has no census,
+// so it costs the minimum. Only a process that commits its metadata hash gets one: the chain
+// requires a parent to commit a hash and every vote on its questions to attest it.
+func (pw *publishWorker) publishParent() error {
+	a := pw.a
+	if !pw.vp.CommitMetadataHash || len(pw.vp.UpstreamID) > 0 {
+		return nil
+	}
+	// a dispossessed worker must not even upload a document for the parent
+	if err := pw.refreshClaim(); err != nil {
+		return err
+	}
+	ep := electionParamsForParent(pw.vp)
+	metaBytes, err := account.BuildElectionMetadata(ep)
+	if err != nil {
+		return err
+	}
+	objectName, err := a.objectStorage.PutJSON(metaBytes, pw.user.Email)
+	if err != nil {
+		return err
+	}
+	metadataURL := a.objectStorage.LocalURL(objectName)
+	metaHash := sha256.Sum256(metaBytes)
+	initialStatus, err := account.ParseInitialStatus(pw.vp.InitialStatus)
+	if err != nil {
+		return err
+	}
+	for round := 0; round < maxPublishRounds; round++ {
+		// like a question batch, never submit without holding the claim
+		if err := pw.refreshClaim(); err != nil {
+			return err
+		}
+		rec, err := a.db.ParentPublishOrgTx(pw.vp.ID)
+		if err != nil {
+			return transient(err)
+		}
+		var predicted, upstreamID internal.HexBytes
+		if rec == nil {
+			if rec, upstreamID, err = pw.minedDeadParent(metadataURL); err != nil {
+				return transient(fmt.Errorf("could not look for a dead parent election tx's election: %w", err))
+			}
+		}
+		if rec == nil {
+			out, err := pw.sendParent(ep, metadataURL, metaHash[:], initialStatus)
+			if err != nil {
+				return err
+			}
+			if out.Result.Status != account.BatchSubmitted {
+				log.Warnw("parent election not accepted, will retry", "processId", pw.vp.ID.Hex(), "result", out.Result)
+				continue
+			}
+			rec, predicted = &out.Record, out.Result.UpstreamID
+		}
+		// the draft cannot change while its submitted parent is unresolved (resolvePublishTxs)
+		if rec.Target != metadataURL {
+			return transient(fmt.Errorf("parent election tx at nonce %d carries metadata %s, not %s",
+				rec.Nonce, rec.Target, metadataURL))
+		}
+		if rec.State == db.OrgTxLive {
+			if err := a.account.WaitTxMined(rec.Hashes[len(rec.Hashes)-1]); err != nil {
+				log.Warnw("parent election not confirmed, will retry", "processId", pw.vp.ID.Hex(), "error", err)
+				continue
+			}
+		}
+		if upstreamID == nil {
+			if upstreamID, err = a.parentElectionID(pw.vp.OrgAddress, predicted, rec); err != nil {
+				return transient(fmt.Errorf("could not find the parent election: %w", err))
+			}
+		}
+		if upstreamID == nil {
+			log.Warnw("parent election tx mined but its election is not found yet", "processId", pw.vp.ID.Hex())
+			continue
+		}
+		// flagged mined first, as persistPublished does: no draft edit may replace the process
+		// once its parent exists, and a failed publish keeps it paid and resumes from it
+		if err := a.db.MarkVotingProcessMined(pw.vp.ID); err != nil {
+			return transient(fmt.Errorf("could not flag the process mined: %w", err))
+		}
+		publication := &db.ProcessParentPublication{
+			ID:           pw.vp.ID,
+			UpstreamID:   upstreamID,
+			MetadataURL:  metadataURL,
+			MetadataHash: metaHash[:],
+			Status:       initialStatus.String(),
+		}
+		if err := a.db.SetVotingProcessParentPublished(publication); err != nil {
+			return transient(fmt.Errorf("could not persist parent election %s: %w", upstreamID.String(), err))
+		}
+		pw.vp.HasMinedElections = true
+		pw.vp.UpstreamID = publication.UpstreamID
+		pw.vp.MetadataURL = publication.MetadataURL
+		pw.vp.MetadataHash = publication.MetadataHash
+		pw.vp.UpstreamStatus = publication.Status
+		return nil
+	}
+	return transient(fmt.Errorf("parent election not confirmed after %d rounds", maxPublishRounds))
+}
+
+// sendParent sends the parent election's NEW_PROCESS tx through the ledger, flagging the process
+// submitted under the claim first, as a question batch does (recordSubmission).
+func (pw *publishWorker) sendParent(
+	ep *db.ElectionParams, metadataURL string, metaHash []byte, initialStatus models.ProcessStatus,
+) (*orgtx.Outcome, error) {
+	a := pw.a
+	tx, err := a.account.BuildNewProcessTx(&account.NewProcessParams{
+		OrgAddress:    pw.vp.OrgAddress,
+		Params:        ep,
+		MetadataURL:   metadataURL,
+		MetadataHash:  metaHash,
+		InitialStatus: initialStatus,
+		MetadataOnly:  true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	funded, _, err := a.account.FundTransaction(tx, pw.orgSigner.Address())
+	if err != nil {
+		return nil, transient(err) // funding reads the chain
+	}
+	out, err := a.ledger.Submit(a.ctx, orgtx.Batch{
+		Org: pw.vp.OrgAddress,
+		Txs: []orgtx.PreparedTx{{
+			Kind: db.OrgTxParentPublish, JobID: pw.jobID, ProcessID: pw.vp.ID, QuestionID: pw.vp.ID, Target: metadataURL,
+		}},
+		Sign: a.signAt(pw.orgSigner, []*models.Tx{funded}),
+		BeforeSend: func([]db.OrgTx) error {
+			if err := pw.refreshClaim(); err != nil {
+				return err
+			}
+			if err := a.db.SetVotingProcessPublishSubmitted(pw.vp.ID, pw.owner); err != nil {
+				if errors.Is(err, db.ErrConflict) {
+					return errPublishClaimLost
+				}
+				return transient(fmt.Errorf("could not flag the process submitted: %w", err))
+			}
+			pw.vp.PublishSubmitted = true
+			pw.submitted = true
+			return nil
+		},
+	})
+	if err != nil {
+		return nil, publishSendError(err)
+	}
+	if len(out) != 1 {
+		return nil, transient(fmt.Errorf("unexpected parent election outcome count %d", len(out)))
+	}
+	return &out[0], nil
+}
+
+// minedDeadParent returns a dead parent election record carrying metadataURL whose election is on
+// chain anyway, with that election, or nils: the ledger can expire a tx the indexer has not shown
+// mined yet, and sending again would mint a second parent.
+func (pw *publishWorker) minedDeadParent(metadataURL string) (*db.OrgTx, internal.HexBytes, error) {
+	dead, err := pw.a.db.DeadParentPublishOrgTx(pw.vp.ID, metadataURL)
+	if err != nil || dead == nil {
+		return nil, nil, err
+	}
+	id, err := pw.a.parentElectionID(pw.vp.OrgAddress, nil, dead)
+	if err != nil || id == nil {
+		return nil, nil, err
+	}
+	log.Infow("adopting the election of a dead parent election tx", "processId", pw.vp.ID.Hex(),
+		"electionId", id.String(), "nonce", dead.Nonce)
+	return dead, id, nil
+}
+
+// parentElectionID finds the election the mined parent tx rec created: predicted, the id the node
+// answered, when it carries rec's metadata URL (unique per process), else the newest election of the
+// organization that does. The node predicts from mined state, wrong while other NEW_PROCESS txs of
+// the organization are unmined. It returns nil, nil when the listing passes rec's submit time.
+func (a *API) parentElectionID(org common.Address, predicted internal.HexBytes, rec *db.OrgTx,
+) (internal.HexBytes, error) {
+	chain := a.publishChain()
+	if chain == nil {
+		return nil, fmt.Errorf("no chain to look the parent election up")
+	}
+	if len(predicted) > 0 {
+		if e, err := chain.Election(predicted); err == nil && e.MetadataURL == rec.Target {
+			return predicted, nil
+		}
+	}
+	cutoff := rec.SubmittedAt.Add(-publishTxClockSkew)
+	for page := 0; ; page++ {
+		ids, err := chain.OrgElectionIDs(org, page)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		for _, id := range ids {
+			e, err := chain.Election(id)
+			if err != nil {
+				return nil, err
+			}
+			if e.MetadataURL == rec.Target {
+				return id, nil
+			}
+			if !e.CreationTime.IsZero() && e.CreationTime.Before(cutoff) {
+				return nil, nil
+			}
+		}
+	}
+}
+
 // setVotingProcessQuestionsStatusHandler changes the on-chain status of many questions.
 //
 //	@Summary		Change status of many questions
@@ -1470,6 +1726,9 @@ func (pw *publishWorker) confirmBatch(pending []*db.VotingProcessQuestion, resul
 //	@Description	batch, and answers 202 at once. The job completes once they are mined (normally within two blocks);
 //	@Description	a dropped transaction fails its entry after up to about 15 minutes, or longer while the organization
 //	@Description	recovers one, so keep polling.
+//	@Description	An empty question list targets every published question. The process's parent
+//	@Description	election follows the process: once every question is at the target status, the
+//	@Description	same batch changes the parent too.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1500,7 +1759,8 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	a.changeQuestionsStatus(w, r, vp, selectStatusTargets(questions, req.Questions), status)
+	targets := selectStatusTargets(questions, req.Questions)
+	a.changeQuestionsStatus(w, r, &statusChange{vp: vp, questions: questions, targets: targets, status: status})
 }
 
 // setVotingProcessQuestionStatusHandler changes the on-chain status of one question.
@@ -1508,6 +1768,8 @@ func (a *API) setVotingProcessQuestionsStatusHandler(w http.ResponseWriter, r *h
 //	@Summary		Change status of one question
 //	@Description	Sends the SET_PROCESS_STATUS transaction and answers 202 at once; the job completes once it is
 //	@Description	mined (see the many-questions endpoint).
+//	@Description	The process's parent election follows the process: once every question is at the
+//	@Description	target status, the same batch changes the parent too.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -1554,7 +1816,7 @@ func (a *API) setVotingProcessQuestionStatusHandler(w http.ResponseWriter, r *ht
 		errors.ErrProcessNotFound.Withf("question not found").Write(w)
 		return
 	}
-	a.changeQuestionsStatus(w, r, vp, targets, status)
+	a.changeQuestionsStatus(w, r, &statusChange{vp: vp, questions: questions, targets: targets, status: status})
 }
 
 // authorizeStatusChange loads the process + questions and checks the caller's role.
@@ -1603,13 +1865,49 @@ func selectStatusTargets(
 	return targets
 }
 
+// statusChange is a requested on-chain status change of a process: the process, all its
+// questions, the questions the request targets and the target status.
+type statusChange struct {
+	vp        *db.VotingProcess
+	questions []db.VotingProcessQuestion
+	targets   []db.VotingProcessQuestion
+	status    models.ProcessStatus
+}
+
+// parentMayFollow reports whether the change may move the process's parent election: it has one,
+// not already at the target status.
+func (sc *statusChange) parentMayFollow() bool {
+	return len(sc.vp.UpstreamID) > 0 && sc.vp.UpstreamStatus != sc.status.String()
+}
+
+// parentFollows reports whether the change moves the process's parent election too: the parent
+// follows the process, so it moves once every published question is at the target status, either
+// because the change targets it or because it already was. fresh are the stored questions.
+func (sc *statusChange) parentFollows(published, fresh []db.VotingProcessQuestion) bool {
+	if !sc.parentMayFollow() {
+		return false
+	}
+	statusStr := sc.status.String()
+	targeted := make(map[bson.ObjectID]bool, len(published))
+	for i := range published {
+		targeted[published[i].ID] = true
+	}
+	for i := range fresh {
+		q := &fresh[i]
+		if len(q.UpstreamID) > 0 && !targeted[q.ID] && q.Status != statusStr {
+			return false
+		}
+	}
+	return true
+}
+
 // changeQuestionsStatus sends a SET_PROCESS_STATUS tx per published target not already in status
 // (a no-op: the chain refuses it), in one ledger batch, and answers 202 with the job. A terminal
-// target refuses the request with 400, one with a change still being applied with 409.
-func (a *API) changeQuestionsStatus(
-	w http.ResponseWriter, r *http.Request, vp *db.VotingProcess,
-	targets []db.VotingProcessQuestion, status models.ProcessStatus,
-) {
+// target refuses the request with 400, one with a change still being applied with 409. When that
+// leaves every question at the target status, the parent election's tx follows in a second batch,
+// sent only once every question's tx was taken.
+func (a *API) changeQuestionsStatus(w http.ResponseWriter, r *http.Request, sc *statusChange) {
+	vp, targets, status := sc.vp, sc.targets, sc.status
 	published := make([]db.VotingProcessQuestion, 0, len(targets))
 	for i := range targets {
 		if len(targets[i].UpstreamID) > 0 {
@@ -1625,6 +1923,9 @@ func (a *API) changeQuestionsStatus(
 	ids := make([]bson.ObjectID, len(published))
 	for i := range published {
 		ids[i] = published[i].ID
+	}
+	if sc.parentMayFollow() {
+		ids = append(ids, vp.ID) // the parent's records are keyed by the process id
 	}
 	// a drain outranks a pending change, as Submit checks: its cause is often one of these targets
 	draining, err := a.db.OrgTxDraining(vp.OrgAddress)
@@ -1661,6 +1962,7 @@ func (a *API) changeQuestionsStatus(
 	if !ok {
 		return
 	}
+	moveParent := sc.parentFollows(published, fresh)
 	org, err := a.db.Organization(vp.OrgAddress)
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
@@ -1671,11 +1973,12 @@ func (a *API) changeQuestionsStatus(
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
 		return
 	}
-	if len(toSubmit) == 0 {
+	result := &db.JobResult{Status: statusStr, Questions: entries}
+	if len(toSubmit) == 0 && !moveParent {
 		// everything is already in the requested status: an empty batch, which FinishJob completes
 		a.submitLedgerJob(w, r, ledgerJob{
 			jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address,
-			result: &db.JobResult{Status: statusStr, Questions: entries}, batch: orgtx.Batch{Org: org.Address},
+			result: result, batch: orgtx.Batch{Org: org.Address},
 		})
 		return
 	}
@@ -1687,6 +1990,7 @@ func (a *API) changeQuestionsStatus(
 	// prepared before the ledger's lock: building and funding read the chain
 	var txs []orgtx.PreparedTx
 	var funded []*models.Tx
+	prepareFailed := false
 	for _, i := range toSubmit {
 		q := &published[i]
 		tx, err := a.account.BuildSetProcessStatusTx(q.UpstreamID, status)
@@ -1696,6 +2000,7 @@ func (a *API) changeQuestionsStatus(
 		if err != nil {
 			log.Warnw("could not prepare a status change", "question", q.ID.Hex(), "error", err)
 			entries[i].Status, entries[i].Error = db.JobStatusFailed, prepareTxFailed
+			prepareFailed = true
 			continue
 		}
 		funded = append(funded, tx)
@@ -1703,11 +2008,40 @@ func (a *API) changeQuestionsStatus(
 			Kind: db.OrgTxStatus, JobID: jobID, ProcessID: vp.ID, QuestionID: q.ID, Target: statusStr,
 		})
 	}
-	a.submitLedgerJob(w, r, ledgerJob{
-		jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address,
-		result: &db.JobResult{Status: statusStr, Questions: entries},
-		batch:  orgtx.Batch{Org: org.Address, Txs: txs, Sign: a.signAt(orgSigner, funded)},
-	})
+	job := ledgerJob{
+		jobID: jobID, jobType: db.JobTypeSetProcessStatus, org: org.Address, result: result,
+		batch: orgtx.Batch{Org: org.Address, Txs: txs, Sign: a.signAt(orgSigner, funded)},
+	}
+	if moveParent {
+		result.Parent = &db.QuestionJobResult{Status: db.JobStatusPending}
+		parentTx, err := a.account.BuildSetProcessStatusTx(vp.UpstreamID, status)
+		if err == nil {
+			parentTx, _, err = a.account.FundTransaction(parentTx, org.Address)
+		}
+		switch {
+		case err != nil:
+			log.Warnw("could not prepare the parent election's status change", "processId", vp.ID.Hex(), "error", err)
+			result.Parent.Status, result.Parent.Error = db.JobStatusFailed, prepareTxFailed
+		case prepareFailed:
+			result.Parent.Status, result.Parent.Error = db.JobStatusFailed, parentNotFollowing
+		default:
+			job.then = func(out []orgtx.Outcome) (*orgtx.Batch, string) {
+				for _, o := range out {
+					if o.Result.Status != account.BatchSubmitted {
+						return nil, parentNotFollowing
+					}
+				}
+				return &orgtx.Batch{
+					Org: org.Address,
+					Txs: []orgtx.PreparedTx{{
+						Kind: db.OrgTxParentStatus, JobID: jobID, ProcessID: vp.ID, QuestionID: vp.ID, Target: statusStr,
+					}},
+					Sign: a.signAt(orgSigner, []*models.Tx{parentTx}),
+				}, ""
+			}
+		}
+	}
+	a.submitLedgerJob(w, r, job)
 }
 
 // classifyStatusTargets validates every transition before anything is submitted and sets aside
