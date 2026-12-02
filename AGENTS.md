@@ -100,8 +100,9 @@ it never waits for mining. Callers build and fund their txs before it; `Sign` on
 - The confirmer (`Ledger.Run`, every `account.TxPollInterval`) settles records `mined` or `dead`
   (`rejected`, `superseded` after two passes, `expired` past `MempoolTTL` + margin) with conditional
   updates, runs each settle handler once (`HandledAt`), and finishes the job (`FinishJob`, conditional
-  on `pending`). A stall at the next nonce is first resent unchanged from the record's stored bytes
-  (`resendStalled`, 3 times at most); a dead nonce under live ones, or a stall resending did not cure,
+  on `pending`). A stall at the next nonce is first resent unchanged from the record's stored bytes,
+  stored only right before its send (`resendStalled`, 3 times at most; it dies only when CheckTx
+  refuses those bytes, `checkTxRejected`); a dead nonce under live ones, or a stall resending did not cure,
   drains the organization:
   `Submit` answers 503 until no record is live (a publish is refused before its debit), `Resubmit` too
   unless its lowest nonce is the account's; the records behind it fail as `gap` (a census resize is

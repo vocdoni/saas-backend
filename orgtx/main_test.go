@@ -1,6 +1,7 @@
 package orgtx
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -52,6 +53,8 @@ type fakeChain struct {
 	lookupErr error
 	batchErr  error
 	refuse    func(stx []byte) bool
+	// refuseErr is the error of a refused tx, "refused" when empty
+	refuseErr string
 	sent      [][]byte
 	batches   int
 	// inCache marks a refused tx as one the node already holds
@@ -100,7 +103,7 @@ func (f *fakeChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResul
 		case failed:
 			out[i].Status = account.BatchPending
 		case f.refuse != nil && f.refuse(stx):
-			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: "refused", InCache: f.inCache}
+			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: cmp.Or(f.refuseErr, "refused"), InCache: f.inCache}
 			failed = true
 		default:
 			h := sha256.Sum256(stx)

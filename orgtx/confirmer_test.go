@@ -668,24 +668,89 @@ func TestStallResendBounded(t *testing.T) {
 	c.Assert(stored(c, rec).State, qt.Equals, db.OrgTxLive)
 }
 
-// TestStallResendRefused: a stalled tx whose own bytes the node refuses dies as rejected, with the
-// node's reason.
+// TestStallResendRefused: a stalled tx whose own bytes the node's CheckTx refuses dies as rejected,
+// with the node's reason.
 func TestStallResendRefused(t *testing.T) {
 	c := qt.New(t)
 	ledger, chain := newTestLedger(t)
 	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("r", 1), Sign: signAs("r")})
 	c.Assert(err, qt.IsNil)
 	pendingJob(c, "r", db.JobTypeSetProcessStatus, out[0].Record)
+	const checkTx = "vochain SendTx failed: process not found"
 	chain.set(func(f *fakeChain) {
 		f.height = stallBlocks
 		f.refuse = func([]byte) bool { return true }
+		f.refuseErr = checkTx
 	})
 	ledger.tick()
 	r := stored(c, out[0].Record)
 	c.Assert(r.State, qt.Equals, db.OrgTxDead)
 	c.Assert(r.DeadReason, qt.Equals, db.OrgTxRejected)
-	c.Assert(r.DeadDetail, qt.Equals, "refused")
-	c.Assert(job(c, "r").Result.Questions[0].Error, qt.Equals, "rejected by the chain: refused")
+	c.Assert(r.DeadDetail, qt.Equals, checkTx)
+	c.Assert(job(c, "r").Result.Questions[0].Error, qt.Equals, "rejected by the chain: "+checkTx)
+}
+
+// TestStallResendNotTaken: a stalled tx the node could not take (a refused batch, a full mempool)
+// stays live, since an earlier copy may still mine; once the resends run out the organization drains.
+func TestStallResendNotTaken(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		batchErr error
+		itemErr  string
+	}{
+		{name: "rate limited batch", batchErr: fmt.Errorf("%w: status 429 (too many requests)", account.ErrBatchRefused)},
+		{name: "full mempool", itemErr: "vochain overloaded: mempool is full: number of txs 5000 (max: 5000)"},
+		{name: "rechecking mempool", itemErr: "vochain SendTx failed: mempool is still rechecking after a new committed block"},
+		{name: "unknown error", itemErr: "refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := qt.New(t)
+			ledger, chain := newTestLedger(t)
+			out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("r", 1), Sign: signAs("r")})
+			c.Assert(err, qt.IsNil)
+			chain.set(func(f *fakeChain) {
+				f.batchErr = tc.batchErr
+				f.refuse = func([]byte) bool { return tc.itemErr != "" }
+				f.refuseErr = tc.itemErr
+			})
+			for k := range maxStallResends {
+				chain.set(func(f *fakeChain) { f.height = stallBlocks * uint32(k+1) })
+				ledger.tick()
+				r := stored(c, out[0].Record)
+				c.Assert(r.State, qt.Equals, db.OrgTxLive)
+				c.Assert(r.DrainCause, qt.IsFalse)
+			}
+			chain.set(func(f *fakeChain) { f.height = stallBlocks * (maxStallResends + 1) })
+			ledger.tick()
+			r := stored(c, out[0].Record)
+			c.Assert(r.State, qt.Equals, db.OrgTxLive)
+			c.Assert(r.DrainCause, qt.IsTrue)
+		})
+	}
+}
+
+func TestCheckTxRejected(t *testing.T) {
+	for _, tc := range []struct {
+		msg  string
+		want bool
+	}{
+		{"vochain SendTx failed: process not found", true},
+		{"vochain SendTx failed: tx expired 0a0b", true},
+		{"vochain replied with error code: (1) invalid nonce", true},
+		{"vochain SendTx failed: tx already exists in cache", false},
+		{"vochain SendTx failed: mempool is still rechecking after a new committed block", false},
+		{"vochain SendTx failed: broadcast confirmation not received: context deadline exceeded", false},
+		{"vochain SendTx failed: endpoint is closed while node is catching up", false},
+		{"vochain SendTx failed: Tx too large. Max size is 1, but got 2", false},
+		{"vochain overloaded: mempool is full: number of txs 1 (max: 1)", false},
+		{"vochain returned an empty reply", false},
+		{"refused", false},
+		{"", false},
+	} {
+		if got := checkTxRejected(tc.msg); got != tc.want {
+			t.Errorf("checkTxRejected(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
 }
 
 // TestHandleReconcilesDeadStatus: a dead status record asks for a reconcile of its question; a

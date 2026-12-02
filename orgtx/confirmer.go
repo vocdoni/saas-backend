@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -239,7 +240,7 @@ const (
 	stallDrain stallAction = iota + 1
 	// stallWait leaves the record as it is: resent, or to resend later.
 	stallWait
-	// stallRefused kills the record as rejected: the node refused its own bytes.
+	// stallRefused kills the record as rejected: the node's CheckTx refused its own bytes.
 	stallRefused
 )
 
@@ -264,25 +265,23 @@ func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction 
 	defer unlock()
 	l.resends[rec.ID] = stallResend{count: last.count + 1, height: h}
 	results, err := l.cfg.Chain.SubmitSignedTxBatch([][]byte{rec.SignedTx})
-	refused := ""
 	switch {
-	case errors.Is(err, account.ErrBatchRefused):
-		refused = err.Error()
 	case err != nil || len(results) != 1:
+		// a whole-batch refusal (429, auth) says nothing of the copy sent before either
 		log.Warnw("could not resend a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", err)
 		return stallWait
-	case results[0].Status == account.BatchFailed && !results[0].InCache:
-		refused = results[0].Err
-	default:
-		// taken, or already held by the node (InCache)
-	}
-	if refused == "" {
+	case results[0].Status != account.BatchFailed || results[0].InCache:
 		log.Infow("resent a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce)
 		if _, err := l.cfg.DB.SetOrgTxSent(rec.ID, h, rec.SignedTx); err != nil {
 			log.Warnw("could not record a resent org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", err)
 		}
 		return stallWait
+	case !checkTxRejected(results[0].Err):
+		log.Warnw("node could not take a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce,
+			"error", results[0].Err)
+		return stallWait
 	}
+	refused := results[0].Err
 	// a nonce taken meanwhile is refused too: the hash lookups decide that record next pass
 	if n, err := l.cfg.Chain.AccountNonce(rec.OrgAddress); err != nil || n != chainNonce {
 		return stallWait
@@ -290,6 +289,33 @@ func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction 
 	log.Warnw("node refused a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", refused)
 	rec.DeadDetail = refused
 	return stallRefused
+}
+
+// sendTxFailedPrefix and errorCodePrefix start the batch item errors that carry a CheckTx refusal
+// (dvote api ErrVochainSendTxFailed, and ErrVochainReturnedErrorCode on vocone).
+const (
+	sendTxFailedPrefix = "vochain SendTx failed: "
+	errorCodePrefix    = "vochain replied with error code: "
+)
+
+// notCheckTx are the cometbft mempool and broadcast errors dvote also reports as SendTx failures:
+// the node never judged the tx, so a copy it holds may still mine.
+var notCheckTx = []string{
+	"mempool is full", "mempool is still rechecking", "already exists in cache", "already in mempool",
+	"already received from the same sender", "Tx too large", "tx pre check", "appConn mempool",
+	"broadcast confirmation not received", "broadcast error on transaction validation",
+	"endpoint is closed while node is catching up", "no result returned from broadcast tx",
+	"context deadline exceeded", "context canceled",
+}
+
+// checkTxRejected reports whether a batch item error is the node's CheckTx refusing the tx itself;
+// any other error (a full mempool, an overloaded or unreachable node) leaves it undecided.
+func checkTxRejected(msg string) bool {
+	if strings.HasPrefix(msg, errorCodePrefix) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(msg, sendTxFailedPrefix)
+	return ok && !slices.ContainsFunc(notCheckTx, func(s string) bool { return strings.Contains(rest, s) })
 }
 
 // resolve applies the resolution rules to a live record and returns its new state (live when the
