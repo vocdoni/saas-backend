@@ -572,3 +572,65 @@ func processEndedAt(questions []db.VotingProcessQuestion) time.Time {
 	}
 	return latest
 }
+
+// CheckoutOperation is how the write a top-up pays for stands; Refusal says why it was refused,
+// the credit staying in the wallet.
+type CheckoutOperation struct {
+	// ID is the operationId of a growth kind; headroom has none
+	ID string `json:"id,omitempty"`
+	// Kind is member_create, group_add, process_census_add or headroom
+	Kind string `json:"kind"`
+	// Status is pending, applying, applied, refused or dropped
+	Status    string                   `json:"status"`
+	Refusal   *db.TopUpRefusal         `json:"refusal,omitempty"`
+	Result    *CheckoutOperationResult `json:"result,omitempty"`
+	LastError string                   `json:"lastError,omitempty"`
+}
+
+// CheckoutOperationResult is what an operation did. Added is the members the write was sent with;
+// a refused operation reports only the debits made before the refusal.
+type CheckoutOperationResult struct {
+	MemberID     string        `json:"memberId,omitempty"`
+	Added        int           `json:"added,omitempty"`
+	CensusJobIDs []string      `json:"censusJobIds,omitempty"`
+	Errors       []string      `json:"errors,omitempty"`
+	DebitedCents pricing.Cents `json:"debitedCents"`
+}
+
+// CheckoutOperationFromGrowthOp is the outcome of a census growth op.
+func CheckoutOperationFromGrowthOp(op *db.CensusGrowthOp) *CheckoutOperation {
+	o := &CheckoutOperation{
+		ID: op.ID.Hex(), Kind: string(op.Kind), Status: string(op.Status), Refusal: op.Refusal,
+		LastError: retriedFailure(op.LastError),
+	}
+	if op.Result != nil {
+		o.Result = &CheckoutOperationResult{
+			MemberID: op.Result.MemberID, Added: op.Result.Added,
+			CensusJobIDs: op.Result.CensusJobIDs, Errors: op.Result.Errors,
+		}
+		for _, d := range op.Result.Debited {
+			o.Result.DebitedCents += d.DueCents
+		}
+	}
+	return o
+}
+
+// retriedFailure is the fixed lastError a client sees: the stored one may carry internal detail.
+func retriedFailure(lastError string) string {
+	if lastError == "" {
+		return ""
+	}
+	return "the last attempt failed and is being retried"
+}
+
+// CheckoutOperationFromFollowUp is the outcome of a census headroom top-up, as its ledger row
+// records it.
+func CheckoutOperationFromFollowUp(f *db.TopUpFollowUp) *CheckoutOperation {
+	o := &CheckoutOperation{
+		Kind: "headroom", Status: string(f.Status), Refusal: f.Refusal, LastError: retriedFailure(f.LastError),
+	}
+	if f.Status == db.GrowthOpApplied {
+		o.Result = &CheckoutOperationResult{DebitedCents: f.DebitedCents}
+	}
+	return o
+}

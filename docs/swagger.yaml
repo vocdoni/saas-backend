@@ -1,5 +1,26 @@
 basePath: /
 definitions:
+  api.CheckoutSessionResponse:
+    properties:
+      customer_email:
+        type: string
+      operation:
+        $ref: '#/definitions/apicommon.CheckoutOperation'
+      payment_status:
+        description: |-
+          PaymentStatus is the payment outcome of the session, in every mode: "paid",
+          "unpaid" or "no_payment_required".
+        type: string
+      pricing:
+        allOf:
+        - $ref: '#/definitions/pricing.Breakdown'
+        description: |-
+          Pricing is the breakdown behind the amount of a top-up opened for a process (a process
+          checkout or census headroom): the quote, the wallet balance and the shortfall it charged.
+          Absent for any other session. Display data only.
+      status:
+        type: string
+    type: object
   api.InfoResponse:
     properties:
       chainId:
@@ -155,6 +176,41 @@ definitions:
         type: array
       weighted:
         type: boolean
+    type: object
+  apicommon.CheckoutOperation:
+    properties:
+      id:
+        description: ID is the operationId of a growth kind; headroom has none
+        type: string
+      kind:
+        description: Kind is member_create, group_add, process_census_add or headroom
+        type: string
+      lastError:
+        type: string
+      refusal:
+        $ref: '#/definitions/db.TopUpRefusal'
+      result:
+        $ref: '#/definitions/apicommon.CheckoutOperationResult'
+      status:
+        description: Status is pending, applying, applied, refused or dropped
+        type: string
+    type: object
+  apicommon.CheckoutOperationResult:
+    properties:
+      added:
+        type: integer
+      censusJobIds:
+        items:
+          type: string
+        type: array
+      debitedCents:
+        type: integer
+      errors:
+        items:
+          type: string
+        type: array
+      memberId:
+        type: string
     type: object
   apicommon.CreateAPIKeyRequest:
     properties:
@@ -2409,25 +2465,6 @@ definitions:
       logLevel:
         description: Log level for this error (defaults to "debug" for 4xx and "error"
           for 5xx)
-        type: string
-    type: object
-  github_com_vocdoni_saas-backend_stripe.CheckoutSessionStatus:
-    properties:
-      customer_email:
-        type: string
-      payment_status:
-        description: |-
-          PaymentStatus is the payment outcome of the session, in every mode: "paid",
-          "unpaid" or "no_payment_required".
-        type: string
-      pricing:
-        allOf:
-        - $ref: '#/definitions/pricing.Breakdown'
-        description: |-
-          Pricing is the breakdown behind the amount of a top-up opened for a process (a process
-          checkout or census headroom): the quote, the wallet balance and the shortfall it charged.
-          Absent for any other session. Display data only.
-      status:
         type: string
     type: object
   handlers.AuthRequest:
@@ -6279,13 +6316,10 @@ paths:
         debited once that payment is verified by webhook — never before, so a published process's
         census stays refused until then; if the process changed meanwhile the credit stays in the
         wallet.
-        There is no status of its own for that checkout: poll GET /processes/{processId}/checkout,
-        whose amountCents reaches the new price once the headroom is debited, and the wallet
-        history (GET /organizations/{orgAddress}/wallet), which shows the topup credit and then a
-        payment row for the process. A topup with no payment row after it means the debit was
-        refused: for a published process, retry the growth and, on its 402 (shortfallCents 0),
-        call this endpoint again to debit the wallet; for a draft, publish it again: the publish
-        debits the difference from the wallet.
+        GET /wallet/checkout/{sessionId} reports that debit under operation (kind headroom):
+        applied with debitedCents, refused with the reason (the credit stays in the wallet), or
+        pending while a failed delivery is retried. After a refusal on a published process, retry
+        the growth; for a draft, publish it again: the publish debits the difference.
         400 when the process has no completed payment, or when the target does not cost more
         than was already paid. Requires Admin role.
         Also callable with a scoped API key (scope: `voting:write`).
@@ -8224,6 +8258,9 @@ paths:
         checkout or census headroom) also returns `pricing`: the quote, the wallet balance it was
         measured against, the shortfall and what the session charges (`censusSize` marks census
         headroom). It explains the amount and nothing else; any other session has none.
+        A top-up paying for a census growth sent with charge, or for census headroom, also returns
+        `operation`: how that write stands (pending until paid, then applied or refused, or dropped
+        when the checkout expired), with what it did and debited.
       parameters:
       - description: Checkout session ID
         in: path
@@ -8236,7 +8273,7 @@ paths:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/github_com_vocdoni_saas-backend_stripe.CheckoutSessionStatus'
+            $ref: '#/definitions/api.CheckoutSessionResponse'
         "400":
           description: Invalid session ID
           schema:

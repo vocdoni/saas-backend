@@ -115,6 +115,14 @@ func TestChargedMemberCheckout(t *testing.T) {
 	c.Assert(f.deliver(t, "evt_growth_member_replay", resp.GrowthChargeResponse), qt.Equals, http.StatusOK)
 	c.Assert(processPaidCents(c, f.org, f.pid), qt.Equals, f.paid+due)
 	c.Assert(growthOp(c, resp.OperationID).Result.Debited, qt.HasLen, 1)
+
+	// the checkout reports the member it paid for
+	stubStripeSessions(t, f.org, resp.Payment.SessionID)
+	got := requestAndParse[CheckoutSessionResponse](t, http.MethodGet, f.token, nil,
+		"wallet", "checkout", resp.Payment.SessionID)
+	c.Assert(got.Operation.Status, qt.Equals, string(db.GrowthOpApplied))
+	c.Assert(got.Operation.ID, qt.Equals, resp.OperationID)
+	c.Assert(got.Operation.Result.MemberID, qt.Equals, resp.ID)
 }
 
 // TestChargedGroupAndCensusCheckout (AC5, AC21): a group addition and a process census addition

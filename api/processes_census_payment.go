@@ -375,13 +375,10 @@ func (a *API) growthBillError(bill growthBill) error {
 //	@Description	debited once that payment is verified by webhook — never before, so a published process's
 //	@Description	census stays refused until then; if the process changed meanwhile the credit stays in the
 //	@Description	wallet.
-//	@Description	There is no status of its own for that checkout: poll GET /processes/{processId}/checkout,
-//	@Description	whose amountCents reaches the new price once the headroom is debited, and the wallet
-//	@Description	history (GET /organizations/{orgAddress}/wallet), which shows the topup credit and then a
-//	@Description	payment row for the process. A topup with no payment row after it means the debit was
-//	@Description	refused: for a published process, retry the growth and, on its 402 (shortfallCents 0),
-//	@Description	call this endpoint again to debit the wallet; for a draft, publish it again: the publish
-//	@Description	debits the difference from the wallet.
+//	@Description	GET /wallet/checkout/{sessionId} reports that debit under operation (kind headroom):
+//	@Description	applied with debitedCents, refused with the reason (the credit stays in the wallet), or
+//	@Description	pending while a failed delivery is retried. After a refusal on a published process, retry
+//	@Description	the growth; for a draft, publish it again: the publish debits the difference.
 //	@Description	400 when the process has no completed payment, or when the target does not cost more
 //	@Description	than was already paid. Requires Admin role.
 //	@Description	Also callable with a scoped API key (scope: `voting:write`).
