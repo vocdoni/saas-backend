@@ -325,6 +325,12 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Description	422 (40176) means the census is above 50 000 voters: quote-only, no self-service price.
 //	@Description	400 (40025) means the census uses certificate authentication (certAuth) while the service
 //	@Description	has it disabled.
+//	@Description	With commitMetadataHash, every document also commits, in meta.mediaHashes, the SHA-256
+//	@Description	of its images by content (the parent's header; each question's choice images, from
+//	@Description	metadata.choices[].image), read from this backend's storage (images are imported when
+//	@Description	the process is saved, so publishing fetches nothing); the video stream is never
+//	@Description	hashed, only its URL is committed. 422 (40186) means an image is not a readable
+//	@Description	stored object; the message names its URL.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -338,7 +344,7 @@ func preflightError(problems []string, questionsMismatch bool, denied error) err
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessPaymentRequired}	"Wallet short or spend cap reached"
 //	@Failure		404			{object}	errors.Error
 //	@Failure		409			{object}	errors.Error	"Publish in progress, out of sync, checkout open, add-on held, org being deleted (40901)"
-//	@Failure		422			{object}	errors.Error	"Census size requires a custom quote"
+//	@Failure		422			{object}	errors.Error	"Image not stored (40186), or census size requires a custom quote"
 //	@Failure		503			{object}	errors.Error	"Busy (50302 wallet or census growth, 50303 org recovering a dropped tx); Retry-After"
 //	@Router			/processes/{processId}/publish [post]
 func (a *API) publishVotingProcessHandler(w http.ResponseWriter, r *http.Request) {
@@ -487,6 +493,13 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 	if p := questionSetProblem(vp, questions); p != "" {
 		return "", errors.ErrProcessQuestionsMismatch.Withf("%s", p)
 	}
+	// with commitMetadataHash, every election document commits the hash of the images it shows: the
+	// parent's the header, each question's its choice images. One that cannot be hashed refuses the
+	// publish here, before anything is charged. Elections already on chain have nothing to hash.
+	mediaHashes, questionMediaHashes, err := a.publishMediaHashes(vp, questions)
+	if err != nil {
+		return "", err
+	}
 
 	org, err := a.db.Organization(vp.OrgAddress)
 	if err != nil {
@@ -577,6 +590,7 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 		orgSigner: orgSigner, cspPubKey: cspPubKey, jobID: jobID, owner: owner,
 		minedUnpersisted: make(map[bson.ObjectID]internal.HexBytes),
 		staleAfter:       db.PublishStaleAfter,
+		mediaHashes:      mediaHashes, questionMediaHashes: questionMediaHashes,
 	}
 	// the worker now owns the publishing claim, including through a full queue: that is retried
 	// like any transient failure, with the job pending meanwhile.
@@ -697,6 +711,11 @@ type publishWorker struct {
 	// claimHold stops the renewal that keeps the claim fresh while no attempt runs (holdClaim)
 	claimHoldMu sync.Mutex
 	claimHold   chan struct{}
+	// mediaHashes are the image hashes the parent election's document commits (meta.mediaHashes),
+	// computed before the publish was enqueued.
+	mediaHashes map[string]string
+	// questionMediaHashes are the choice image hashes of each question's document, by question id.
+	questionMediaHashes map[bson.ObjectID]map[string]string
 }
 
 // holdClaim keeps the publish claim fresh while no attempt runs (its task queued, or a retry's
@@ -1386,6 +1405,7 @@ func (pw *publishWorker) buildBatch(pending []*db.VotingProcessQuestion) (funded
 		if err != nil {
 			return nil, err
 		}
+		ep.MediaHashes = pw.questionMediaHashes[q.ID]
 		metaBytes, err := account.BuildElectionMetadata(ep)
 		if err != nil {
 			return nil, err
@@ -1527,6 +1547,7 @@ func (pw *publishWorker) publishParent() error {
 		return err
 	}
 	ep := electionParamsForParent(pw.vp)
+	ep.MediaHashes = pw.mediaHashes
 	metaBytes, err := account.BuildElectionMetadata(ep)
 	if err != nil {
 		return err

@@ -75,6 +75,15 @@ func parseProcessDates(req *apicommon.CreateVotingProcessRequest) (start, end ti
 //	@Description	yes/no field, so a unique-values ballot admits no vote and the election would tally
 //	@Description	every vote to zero. A `ballotProtocol` whose `uniqueValues` cannot be satisfied
 //	@Description	(fewer legal values than fields) is rejected for the same reason.
+//	@Description
+//	@Description	With `commitMetadataHash`, images (the `header` and each question's
+//	@Description	`metadata.choices[].image` whose `value` names one of its choices, a URL or a
+//	@Description	`{default, thumbnail}` object) are imported: one not served by this backend's storage
+//	@Description	is fetched (http/https, public addresses only, at most 10s and 10 MiB each, at most
+//	@Description	64 distinct URLs and 64 MiB per request), stored, and the saved process points at the
+//	@Description	local copy. 422 (40186) when one cannot be imported; the message names the field, the
+//	@Description	URL and the reason (not reachable, not allowed, not an image, too large), and nothing
+//	@Description	is saved. `streamUri` is kept as sent.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -86,6 +95,7 @@ func parseProcessDates(req *apicommon.CreateVotingProcessRequest) (start, end ti
 //	@Failure		403		{object}	errors.Error
 //	@Failure		409		{object}	errors.Error	"The organization is being deleted (40901)"
 //	@Failure		503		{object}	errors.Error	"Busy (50302), retry after Retry-After"
+//	@Failure		422		{object}	errors.Error	"Image could not be imported (40186)"
 //	@Router			/processes [post]
 func (a *API) createVotingProcessHandler(w http.ResponseWriter, r *http.Request) {
 	req := &apicommon.CreateVotingProcessRequest{}
@@ -144,6 +154,14 @@ func (a *API) createVotingProcessHandler(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		errors.ErrMalformedBody.WithErr(err).Write(w)
 		return
+	}
+	// external images are copied into the object storage and the draft points at the copies, which
+	// publish hashes; only a process that commits its metadata hash commits image hashes
+	if req.CommitMetadataHash {
+		if err := a.importImages(processImageRefs(&req.Header, req.Questions), user.Email); err != nil {
+			writeAPIError(w, err)
+			return
+		}
 	}
 	census, missing, err := a.resolveOrCreateDefaultCensus(req.Census, orgAddr)
 	if err != nil {
@@ -455,6 +473,15 @@ func (a *API) settleSubmittedPublish(
 //	@Description	and listed in `missingData`, and those the census cannot tell apart are a 400 (40037)
 //	@Description	whose `data.duplicates` lists them. While the service has anonymous voting temporarily off,
 //	@Description	a census with `anonymous: true` is a 400 (40037) "anonymous voting is temporarily unavailable".
+//	@Description
+//	@Description	With `commitMetadataHash`, images (the `header` and each question's
+//	@Description	`metadata.choices[].image` whose `value` names one of its choices, a URL or a
+//	@Description	`{default, thumbnail}` object) are imported: one not served by this backend's storage
+//	@Description	is fetched (http/https, public addresses only, at most 10s and 10 MiB each, at most
+//	@Description	64 distinct URLs and 64 MiB per request), stored, and the saved process points at the
+//	@Description	local copy. 422 (40186) when one cannot be imported; the message names the field, the
+//	@Description	URL and the reason (not reachable, not allowed, not an image, too large), and nothing
+//	@Description	is saved. `streamUri` is kept as sent.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -466,6 +493,7 @@ func (a *API) settleSubmittedPublish(
 //	@Failure		401			{object}	errors.Error
 //	@Failure		404			{object}	errors.Error
 //	@Failure		409			{object}	errors.Error
+//	@Failure		422			{object}	errors.Error	"Image could not be imported (40186)"
 //	@Router			/processes/{processId} [put]
 func (a *API) updateVotingProcessHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -533,6 +561,14 @@ func (a *API) updateVotingProcessHandler(w http.ResponseWriter, r *http.Request)
 	if err := subscriptions.DraftDurationAllowed(start, end); err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	// external images are copied into the object storage and the draft points at the copies, which
+	// publish hashes; only a process that commits its metadata hash commits image hashes
+	if req.CommitMetadataHash {
+		if err := a.importImages(processImageRefs(&req.Header, req.Questions), user.Email); err != nil {
+			writeAPIError(w, err)
+			return
+		}
 	}
 	// a draft update re-resolves the census into a fresh unpublished db.Census; the previous
 	// one is reaped only after the update fully succeeds, so a failed edit neither orphans the

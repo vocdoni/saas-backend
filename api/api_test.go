@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -141,6 +142,9 @@ func pingAPI(endpoint string, retries int) error {
 func TestMain(m *testing.M) {
 	log.Init("debug", "stdout", nil)
 	internal.UseFastHashingForTests()
+	// external images are served to the suite by loopback httptest servers, which the production
+	// policy refuses; private and link-local addresses stay refused.
+	mediaIPAllowed = func(addr netip.Addr) bool { return addr.Unmap().IsLoopback() || isPublicIP(addr) }
 	// This context is the lifetime of the whole package test run: it is handed to
 	// the API server (api.New) and therefore becomes the notify queue's context,
 	// on which the delivery workers live. It must outlast m.Run() — a fixed

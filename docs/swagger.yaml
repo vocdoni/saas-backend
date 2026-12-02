@@ -2961,6 +2961,7 @@ info:
     | 40183 | 402 Payment Required | managed organization spend cap reached | `ErrManagedOrgSpendCapReached` |
     | 40184 | 402 Payment Required | top up the integrator wallet to create more managed organizations | `ErrManagedOrgTopUpRequired` |
     | 40185 | 404 Not Found | wallet movement not found or has no invoice | `ErrWalletInvoiceNotFound` |
+    | 40186 | 422 Unprocessable Entity | process image could not be imported | `ErrMediaUnavailable` |
     | 40199 | 403 Forbidden | requests must go through the public endpoint | `ErrOriginNotAllowed` |
     | 40801 | 401 Unauthorized | voter weight cannot be zero | `ErrZeroWeightVoter` |
     | 40802 | 401 Unauthorized | invalid authentication data | `ErrCSPAuthFailed` |
@@ -5575,6 +5576,15 @@ paths:
         yes/no field, so a unique-values ballot admits no vote and the election would tally
         every vote to zero. A `ballotProtocol` whose `uniqueValues` cannot be satisfied
         (fewer legal values than fields) is rejected for the same reason.
+
+        With `commitMetadataHash`, images (the `header` and each question's
+        `metadata.choices[].image` whose `value` names one of its choices, a URL or a
+        `{default, thumbnail}` object) are imported: one not served by this backend's storage
+        is fetched (http/https, public addresses only, at most 10s and 10 MiB each, at most
+        64 distinct URLs and 64 MiB per request), stored, and the saved process points at the
+        local copy. 422 (40186) when one cannot be imported; the message names the field, the
+        URL and the reason (not reachable, not allowed, not an image, too large), and nothing
+        is saved. `streamUri` is kept as sent.
       parameters:
       - description: Voting process
         in: body
@@ -5604,6 +5614,10 @@ paths:
             $ref: '#/definitions/errors.Error'
         "409":
           description: The organization is being deleted (40901)
+          schema:
+            $ref: '#/definitions/errors.Error'
+        "422":
+          description: Image could not be imported (40186)
           schema:
             $ref: '#/definitions/errors.Error'
         "503":
@@ -5730,6 +5744,15 @@ paths:
         and listed in `missingData`, and those the census cannot tell apart are a 400 (40037)
         whose `data.duplicates` lists them. While the service has anonymous voting temporarily off,
         a census with `anonymous: true` is a 400 (40037) "anonymous voting is temporarily unavailable".
+
+        With `commitMetadataHash`, images (the `header` and each question's
+        `metadata.choices[].image` whose `value` names one of its choices, a URL or a
+        `{default, thumbnail}` object) are imported: one not served by this backend's storage
+        is fetched (http/https, public addresses only, at most 10s and 10 MiB each, at most
+        64 distinct URLs and 64 MiB per request), stored, and the saved process points at the
+        local copy. 422 (40186) when one cannot be imported; the message names the field, the
+        URL and the reason (not reachable, not allowed, not an image, too large), and nothing
+        is saved. `streamUri` is kept as sent.
       parameters:
       - description: Process ID
         in: path
@@ -5764,6 +5787,10 @@ paths:
             $ref: '#/definitions/errors.Error'
         "409":
           description: Conflict
+          schema:
+            $ref: '#/definitions/errors.Error'
+        "422":
+          description: Image could not be imported (40186)
           schema:
             $ref: '#/definitions/errors.Error'
       security:
@@ -6809,6 +6836,12 @@ paths:
         422 (40176) means the census is above 50 000 voters: quote-only, no self-service price.
         400 (40025) means the census uses certificate authentication (certAuth) while the service
         has it disabled.
+        With commitMetadataHash, every document also commits, in meta.mediaHashes, the SHA-256
+        of its images by content (the parent's header; each question's choice images, from
+        metadata.choices[].image), read from this backend's storage (images are imported when
+        the process is saved, so publishing fetches nothing); the video stream is never
+        hashed, only its URL is committed. 422 (40186) means an image is not a readable
+        stored object; the message names its URL.
       parameters:
       - description: Process ID
         in: path
@@ -6857,7 +6890,8 @@ paths:
           schema:
             $ref: '#/definitions/errors.Error'
         "422":
-          description: Census size requires a custom quote
+          description: Image not stored (40186), or census size requires a custom
+            quote
           schema:
             $ref: '#/definitions/errors.Error'
         "503":

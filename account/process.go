@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -98,20 +99,21 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 	return data, nil
 }
 
-// electionMeta builds the document's meta block (params.Meta plus meta.process, the process title
-// and description voting clients show as the heading), or nil when empty. Being in the document,
-// they are covered by the on-chain metadata hash; map keys marshal sorted, so the bytes are stable.
+// electionMeta builds the document's meta block (params.Meta, meta.process with the heading text
+// voting clients show, meta.mediaHashes), or nil when empty. Maps marshal with sorted keys, so the
+// same params always produce the same bytes and hash.
 func electionMeta(params *db.ElectionParams) map[string]any {
-	meta := make(map[string]any, len(params.Meta)+1)
-	for k, v := range params.Meta {
-		meta[k] = v
-	}
+	meta := make(map[string]any, len(params.Meta)+2)
+	maps.Copy(meta, params.Meta)
 	if len(params.ProcessTitle) > 0 {
 		process := map[string]any{"title": api.LanguageString(params.ProcessTitle)}
 		if len(params.ProcessDescription) > 0 {
 			process["description"] = api.LanguageString(params.ProcessDescription)
 		}
 		meta["process"] = process
+	}
+	if len(params.MediaHashes) > 0 {
+		meta["mediaHashes"] = params.MediaHashes
 	}
 	if len(meta) == 0 {
 		return nil

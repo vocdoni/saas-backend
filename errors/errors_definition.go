@@ -145,6 +145,10 @@ var (
 	// ErrCheckoutSessionNotFound is the only answer for a checkout session the caller may not
 	// read, whatever the reason (missing, not theirs), so session existence is never revealed.
 	ErrCheckoutSessionNotFound = Error{Code: 40179, HTTPstatus: http.StatusNotFound, Err: fmt.Errorf("checkout session not found"), LogLevel: "info"}
+	// ErrMediaUnavailable: an image of the process could not be imported into the object storage when
+	// saving it (unreachable, not an image, too large), or is not a stored object when publishing.
+	// The message names the field (when saving) and the URL.
+	ErrMediaUnavailable = Error{Code: 40186, HTTPstatus: http.StatusUnprocessableEntity, Err: fmt.Errorf("process image could not be imported"), LogLevel: "info"}
 
 	// CSP errors (408)
 	ErrZeroWeightVoter = Error{Code: 40801, HTTPstatus: http.StatusUnauthorized, Err: fmt.Errorf("voter weight cannot be zero")}
