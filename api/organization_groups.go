@@ -377,45 +377,60 @@ func (a *API) updateOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
-	emptied, err := a.db.UpdateOrganizationMemberGroup(
-		groupID,
-		org.Address,
-		toUpdate.Title,
-		toUpdate.Description,
-		toUpdate.AddMembers,
-		toUpdate.RemoveMembers,
-	)
+	resp, err := a.addGroupMembers(org, group, groupUpdate{
+		title: toUpdate.Title, description: toUpdate.Description,
+		add: toUpdate.AddMembers, remove: toUpdate.RemoveMembers, propagate: addedMembers,
+	})
 	if err != nil {
-		switch err {
-		case db.ErrNotFound, db.ErrInvalidData:
-			errors.ErrInvalidData.Withf("group not found").Write(w)
-		case db.ErrAutoGroupMembersCannotBeModified:
-			errors.ErrAutoGroupMembersCannotBeModified.Write(w)
-		default:
-			errors.ErrGenericInternalServerError.Withf("could not update organization member group: %v", err).Write(w)
-		}
+		writeAPIError(w, err)
 		return
-	}
-	resp := apicommon.UpdateOrganizationMemberGroupResponse{}
-	jobID, resizeErrs := a.resizeEmptiedQuestions(org.Address, emptied)
-	if jobID != "" {
-		resp.CensusJobIDs = append(resp.CensusJobIDs, jobID)
-	}
-	resp.Errors = append(resp.Errors, resizeErrs...)
-	// members joining the group join its censuses too, drafts included: the census tracks the
-	// memberbase regardless, and it is only the on-chain resize that needs a published question.
-	// Only the genuinely-new members are propagated — see addedMembers above.
-	if len(addedMembers) > 0 {
-		propagated := a.propagateMembersToCensuses(org.Address, group.CensusIDs, addedMembers)
-		resp.CensusJobIDs = append(resp.CensusJobIDs, propagated.JobIDs...)
-		resp.Errors = append(resp.Errors, propagated.Errors...)
 	}
 	// the endpoint answered a bare OK before; it still does when there is nothing to report
 	if len(resp.CensusJobIDs) == 0 && len(resp.Errors) == 0 {
 		apicommon.HTTPWriteOK(w)
 		return
 	}
-	apicommon.HTTPWriteJSON(w, &resp)
+	apicommon.HTTPWriteJSON(w, resp)
+}
+
+// groupUpdate is a group write: its info, the members it adds and removes, and propagate, the
+// added members that join its censuses (net of the group's members, see the update handler).
+type groupUpdate struct {
+	title, description string
+	add, remove        []string
+	propagate          []string
+}
+
+// addGroupMembers applies u to group, resizes the questions its removals opened to the whole census
+// and propagates u.propagate to its censuses, drafts included. The caller holds censusGrowthLocks;
+// errors are errors.Error values.
+func (a *API) addGroupMembers(
+	org *db.Organization, group *db.OrganizationMemberGroup, u groupUpdate,
+) (*apicommon.UpdateOrganizationMemberGroupResponse, error) {
+	groupID := group.ID.Hex()
+	emptied, err := a.db.UpdateOrganizationMemberGroup(groupID, org.Address, u.title, u.description, u.add, u.remove)
+	if err != nil {
+		switch err {
+		case db.ErrNotFound, db.ErrInvalidData:
+			return nil, errors.ErrInvalidData.Withf("group not found")
+		case db.ErrAutoGroupMembersCannotBeModified:
+			return nil, errors.ErrAutoGroupMembersCannotBeModified
+		default:
+			return nil, errors.ErrGenericInternalServerError.Withf("could not update organization member group: %v", err)
+		}
+	}
+	resp := &apicommon.UpdateOrganizationMemberGroupResponse{}
+	jobID, resizeErrs := a.resizeEmptiedQuestions(org.Address, emptied)
+	if jobID != "" {
+		resp.CensusJobIDs = append(resp.CensusJobIDs, jobID)
+	}
+	resp.Errors = append(resp.Errors, resizeErrs...)
+	if len(u.propagate) > 0 {
+		propagated := a.propagateMembersToCensuses(org.Address, group.CensusIDs, u.propagate)
+		resp.CensusJobIDs = append(resp.CensusJobIDs, propagated.JobIDs...)
+		resp.Errors = append(resp.Errors, propagated.Errors...)
+	}
+	return resp, nil
 }
 
 // deleteOrganizationMemberGroupHandler godoc

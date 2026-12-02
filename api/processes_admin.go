@@ -644,17 +644,52 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Added: 0})
 		return
 	}
-	takesVotes := vp.TakesVotes(time.Now())
-	grown, err := a.addProcessCensusMembers(r.Context(), vp, req.MemberIDs)
+	// The growth check and the write are one step per organization (censusGrowthLocks), the census read
+	// inside it, so parallel requests cannot each pass against the same size; propagation takes it too.
+	growthLock, err := a.censusGrowthLocks.lockOrBusy(r.Context(), vp.OrgAddress)
 	if err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	defer growthLock.Unlock()
+	// pay-per-process: the price is a function of the census size, so the census may grow
+	// only as far as the price already paid reaches. Past that the 402 carries what the
+	// growth costs, which POST /processes/{processId}/census/checkout sells — by card, or
+	// from the integrator wallet for a managed organization. A process that no longer takes votes
+	// is not priced.
+	if err := a.censusGrowthRefusal(vp, req.MemberIDs); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	resp, err := a.growProcessCensus(vp, questions, req.MemberIDs, growthLock)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	if resp.JobID == "" {
+		// no whole-census election to resize (subset-only questions): nothing async is pending, so 200.
+		apicommon.HTTPWriteJSON(w, resp)
+		return
+	}
+	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
+}
+
+// growProcessCensus adds memberIDs to vp's census, releases growthLock (held by the caller) and enqueues
+// the on-chain resize, which runs as a background orgtx ledger job. Errors: errors.Error or 500.
+func (a *API) growProcessCensus(
+	vp *db.VotingProcess, questions []db.VotingProcessQuestion, memberIDs []string, growthLock *orgTxLock,
+) (*apicommon.UpdateProcessCensusResponse, error) {
+	grown, err := a.addProcessCensusMembers(vp, memberIDs)
+	growthLock.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	census := grown.census
 
 	// only whole-census questions grow when participants are added; one that names an eligibility
 	// subset is unaffected by who else joined the census. A terminal question has no room to take
 	// them, as in census propagation, and neither has a process past its end date.
+	takesVotes := vp.TakesVotes(time.Now())
 	targets := make([]censusSizeTarget, 0, len(questions))
 	for i := range questions {
 		if takesVotes && isOpenStatus(questions[i].Status) && len(questions[i].EligibleMemberIDs) == 0 {
@@ -665,16 +700,9 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 	}
 	jobID, err := a.enqueueSetProcessCensus(vp.OrgAddress, targets)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	resp := &apicommon.UpdateProcessCensusResponse{JobID: jobID, Added: uint32(grown.added), Errors: grown.memberErrs}
-	if jobID == "" {
-		// no whole-census election to resize (subset-only questions): nothing async is pending, so 200.
-		apicommon.HTTPWriteJSON(w, resp)
-		return
-	}
-	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
+	return &apicommon.UpdateProcessCensusResponse{JobID: jobID, Added: uint32(grown.added), Errors: grown.memberErrs}, nil
 }
 
 // processCensusGrowth is what addProcessCensusMembers did to a process census.
@@ -685,34 +713,13 @@ type processCensusGrowth struct {
 }
 
 // addProcessCensusMembers adds memberIDs to the census of the published process vp and stores
-// its recounted size. Its errors are errors.Error values (write them with writeAPIError),
-// or plain errors meaning 500.
-//
-// The growth check and the write it allows are one step per organization (censusGrowthLocks),
-// and the census is read inside it: two parallel requests would otherwise each pass against
-// the same size and together grow past the price paid. Memberbase propagation takes the same
-// lock. It is released before the caller enqueues the on-chain resize, which waits on orgTxLocks.
-func (a *API) addProcessCensusMembers(
-	ctx context.Context, vp *db.VotingProcess, memberIDs []string,
-) (*processCensusGrowth, error) {
-	growthLock, err := a.censusGrowthLocks.lockOrBusy(ctx, vp.OrgAddress)
-	if err != nil {
-		return nil, err
-	}
-	defer growthLock.Unlock()
+// its recounted size. The caller holds censusGrowthLocks and passed the growth check. Its errors
+// are errors.Error values, or plain errors meaning 500.
+func (a *API) addProcessCensusMembers(vp *db.VotingProcess, memberIDs []string) (*processCensusGrowth, error) {
 	census, err := a.db.Census(vp.CensusID.Hex())
 	if err != nil {
 		return nil, err
 	}
-	// pay-per-process: the price is a function of the census size, so the census may grow
-	// only as far as the price already paid reaches. Past that the 402 carries what the
-	// growth costs, which POST /processes/{processId}/census/checkout sells — by card, or
-	// from the integrator wallet for a managed organization. A process that no longer takes votes
-	// is not priced.
-	if err := a.censusGrowthRefusal(vp, memberIDs); err != nil {
-		return nil, err
-	}
-
 	added, memberErrs, err := a.db.AddCensusParticipantsByMemberIDs(census.ID.Hex(), memberIDs)
 	switch {
 	case err == nil:
