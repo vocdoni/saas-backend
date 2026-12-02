@@ -615,7 +615,7 @@ func (a *API) createChargedMember(w http.ResponseWriter, r *http.Request, c char
 			return
 		}
 	}
-	member, err := db.PrepareNewOrgMember(r.Context(), c.org, c.update, passwordSalt)
+	member, err := db.PrepareNewOrgMember(r.Context(), db.NewOrgMember{Org: c.org, Update: c.update, Salt: passwordSalt})
 	switch {
 	case errors.Is(err, internal.ErrHashingBusy):
 		writeHashingBusy(w, err)

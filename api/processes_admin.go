@@ -682,7 +682,7 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 	} else {
-		paid, err := a.chargeProcessCensusAdd(r, vp, &req, growthLock)
+		paid, err := a.chargeProcessCensusAdd(r, chargedCensusAdd{vp: vp, req: &req, growthLock: growthLock})
 		if err != nil {
 			writeAPIError(w, err)
 			return
@@ -695,7 +695,7 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		}
 		charged = paid.ChargedCents
 	}
-	resp, err := a.growProcessCensus(vp, questions, req.MemberIDs, growthLock)
+	resp, err := a.growProcessCensus(censusAdd{vp: vp, questions: questions, memberIDs: req.MemberIDs, growthLock: growthLock})
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -709,12 +709,19 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
 }
 
-// chargeProcessCensusAdd pays the census growth of adding req's members to the census of the
-// published process vp (payGrowth), under censusGrowthLocks, once every id is checked to be a
-// member. A wallet that falls short opens a checkout (Payment set).
-func (a *API) chargeProcessCensusAdd(
-	r *http.Request, vp *db.VotingProcess, req *apicommon.AddCensusParticipantsRequest, growthLock *orgTxLock,
-) (*apicommon.GrowthChargeResponse, error) {
+// chargedCensusAdd is a census addition to the published process vp sent with charge, under the
+// caller's censusGrowthLocks hold growthLock.
+type chargedCensusAdd struct {
+	vp         *db.VotingProcess
+	req        *apicommon.AddCensusParticipantsRequest
+	growthLock *orgTxLock
+}
+
+// chargeProcessCensusAdd pays the census growth of adding c.req's members to the census of c.vp
+// (payGrowth), once every id is checked to be a member. A wallet that falls short opens a checkout
+// (Payment set).
+func (a *API) chargeProcessCensusAdd(r *http.Request, c chargedCensusAdd) (*apicommon.GrowthChargeResponse, error) {
+	vp, req := c.vp, c.req
 	if len(req.MemberIDs) > db.MaxGrowthOpMemberIDs {
 		return nil, errors.ErrInvalidData.Withf("a charged census update adds at most %d members", db.MaxGrowthOpMemberIDs)
 	}
@@ -744,18 +751,26 @@ func (a *API) chargeProcessCensusAdd(
 		return nil, fmt.Errorf("failed to read the organization: %w", err)
 	}
 	return a.openGrowthCheckout(growthCheckout{
-		user: user, org: org, charge: req.Charge, bill: bill, growthLock: growthLock,
+		user: user, org: org, charge: req.Charge, bill: bill, growthLock: c.growthLock,
 		op: &db.CensusGrowthOp{Kind: db.GrowthOpProcessCensusAdd, ProcessID: vp.ID, MemberIDs: req.MemberIDs},
 	})
 }
 
-// growProcessCensus adds memberIDs to vp's census, releases growthLock (held by the caller) and enqueues
-// the on-chain resize, which runs as a background orgtx ledger job. Errors: errors.Error or 500.
-func (a *API) growProcessCensus(
-	vp *db.VotingProcess, questions []db.VotingProcessQuestion, memberIDs []string, growthLock *orgTxLock,
-) (*apicommon.UpdateProcessCensusResponse, error) {
-	grown, err := a.addProcessCensusMembers(vp, memberIDs)
-	growthLock.Unlock()
+// censusAdd adds memberIDs to the census of the published process vp, with its questions, under
+// the caller's censusGrowthLocks hold growthLock.
+type censusAdd struct {
+	vp         *db.VotingProcess
+	questions  []db.VotingProcessQuestion
+	memberIDs  []string
+	growthLock *orgTxLock
+}
+
+// growProcessCensus adds c's members, releases c.growthLock and enqueues the on-chain resize, which
+// runs as a background orgtx ledger job. Errors: errors.Error or 500.
+func (a *API) growProcessCensus(c censusAdd) (*apicommon.UpdateProcessCensusResponse, error) {
+	vp, questions := c.vp, c.questions
+	grown, err := a.addProcessCensusMembers(vp, c.memberIDs)
+	c.growthLock.Unlock()
 	if err != nil {
 		return nil, err
 	}

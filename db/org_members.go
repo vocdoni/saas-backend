@@ -570,10 +570,18 @@ func (ms *MongoStorage) UpsertOrgMemberAndCensusParticipants(reqCtx context.Cont
 	return preparedMember.ID, created, nil
 }
 
-// PrepareNewOrgMember prepares update as a new member of org for InsertPreparedOrgMember: it assigns a
-// missing ID and hashes the phone, and the password with that ID for ctx (requestHasher), keeping no
+// NewOrgMember is a member to prepare with PrepareNewOrgMember: Update for Org, hashed with Salt.
+type NewOrgMember struct {
+	Org    *Organization
+	Update *OrgMemberUpdate
+	Salt   string
+}
+
+// PrepareNewOrgMember prepares m.Update as a new member of m.Org for InsertPreparedOrgMember: it assigns
+// a missing ID and hashes the phone, and the password with that ID for ctx (requestHasher), keeping no
 // plaintext. Validation fails with ErrInvalidData, no hashing slot in time with internal.ErrHashingBusy.
-func PrepareNewOrgMember(ctx context.Context, org *Organization, update *OrgMemberUpdate, salt string) (*OrgMember, error) {
+func PrepareNewOrgMember(ctx context.Context, m NewOrgMember) (*OrgMember, error) {
+	org, update, salt := m.Org, m.Update, m.Salt
 	if org == nil || org.Address.Cmp(common.Address{}) == 0 || update == nil {
 		return nil, ErrInvalidData
 	}

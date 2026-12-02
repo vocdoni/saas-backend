@@ -297,7 +297,7 @@ func (a *API) processCensusAddWrite(
 		return growthOpWrite{}, err
 	}
 	return growthOpWrite{scope: growthScope{vp: vp, memberIDs: op.MemberIDs}, run: func() (*db.GrowthOpResult, error) {
-		resp, err := a.growProcessCensus(vp, questions, op.MemberIDs, growthLock)
+		resp, err := a.growProcessCensus(censusAdd{vp: vp, questions: questions, memberIDs: op.MemberIDs, growthLock: growthLock})
 		if err != nil {
 			return nil, err
 		}

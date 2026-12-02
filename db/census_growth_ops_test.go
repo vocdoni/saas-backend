@@ -186,9 +186,9 @@ func TestPreparedOrgMember(t *testing.T) {
 
 	org := &Organization{Address: testOrgAddress}
 	phone, password, name := testPlaintextPhone, "clienthash-of-the-password", "Ada"
-	member, err := PrepareNewOrgMember(context.Background(), org, &OrgMemberUpdate{
+	member, err := PrepareNewOrgMember(context.Background(), NewOrgMember{Org: org, Update: &OrgMemberUpdate{
 		Name: &name, Phone: &phone, Password: &password,
-	}, testSalt)
+	}, Salt: testSalt})
 	c.Assert(err, qt.IsNil)
 	c.Assert(member.ID.IsZero(), qt.IsFalse)
 	c.Assert(member.OrgAddress, qt.Equals, testOrgAddress)
@@ -208,7 +208,8 @@ func TestPreparedOrgMember(t *testing.T) {
 
 	// invalid data is refused before anything is stored
 	bad := "not-a-date"
-	_, err = PrepareNewOrgMember(context.Background(), org, &OrgMemberUpdate{BirthDate: &bad}, testSalt)
+	_, err = PrepareNewOrgMember(context.Background(),
+		NewOrgMember{Org: org, Update: &OrgMemberUpdate{BirthDate: &bad}, Salt: testSalt})
 	c.Assert(err, qt.ErrorIs, ErrInvalidData)
 
 	created, err := testDB.InsertPreparedOrgMember(org, member)
