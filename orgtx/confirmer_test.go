@@ -599,9 +599,9 @@ func TestRejectedKeepsNodeReason(t *testing.T) {
 	c.Assert(testDB.CreateTxJobWithResult("j", db.JobTypeSetProcessStatus, testOrg, &db.JobResult{Questions: entries}), qt.IsNil)
 	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: txs, Sign: signAs("a")})
 	c.Assert(err, qt.IsNil)
-	c.Assert(out[0].Record.DeadDetail, qt.Equals, "refused")
+	c.Assert(out[0].Record.DeadDetail, qt.Equals, refusedErr)
 	ledger.tick()
-	c.Assert(job(c, "j").Result.Questions[0].Error, qt.Equals, "rejected by the chain: refused")
+	c.Assert(job(c, "j").Result.Questions[0].Error, qt.Equals, "rejected by the chain: "+refusedErr)
 }
 
 // TestStallResent: a tx whose send failed in transit is resent unchanged once it stalls, so the
@@ -726,30 +726,6 @@ func TestStallResendNotTaken(t *testing.T) {
 			c.Assert(r.State, qt.Equals, db.OrgTxLive)
 			c.Assert(r.DrainCause, qt.IsTrue)
 		})
-	}
-}
-
-func TestCheckTxRejected(t *testing.T) {
-	for _, tc := range []struct {
-		msg  string
-		want bool
-	}{
-		{"vochain SendTx failed: process not found", true},
-		{"vochain SendTx failed: tx expired 0a0b", true},
-		{"vochain replied with error code: (1) invalid nonce", true},
-		{"vochain SendTx failed: tx already exists in cache", false},
-		{"vochain SendTx failed: mempool is still rechecking after a new committed block", false},
-		{"vochain SendTx failed: broadcast confirmation not received: context deadline exceeded", false},
-		{"vochain SendTx failed: endpoint is closed while node is catching up", false},
-		{"vochain SendTx failed: Tx too large. Max size is 1, but got 2", false},
-		{"vochain overloaded: mempool is full: number of txs 1 (max: 1)", false},
-		{"vochain returned an empty reply", false},
-		{"refused", false},
-		{"", false},
-	} {
-		if got := checkTxRejected(tc.msg); got != tc.want {
-			t.Errorf("checkTxRejected(%q) = %v, want %v", tc.msg, got, tc.want)
-		}
 	}
 }
 

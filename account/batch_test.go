@@ -113,3 +113,27 @@ func TestSubmitSignedTxBatchStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckTxRejected(t *testing.T) {
+	for _, tc := range []struct {
+		msg  string
+		want bool
+	}{
+		{"vochain SendTx failed: process not found", true},
+		{"vochain SendTx failed: tx expired 0a0b", true},
+		{"vochain replied with error code: (1) invalid nonce", true},
+		{"vochain SendTx failed: tx already exists in cache", false},
+		{"vochain SendTx failed: mempool is still rechecking after a new committed block", false},
+		{"vochain SendTx failed: broadcast confirmation not received: context deadline exceeded", false},
+		{"vochain SendTx failed: endpoint is closed while node is catching up", false},
+		{"vochain SendTx failed: Tx too large. Max size is 1, but got 2", false},
+		{"vochain overloaded: mempool is full: number of txs 1 (max: 1)", false},
+		{"vochain returned an empty reply", false},
+		{"refused", false},
+		{"", false},
+	} {
+		if got := CheckTxRejected(tc.msg); got != tc.want {
+			t.Errorf("CheckTxRejected(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}

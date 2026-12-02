@@ -485,3 +485,33 @@ func TestIsDraining(t *testing.T) {
 	c.Assert(IsDraining(errors.ErrOrgTxBusy), qt.IsFalse)
 	c.Assert(IsDraining(errors.ErrOrgTxBusy.WithErr(fmt.Errorf("timeout"))), qt.IsFalse)
 }
+
+// TestSubmitUndecidedItem: an item the node could not judge may still mine, so it stays live and
+// nothing is re-signed onto its nonce; the items after it were never sent.
+func TestSubmitUndecidedItem(t *testing.T) {
+	for _, kind := range []db.OrgTxKind{db.OrgTxStatus, db.OrgTxPublish} {
+		t.Run(string(kind), func(t *testing.T) {
+			c := qt.New(t)
+			ledger, chain := newTestLedger(t)
+			chain.nonce = 4
+			chain.refuse = func(stx []byte) bool { return string(stx) == string(signed("a", 1, 5)) }
+			chain.refuseErr = "vochain SendTx failed: broadcast confirmation not received: context deadline exceeded"
+			txs := statusTxs("j", 3)
+			for i := range txs {
+				txs[i].Kind = kind
+			}
+			out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: txs, Sign: signAs("a")})
+			c.Assert(err, qt.IsNil)
+			c.Assert(nonces(out), qt.DeepEquals, []uint32{4, 5, 6})
+			c.Assert(out[1].Record.State, qt.Equals, db.OrgTxLive)
+			c.Assert(out[2].Record.State, qt.Equals, db.OrgTxDead)
+			c.Assert(out[2].Record.DeadReason, qt.Equals, db.OrgTxNotSent)
+			c.Assert(chain.sentTxs(), qt.DeepEquals, [][]byte{signed("a", 0, 4)})
+			live, err := testDB.LiveOrgTxs()
+			c.Assert(err, qt.IsNil)
+			c.Assert(live, qt.HasLen, 2)
+			c.Assert(live[1].Nonce, qt.Equals, uint32(5))
+			c.Assert(live[1].SignedTx, qt.DeepEquals, signed("a", 1, 5))
+		})
+	}
+}

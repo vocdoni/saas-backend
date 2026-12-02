@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -282,7 +281,7 @@ func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction 
 			log.Warnw("could not record a resent org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", err)
 		}
 		return stallWait
-	case !checkTxRejected(results[0].Err):
+	case !account.CheckTxRejected(results[0].Err):
 		log.Warnw("node could not take a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce,
 			"error", results[0].Err)
 		return stallWait
@@ -295,33 +294,6 @@ func (l *Ledger) resendStalled(rec *db.OrgTx, chainNonce, h uint32) stallAction 
 	log.Warnw("node refused a stalled org tx", "org", rec.OrgAddress.Hex(), "nonce", rec.Nonce, "error", refused)
 	rec.DeadDetail = refused
 	return stallRefused
-}
-
-// sendTxFailedPrefix and errorCodePrefix start the batch item errors that carry a CheckTx refusal
-// (dvote api ErrVochainSendTxFailed, and ErrVochainReturnedErrorCode on vocone).
-const (
-	sendTxFailedPrefix = "vochain SendTx failed: "
-	errorCodePrefix    = "vochain replied with error code: "
-)
-
-// notCheckTx are the cometbft mempool and broadcast errors dvote also reports as SendTx failures:
-// the node never judged the tx, so a copy it holds may still mine.
-var notCheckTx = []string{
-	"mempool is full", "mempool is still rechecking", "already exists in cache", "already in mempool",
-	"already received from the same sender", "Tx too large", "tx pre check", "appConn mempool",
-	"broadcast confirmation not received", "broadcast error on transaction validation",
-	"endpoint is closed while node is catching up", "no result returned from broadcast tx",
-	"context deadline exceeded", "context canceled",
-}
-
-// checkTxRejected reports whether a batch item error is the node's CheckTx refusing the tx itself;
-// any other error (a full mempool, an overloaded or unreachable node) leaves it undecided.
-func checkTxRejected(msg string) bool {
-	if strings.HasPrefix(msg, errorCodePrefix) {
-		return true
-	}
-	rest, ok := strings.CutPrefix(msg, sendTxFailedPrefix)
-	return ok && !slices.ContainsFunc(notCheckTx, func(s string) bool { return strings.Contains(rest, s) })
 }
 
 // resolve applies the resolution rules to a live record and returns its new state (live when the

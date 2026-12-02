@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,4 +115,31 @@ func (a *Account) WaitTxMined(hash internal.HexBytes) error {
 		return fmt.Errorf("could not wait for tx to be mined: %w", err)
 	}
 	return nil
+}
+
+// sendTxFailedPrefix and errorCodePrefix start the batch item errors that carry a CheckTx refusal
+// (dvote api ErrVochainSendTxFailed, and ErrVochainReturnedErrorCode on vocone).
+const (
+	sendTxFailedPrefix = "vochain SendTx failed: "
+	errorCodePrefix    = "vochain replied with error code: "
+)
+
+// notCheckTx are the cometbft mempool and broadcast errors dvote also reports as SendTx failures:
+// the node never judged the tx, so a copy it holds may still mine.
+var notCheckTx = []string{
+	"mempool is full", "mempool is still rechecking", "already exists in cache", "already in mempool",
+	"already received from the same sender", "Tx too large", "tx pre check", "appConn mempool",
+	"broadcast confirmation not received", "broadcast error on transaction validation",
+	"endpoint is closed while node is catching up", "no result returned from broadcast tx",
+	"context deadline exceeded", "context canceled",
+}
+
+// CheckTxRejected reports whether a batch item error is the node's CheckTx refusing the tx itself;
+// any other error (a full mempool, an overloaded or unreachable node) leaves it undecided.
+func CheckTxRejected(msg string) bool {
+	if strings.HasPrefix(msg, errorCodePrefix) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(msg, sendTxFailedPrefix)
+	return ok && !slices.ContainsFunc(notCheckTx, func(s string) bool { return strings.Contains(rest, s) })
 }

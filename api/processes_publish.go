@@ -1205,7 +1205,7 @@ func (pw *publishWorker) recordBatchOutcome(pending []*db.VotingProcessQuestion,
 			if len(o.Result.UpstreamID) > 0 {
 				err = pw.a.db.SetQuestionPublishTxUpstreamID(q.ID, hash, o.Result.UpstreamID)
 			}
-		case o.Result.Status == account.BatchFailed && !o.Result.InCache:
+		case o.Result.Status == account.BatchFailed && !o.Result.InCache && account.CheckTxRejected(o.Result.Err):
 			// a refused resend's height must not push back the expiry of the versions that may still mine
 			err = pw.a.db.RemoveQuestionPublishTx(q.ID, hash)
 		case o.Record.State == db.OrgTxLive:

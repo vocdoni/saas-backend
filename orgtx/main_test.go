@@ -44,6 +44,9 @@ func TestMain(m *testing.M) {
 	}
 }
 
+// refusedErr is a CheckTx refusal, as the node reports it.
+const refusedErr = "vochain SendTx failed: refused"
+
 // fakeChain is a node that takes every tx unless refuse says otherwise and mines what the test says.
 type fakeChain struct {
 	mu        sync.Mutex
@@ -53,7 +56,7 @@ type fakeChain struct {
 	lookupErr error
 	batchErr  error
 	refuse    func(stx []byte) bool
-	// refuseErr is the error of a refused tx, "refused" when empty
+	// refuseErr is the error of a refused tx, a CheckTx refusal (refusedErr) when empty
 	refuseErr string
 	sent      [][]byte
 	batches   int
@@ -103,7 +106,7 @@ func (f *fakeChain) SubmitSignedTxBatch(stxs [][]byte) ([]account.BatchItemResul
 		case failed:
 			out[i].Status = account.BatchPending
 		case f.refuse != nil && f.refuse(stx):
-			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: cmp.Or(f.refuseErr, "refused"), InCache: f.inCache}
+			out[i] = account.BatchItemResult{Status: account.BatchFailed, Err: cmp.Or(f.refuseErr, refusedErr), InCache: f.inCache}
 			failed = true
 		default:
 			h := sha256.Sum256(stx)

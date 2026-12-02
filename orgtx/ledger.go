@@ -283,6 +283,13 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx) []Outcome {
 			if results[j].InCache {
 				break // the node holds these very bytes: they may mine
 			}
+			if !account.CheckTxRejected(results[j].Err) {
+				// undecided, so it may mine: it stays live for the stall resend, and nothing moves onto its nonce
+				log.Warnw("node could not take an org tx", "org", b.Org.Hex(), "nonce", out[i].Record.Nonce, "error", results[j].Err)
+				l.rejectOutcomes(out[i+1:], db.OrgTxNotSent, "")
+				next = len(recs)
+				break
+			}
 			log.Warnw("node refused an org tx", "org", b.Org.Hex(), "nonce", out[i].Record.Nonce, "error", results[j].Err)
 			l.rejectOutcomes(out[i:i+1], db.OrgTxRejected, results[j].Err)
 			if out[i].Record.Kind == db.OrgTxPublish || !l.resign(b, out[i+1:]) {
