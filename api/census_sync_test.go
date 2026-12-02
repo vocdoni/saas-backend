@@ -16,6 +16,7 @@ import (
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
+	"github.com/vocdoni/saas-backend/orgtx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/proto/build/go/models"
@@ -1413,6 +1414,6 @@ func TestResizeEndedBeforePreparingFails(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(job.Status, qt.Equals, db.JobStatusFailed)
 	c.Assert(job.Result.Questions, qt.DeepEquals, []db.QuestionJobResult{
-		{QuestionID: question.ID.Hex(), Status: db.JobStatusFailed, Error: "could not send the transaction"},
+		{QuestionID: question.ID.Hex(), Status: db.JobStatusFailed, Error: orgtx.NotSentError},
 	})
 }

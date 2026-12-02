@@ -98,7 +98,8 @@ it never waits for mining. Callers build and fund their txs before it; `Sign` on
   change is refused the same way when a later end of one of its questions already mined
   (`db.HasLaterMinedEndDate`, in the batch's `BeforeSend`): the chain would let it shorten the election.
 - The confirmer (`Ledger.Run`, every `account.TxPollInterval`) settles records `mined` or `dead`
-  (`rejected`, `superseded` after two passes, `expired` past `MempoolTTL` + margin) with conditional
+  (`rejected`, `superseded` after two passes, `expired` past `MempoolTTL` + margin; `Submit` itself
+  kills those it never sent as `notSent`, which never drains) with conditional
   updates, runs each settle handler once (`HandledAt`), and finishes the job (`FinishJob`, conditional
   on `pending`). A stall at the next nonce is first resent unchanged from the record's stored bytes,
   stored only right before its send (`resendStalled`, 3 times at most; it dies only when CheckTx

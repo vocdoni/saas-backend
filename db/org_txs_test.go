@@ -40,7 +40,7 @@ func TestOrgTxNonces(t *testing.T) {
 	c.Assert(floor, qt.Equals, uint32(7))
 
 	// a dead nonce can be recorded again, and moving a record onto a held nonce is refused
-	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{b.ID}, ""), qt.IsNil)
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{b.ID}, OrgTxRejected, ""), qt.IsNil)
 	c.Assert(testDB.InsertOrgTxs([]OrgTx{newOrgTx(org, 6)}), qt.IsNil)
 	a.Nonce, a.Hashes = 6, []internal.HexBytes{{9}}
 	_, err = testDB.ResignOrgTx(&a)
@@ -273,7 +273,7 @@ func TestAdoptPublishOrgTx(t *testing.T) {
 	c.Assert(ok, qt.IsFalse)
 
 	// a dead one does not block it: its question's txs are adopted again, at the freed nonce
-	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}, ""), qt.IsNil)
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}, OrgTxRejected, ""), qt.IsNil)
 	ok, err = testDB.AdoptPublishOrgTx(again)
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsTrue)

@@ -18,9 +18,6 @@ import (
 // prepareTxFailed is the entry error of a target whose tx could not be built or funded.
 const prepareTxFailed = "could not prepare the transaction"
 
-// sendTxFailed is the entry error of a target whose tx the ledger could not send.
-const sendTxFailed = "could not send the transaction"
-
 // ledgerJob is a request's job whose txs go out through the org tx ledger.
 type ledgerJob struct {
 	jobID   string
@@ -56,7 +53,7 @@ func (a *API) submitLedgerJob(w http.ResponseWriter, r *http.Request, j ledgerJo
 		sent = false
 		for _, tx := range j.batch.Txs {
 			id := tx.QuestionID.Hex()
-			entry := db.QuestionJobResult{QuestionID: id, Status: db.JobStatusFailed, Error: sendTxFailed}
+			entry := db.QuestionJobResult{QuestionID: id, Status: db.JobStatusFailed, Error: orgtx.NotSentError}
 			if e := a.db.SetJobQuestionEntry(j.jobID, entry); e != nil {
 				log.Warnw("could not fail a job entry", "jobId", j.jobID, "question", id, "error", e)
 			}

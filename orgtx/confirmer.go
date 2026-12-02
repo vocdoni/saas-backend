@@ -45,8 +45,13 @@ type stallResend struct {
 	height uint32
 }
 
+// NotSentError is the job entry error of a target whose tx was never sent: sending the request again
+// may succeed.
+const NotSentError = "transaction not sent, retry"
+
 // deadReasonMessages are the job entry errors of dead records, by reason.
 var deadReasonMessages = map[db.OrgTxDeadReason]string{
+	db.OrgTxNotSent:    NotSentError,
 	db.OrgTxRejected:   "rejected by the chain",
 	db.OrgTxSuperseded: "not mined: another transaction took its nonce",
 	db.OrgTxExpired:    "not mined in time",

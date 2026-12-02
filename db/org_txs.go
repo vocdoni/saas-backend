@@ -43,8 +43,10 @@ const (
 type OrgTxDeadReason string
 
 const (
-	// OrgTxRejected is a tx the node refused, or one never sent.
+	// OrgTxRejected is a tx the node refused.
 	OrgTxRejected OrgTxDeadReason = "rejected"
+	// OrgTxNotSent is a tx never sent: its nonce is free, and sending the request again may succeed.
+	OrgTxNotSent OrgTxDeadReason = "notSent"
 	// OrgTxSuperseded is a tx whose nonce another tx consumed.
 	OrgTxSuperseded OrgTxDeadReason = "superseded"
 	// OrgTxExpired is a tx the mempool dropped: not mined long past its submit height.
@@ -351,12 +353,12 @@ func (ms *MongoStorage) SettleOrgTx(rec *OrgTx) (bool, error) {
 	return true, nil
 }
 
-// RejectOrgTxs settles as dead/rejected the records ids that are still live: never sent, or refused
-// by the node for the reason detail (empty when it gave none).
-func (ms *MongoStorage) RejectOrgTxs(ids []bson.ObjectID, detail string) error {
+// RejectOrgTxs settles as dead for reason the records ids that are still live: never sent
+// (OrgTxNotSent), or refused by the node (OrgTxRejected) for the reason detail (empty when it gave none).
+func (ms *MongoStorage) RejectOrgTxs(ids []bson.ObjectID, reason OrgTxDeadReason, detail string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
-	set := bson.M{"state": OrgTxDead, "deadReason": OrgTxRejected, "settledAt": time.Now()}
+	set := bson.M{"state": OrgTxDead, "deadReason": reason, "settledAt": time.Now()}
 	if detail != "" {
 		set["deadDetail"] = detail
 	}

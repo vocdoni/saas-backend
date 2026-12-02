@@ -1218,7 +1218,7 @@ func (a *API) runCensusResize(ctx context.Context, cr censusResize) {
 		}
 		for _, id := range unsent {
 			a.setCensusEntry(cr.jobID, db.QuestionJobResult{
-				QuestionID: id.Hex(), Status: db.JobStatusFailed, Error: "could not send the transaction",
+				QuestionID: id.Hex(), Status: db.JobStatusFailed, Error: orgtx.NotSentError,
 			})
 		}
 	}

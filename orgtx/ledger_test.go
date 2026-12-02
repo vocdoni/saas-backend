@@ -181,6 +181,7 @@ func TestSubmitRefusedItem(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(out[0].Record.State, qt.Equals, db.OrgTxDead)
 	c.Assert(out[1].Record.State, qt.Equals, db.OrgTxDead)
+	c.Assert(out[1].Record.DeadReason, qt.Equals, db.OrgTxNotSent)
 	c.Assert(out[1].Result.Status, qt.Equals, account.BatchPending)
 }
 
@@ -192,8 +193,10 @@ func TestSubmitBatchErrors(t *testing.T) {
 	chain.batchErr = fmt.Errorf("%w: status 400", account.ErrBatchRefused)
 	out, err := ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("j", 2), Sign: signAs("a")})
 	c.Assert(err, qt.IsNil)
-	c.Assert(out[0].Record.State, qt.Equals, db.OrgTxDead)
-	c.Assert(out[1].Record.State, qt.Equals, db.OrgTxDead)
+	for _, o := range out {
+		c.Assert(o.Record.State, qt.Equals, db.OrgTxDead)
+		c.Assert(o.Record.DeadReason, qt.Equals, db.OrgTxRejected)
+	}
 
 	chain.set(func(f *fakeChain) { f.batchErr = fmt.Errorf("connection reset") })
 	out, err = ledger.Submit(context.Background(), Batch{Org: testOrg, Txs: statusTxs("j", 2), Sign: signAs("b")})
@@ -239,15 +242,22 @@ func TestSubmitHoldTimeout(t *testing.T) {
 	c.Assert(chain.sentTxs(), qt.HasLen, 0)
 }
 
-// TestSendHoldTimeout: records stored but out of time before their send are rejected unsent.
+// TestSendHoldTimeout: records stored but out of time before their send die as not sent, and their
+// entries say a retry may work.
 func TestSendHoldTimeout(t *testing.T) {
 	c := qt.New(t)
 	ledger, chain := newTestLedger(t)
 	// the hold must outlast setup (nonce, floor, insert); no seam reaches it, so the margin is wall-clock
 	const hold = time.Second
 	setHoldTimeout(t, hold)
+	txs := statusTxs("j", 2)
+	entries := []db.QuestionJobResult{
+		{QuestionID: txs[0].QuestionID.Hex(), Status: db.JobStatusPending},
+		{QuestionID: txs[1].QuestionID.Hex(), Status: db.JobStatusPending},
+	}
+	c.Assert(testDB.CreateTxJobWithResult("j", db.JobTypeSetProcessStatus, testOrg, &db.JobResult{Questions: entries}), qt.IsNil)
 	out, err := ledger.Submit(context.Background(), Batch{
-		Org: testOrg, Txs: statusTxs("j", 2), Sign: signAs("a"),
+		Org: testOrg, Txs: txs, Sign: signAs("a"),
 		BeforeSend: func([]db.OrgTx) error { time.Sleep(hold + 100*time.Millisecond); return nil },
 	})
 	c.Assert(err, qt.IsNil)
@@ -255,11 +265,20 @@ func TestSendHoldTimeout(t *testing.T) {
 	for _, o := range out {
 		c.Assert(o.Result.Status, qt.Equals, account.BatchPending)
 		c.Assert(o.Record.State, qt.Equals, db.OrgTxDead)
-		c.Assert(o.Record.DeadReason, qt.Equals, db.OrgTxRejected)
+		c.Assert(o.Record.DeadReason, qt.Equals, db.OrgTxNotSent)
 	}
 	live, err := testDB.LiveOrgTxs()
 	c.Assert(err, qt.IsNil)
 	c.Assert(live, qt.HasLen, 0)
+	ledger.tick()
+	draining, err := testDB.OrgTxDraining(testOrg)
+	c.Assert(err, qt.IsNil)
+	c.Assert(draining, qt.IsFalse)
+	j, err := testDB.Job("j")
+	c.Assert(err, qt.IsNil)
+	for _, e := range j.Result.Questions {
+		c.Assert(e.Error, qt.Equals, NotSentError)
+	}
 }
 
 // TestResubmitHoldTimeout: a Resubmit out of time before its sends sends nothing and keeps the
@@ -358,7 +377,7 @@ func TestResubmit(t *testing.T) {
 	c.Assert(live[1].Hashes, qt.HasLen, 2)
 
 	// a record that settled meanwhile is not resent
-	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{held.ID}, ""), qt.IsNil)
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{held.ID}, db.OrgTxRejected, ""), qt.IsNil)
 	_, err = ledger.Resubmit(context.Background(), Batch{
 		Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("s"),
 	}, []db.OrgTx{held})
@@ -370,7 +389,7 @@ func TestResubmit(t *testing.T) {
 	ran := false
 	_, err = ledger.Resubmit(context.Background(), Batch{
 		Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("t"),
-		BeforeSend: func([]db.OrgTx) error { ran = true; return testDB.RejectOrgTxs([]bson.ObjectID{stale.ID}, "") },
+		BeforeSend: func([]db.OrgTx) error { ran = true; return testDB.RejectOrgTxs([]bson.ObjectID{stale.ID}, db.OrgTxRejected, "") },
 	}, []db.OrgTx{stale})
 	c.Assert(ran, qt.IsTrue)
 	c.Assert(err, qt.Equals, errResubmitStale)
