@@ -265,11 +265,33 @@ func TestAdoptPublishOrgTx(t *testing.T) {
 	c.Assert(live[0].Nonce, qt.Equals, uint32(3))
 	c.Assert(live[0].SubmittedHeight, qt.Equals, uint32(40))
 
-	// a question with a publish record, even a settled one, is not adopted again
-	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}, ""), qt.IsNil)
+	// a question with a live publish record is not adopted again
 	again := rec
 	again.ID = bson.NewObjectID()
 	ok, err = testDB.AdoptPublishOrgTx(again)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsFalse)
+
+	// a dead one does not block it: its question's txs are adopted again, at the freed nonce
+	c.Assert(testDB.RejectOrgTxs([]bson.ObjectID{rec.ID}, ""), qt.IsNil)
+	ok, err = testDB.AdoptPublishOrgTx(again)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+	live, err = testDB.LiveOrgTxsOfQuestions([]bson.ObjectID{rec.QuestionID})
+	c.Assert(err, qt.IsNil)
+	c.Assert(live, qt.HasLen, 1)
+	c.Assert(live[0].ID, qt.Equals, again.ID)
+	c.Assert(live[0].State, qt.Equals, OrgTxLive)
+
+	// a mined one does
+	mined := again
+	mined.State = OrgTxMined
+	ok, err = testDB.SettleOrgTx(&mined)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+	third := rec
+	third.ID = bson.NewObjectID()
+	ok, err = testDB.AdoptPublishOrgTx(third)
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsFalse)
 

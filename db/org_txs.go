@@ -113,9 +113,9 @@ func (ms *MongoStorage) InsertOrgTxs(recs []OrgTx) error {
 	return fmt.Errorf("failed to insert org txs: %w", err)
 }
 
-// AdoptPublishOrgTx stores rec, the live publish record of a question holding publish txs sent before
-// the ledger, unless the question has a publish record already, reporting whether it stored it.
-// ErrConflict means a live or mined record holds rec's nonce.
+// AdoptPublishOrgTx stores rec, the live publish record of a question holding publish txs the ledger
+// has no live record of, unless the question has a live or mined publish record, reporting whether it
+// stored it. A dead one does not block it. ErrConflict means a live or mined record holds rec's nonce.
 func (ms *MongoStorage) AdoptPublishOrgTx(rec OrgTx) (bool, error) {
 	raw, err := bson.Marshal(rec)
 	if err != nil {
@@ -125,9 +125,12 @@ func (ms *MongoStorage) AdoptPublishOrgTx(rec OrgTx) (bool, error) {
 	if err := bson.Unmarshal(raw, &doc); err != nil {
 		return false, fmt.Errorf("failed to encode org tx: %w", err)
 	}
-	filter := bson.M{"questionId": rec.QuestionID, "kind": OrgTxPublish}
-	for k := range filter {
-		delete(doc, k) // an upsert takes them from the filter
+	// an upsert takes questionId and kind from the filter, not state: it matches by $in
+	delete(doc, "questionId")
+	delete(doc, "kind")
+	filter := bson.M{
+		"questionId": rec.QuestionID, "kind": OrgTxPublish,
+		"state": bson.M{"$in": bson.A{OrgTxLive, OrgTxMined}},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
