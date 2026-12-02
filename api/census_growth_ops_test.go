@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -138,7 +139,10 @@ func TestChargedGroupAndCensusCheckout(t *testing.T) {
 	f := newGrowthCheckoutFixture(t, "growthgroup12345")
 	// the auto group's process ended, so new members cost nothing there
 	endProcess(c, f.pid)
-	extra := memberIDs(postOrgMembers(t, f.token, f.org, newOrgMembers(2)...))
+	// postOrgMembers lists every member of the organization: keep only the two new ones
+	extra := slices.DeleteFunc(memberIDs(postOrgMembers(t, f.token, f.org, newOrgMembers(2)...)),
+		func(id string) bool { return slices.Contains(f.ids, id) })
+	c.Assert(extra, qt.HasLen, 2)
 
 	group := postGroup(t, f.token, f.org, f.ids[:5]...)
 	groupPid := publishPaidGrowthProcess(t, f.token, f.org, f.ids[:5],
