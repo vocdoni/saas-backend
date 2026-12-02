@@ -58,7 +58,7 @@ Legacy origins (`OFF_CHAIN_CA`, `OFF_CHAIN_CA_V2`):
 There is no fork height. vochain-sequencer is a single node and never re-executes past blocks, so
 the rules apply from the deploy of the binary.
 
-Proto (dvote-protobuf 1.18.0): the two origins, plus
+Proto (dvote-protobuf 1.20.0): the two origins, plus
 `ProofCA.weightCertificate = CAWeightCertificate{weightKey, signature}`.
 
 ## saas-backend
@@ -78,24 +78,31 @@ Proto (dvote-protobuf 1.18.0): the two origins, plus
 
 ## Clients
 
-vocdoni-sdk and the integrator-sdk put the certificate in `ProofCA` and use the `proofType` the CSP
-returns. Without it they fall back to today's behaviour. vocdoni-app only bumps packages.
+The integrator-sdk builds every vote from the CSP sign result, which is required (a major release):
+it takes the proof type and certificate from it, and a result without `proofType` throws.
+vocdoni-sdk uses the returned `proofType` and falls back to the salted types without it. vocdoni-app
+and the Decidim booth bump packages; Decidim passes the whole sign result.
 
 ## Transition and rollout
 
 The transition is soft, as expand/contract, so the sequencer and saas-backend deploy independently.
 Legacy elections keep working until they end. Per environment, each step with the owner's OK:
 
-1. **Expand clients:** tag proto 1.18.0, release the SDKs, the app and the Decidim booth. They are
-   backward compatible with legacy elections.
-2. **Expand sequencer:** accepts V3 and still accepts new legacy processes.
-3. **Switch saas-backend:** every new CSP question is published as V3.
-4. **Reopen anonymous voting:** remove `VOCDONI_DISABLE_BLINDCSP` and `DISABLE_ANONYMOUS_VOTING`.
-5. **Contract sequencer:** reject new legacy processes.
-6. **Contract legacy paths (#797):** once no legacy CSP election is open.
+1. **Expand saas-backend:** sign by the question's stored origin and return `proofType` on every
+   signature. Publishing stays legacy.
+2. **Expand sequencer (#13):** accepts V3, still accepts new legacy processes, and logs and counts
+   each new legacy CSP election by creator.
+3. **Expand clients:** proto 1.20.0, the SDKs (the integrator-sdk after step 1 is on LTS), the app
+   and the Decidim booth.
+4. **Switch saas-backend (#796):** every new CSP question is published as V3. The same promotion
+   removes `VOCDONI_DISABLE_BLINDCSP` and `DISABLE_ANONYMOUS_VOTING`.
+5. **Contract saas-backend (#797):** remove the salted signers once no legacy CSP election is open.
 
-Rollback: redeploy the previous sequencer before step 3. Once V3 elections exist, only rolling
-forward is possible.
+Rejecting new legacy processes in the sequencer (#187) belongs to a separate epic, with V3 creation
+in vocdoni-sdk, and waits until the count of step 2 shows nobody needs them.
+
+Rollback: steps 1-3 roll back by redeploying. Once V3 elections exist, the steps 1 and 2 binaries
+must stay, because they sign and verify them; the step 4 switch can still roll back to step 1.
 
 ## Security
 

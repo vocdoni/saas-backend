@@ -106,7 +106,7 @@ both the ECDSA and the blind public key).
 
 ## Design
 
-### Census origins and proof types (dvote-protobuf, `@vocdoni/proto` 1.18.0)
+### Census origins and proof types (dvote-protobuf, `@vocdoni/proto` 1.20.0)
 
 ```proto
 enum CensusOrigin {
@@ -268,9 +268,9 @@ and marks `OFF_CHAIN_CA_V2` as deprecated as well.
   proof type is given, the type is `ECDSA_BLIND`; otherwise the default stays
   `ECDSA_BLIND_PIDSALTED`. Minor release.
 - vocdoni-app: bump the `@vocdoni/*` packages to the releases above; no code change is expected.
-- vochain-sequencer moves to `go.vocdoni.io/proto v1.18.0` and all TS consumers to `@vocdoni/proto
-  1.18.0` (saas-backend stays on 1.15.14, see above). During development, the PRs pin the proto PR's commit (Go pseudo-version; TS via a git or
-  tarball dependency). Before merge, they re-pin to the released 1.18.0.
+- vochain-sequencer moves to `go.vocdoni.io/proto v1.20.0` and all TS consumers to `@vocdoni/proto
+  1.20.0` (saas-backend stays on 1.15.14, see above). During development, the PRs pin the proto PR's commit (Go pseudo-version; TS via a git or
+  tarball dependency). Before merge, they re-pin to the released 1.20.0.
 
 ### Alternatives considered
 
@@ -289,30 +289,37 @@ and marks `OFF_CHAIN_CA_V2` as deprecated as well.
 | Writer → reader | Result |
 |---|---|
 | Legacy client (salted proof) → new sequencer, legacy election | Accepted as today. |
-| Legacy client → V3 election | Rejected cleanly (PIDSALTED type or missing certificate). Clients are deployed before saas-backend. |
+| Legacy client → V3 election | Rejected cleanly (PIDSALTED type or missing certificate). Clients are released before the saas-backend switch. |
 | New client → legacy election | Works: the CSP returns the legacy `proofType` and no certificate. |
 | New client (V3 proof) → old sequencer | Not applicable: V3 elections exist only on the new sequencer. |
 | Old saas (legacy publish) → expand sequencer | Accepted as today. |
-| Old saas (legacy publish) → contract sequencer | Rejected cleanly at CheckTx (`census origin %s retired for new processes`). The contract step ships only after the new saas-backend runs everywhere. |
+| Old saas (legacy publish) → contract sequencer | Rejected cleanly at CheckTx (`census origin %s retired for new processes`). The contract step (#187) ships only after the new saas-backend runs everywhere and no one else creates legacy elections. |
+| Integrator-sdk 2.x → saas without `proofType` in sign responses | The vote is refused before it is built. The SDK is released only after the expand saas-backend is on LTS. |
 | New saas (V3 publish) → old sequencer | Rejected at CheckTx (unknown origin); the publish job fails and retries. saas-backend is deployed after the expand sequencer. |
 | Old proto decoder reading ProofCA with field 4 | The unknown field is ignored. |
 | Legacy question → new saas sign | Signed as today, with the legacy `proofType`. |
 
 Rollout, per environment (DEV, STG, LTS); each step needs the owner's OK:
-1. Expand clients: merge and tag dvote-protobuf v1.18.0 (npm + Go) and re-pin the consumers;
-   release vocdoni-sdk and the integrator-sdk packages, and deploy vocdoni-app and the Decidim booth
-   with them. They are backward compatible with legacy elections and the current saas-backend.
-2. Expand sequencer: deploy the sequencer that accepts V3 and still accepts new legacy processes.
-3. Switch: deploy saas-backend, which publishes every new CSP question as V3. From the first V3
-   election on, the sequencer can only roll forward.
-4. Reopen anonymous voting: remove `VOCDONI_DISABLE_BLINDCSP` (saas-backend) and
-   `DISABLE_ANONYMOUS_VOTING` (vocdoni-app) once clients that send the certificate are live.
-5. Contract sequencer: deploy the change that rejects new legacy processes.
-6. Contract legacy paths (#797): once no legacy CSP election is open, remove the salted signers
-   from saas-backend and the legacy verifiers from the sequencer.
+1. Expand saas-backend: sign each question by its stored origin and return `proofType` (and the
+   weight certificate for V3 blind) on every signature. Publishing stays legacy, so nothing else
+   changes.
+2. Expand sequencer (vocdoni-sequencer#13): accept V3 and still accept new legacy processes; log and
+   count each new legacy CSP election by origin and creator.
+3. Expand clients: merge and tag dvote-protobuf v1.20.0 (npm + Go) and re-pin the consumers; release
+   vocdoni-sdk and the integrator-sdk major once step 1 is on LTS, and deploy vocdoni-app and the
+   Decidim booth with them.
+4. Switch (#796): deploy saas-backend publishing every new CSP question as V3, and remove
+   `VOCDONI_DISABLE_BLINDCSP` (saas-backend) and `DISABLE_ANONYMOUS_VOTING` (vocdoni-app) in the
+   same promotion.
+5. Contract saas-backend (#797): once no legacy CSP election is open, remove the salted signers.
 
-Rollback: before step 3, redeploy the previous sequencer; the clients need no rollback. After V3
-elections exist, only rolling forward is possible. Step 5 rolls back to the step 2 binary.
+A separate best-effort epic adds V3 creation to vocdoni-sdk with a self-hosted CSP, deprecates the
+legacy origins there, and only when the step 2 count shows no new legacy elections, rejects them in
+the sequencer (vocdoni-sequencer#187).
+
+Rollback: steps 1-3 roll back by redeploying the previous version. Once V3 elections exist, the
+binaries of steps 1 and 2 must stay, since they sign and verify those elections; the step 4 switch
+can still roll back to the step 1 saas-backend, which publishes legacy again.
 
 ## Failure modes and security
 
