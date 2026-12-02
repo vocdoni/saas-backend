@@ -30,6 +30,9 @@ const (
 	OrgTxParentPublish OrgTxKind = "parentPublish"
 	// OrgTxParentStatus is a SET_PROCESS_STATUS tx of a process's parent election; Target is the status.
 	OrgTxParentStatus OrgTxKind = "parentStatus"
+	// OrgTxMetadata is a SET_PROCESS_METADATA tx of a question's election or, keyed by the process's
+	// own id, of its parent election; Target is the new metadata hash (hex).
+	OrgTxMetadata OrgTxKind = "metadata"
 )
 
 // IsPublish reports whether the kind creates an election.
@@ -40,7 +43,7 @@ func (k OrgTxKind) IsPublish() bool {
 // SettlesOwnJob reports whether the worker that sent a tx of this kind writes its job: the ledger
 // only settles its nonce.
 func (k OrgTxKind) SettlesOwnJob() bool {
-	return k.IsPublish()
+	return k.IsPublish() || k == OrgTxMetadata
 }
 
 // OrgTxState is where an OrgTx is in its life: live until the chain settles it as mined or dead.

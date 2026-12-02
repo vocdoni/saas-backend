@@ -220,6 +220,10 @@ func (*Account) validateSetProcessTx(txSetProcess *models.SetProcessTx) error {
 		if txSetProcess.Duration == nil {
 			return errors.ErrInvalidTxFormat.With("missing duration field")
 		}
+	case models.TxType_SET_PROCESS_METADATA:
+		if txSetProcess.GetMetadata() == "" || len(txSetProcess.MetadataHash) == 0 {
+			return errors.ErrInvalidTxFormat.With("missing metadata fields")
+		}
 	default:
 		return errors.ErrInvalidTxFormat.With("unsupported txtype")
 	}

@@ -280,6 +280,28 @@ func (ms *MongoStorage) FailInterruptedTxJobs() (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("failed to close interrupted batch vote entries: %w", err)
 	}
+	// and the still-pending election entries of metadata edit jobs, the parent's included
+	metadataFilter := orphaned()
+	metadataFilter["type"] = JobTypeSetProcessMetadata
+	metadataFilter["result.questions.status"] = JobStatusPending
+	if _, err := ms.jobs.UpdateMany(ctx, metadataFilter,
+		bson.M{"$set": bson.M{
+			"result.questions.$[q].status": JobStatusFailed,
+			"result.questions.$[q].error":  interrupted,
+		}},
+		options.UpdateMany().SetArrayFilters([]any{bson.M{"q.status": JobStatusPending}}),
+	); err != nil {
+		return 0, fmt.Errorf("failed to close interrupted metadata edit entries: %w", err)
+	}
+	parentFilter := orphaned()
+	parentFilter["type"] = JobTypeSetProcessMetadata
+	parentFilter["result.parent.status"] = JobStatusPending
+	if _, err := ms.jobs.UpdateMany(ctx, parentFilter, bson.M{"$set": bson.M{
+		"result.parent.status": JobStatusFailed,
+		"result.parent.error":  interrupted,
+	}}); err != nil {
+		return 0, fmt.Errorf("failed to close interrupted metadata edit parent entries: %w", err)
+	}
 	res, err := ms.jobs.UpdateMany(ctx,
 		orphaned(),
 		bson.M{"$set": bson.M{
@@ -317,6 +339,17 @@ func (ms *MongoStorage) SetJobStatus(jobID string, status JobStatus, result *Job
 	_, err := ms.jobs.UpdateOne(ctx, bson.M{"jobId": jobID}, bson.M{"$set": set})
 	if err != nil {
 		return fmt.Errorf("failed to set job status: %w", err)
+	}
+	return nil
+}
+
+// SetJobResult records a job's result while leaving it pending, for a tx job whose outcome is not
+// final yet (SetJobStatus records it once it is).
+func (ms *MongoStorage) SetJobResult(jobID string, result *JobResult) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	if _, err := ms.jobs.UpdateOne(ctx, bson.M{"jobId": jobID}, bson.M{"$set": bson.M{"result": result}}); err != nil {
+		return fmt.Errorf("failed to set job result: %w", err)
 	}
 	return nil
 }

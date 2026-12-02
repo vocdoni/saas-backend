@@ -85,8 +85,8 @@ Any endpoint that submits a transaction returns **202 + `{"jobId": ...}`** and t
 `GET /jobs/{jobId}`.
 
 **Organization txs go through the ledger (`orgtx/`, collection `orgTxs`).** Every tx signed with an
-organization key (publish, status change, end date, census resize, and a process's parent election
-publish and status change) takes its nonce from
+organization key (publish, status change, end date, census resize, a process's parent election
+publish and status change, metadata edit) takes its nonce from
 `a.ledger.Submit` (or `Resubmit`, which re-signs a live record at its own nonce: publish's
 same-nonce rule). Under `a.orgTxLocks` (a one-slot lock, `lockCtx`: 10 s then 503 50303) it reserves
 `max(chain nonce, highest live or mined record + 1)`, inserts the records as `live`, signs and
@@ -112,8 +112,8 @@ nonce.
   debit), `Resubmit` too unless its lowest nonce is the account's; the records behind it fail as
   `gap` (a census resize is resent once). At start (`Ledger.Start`, before `superviseTxJobs`) it
   adopts the jobs of records left live or unhandled.
-- Publish records settle their own job (`OrgTxKind.SettlesOwnJob`): the worker confirms them and the
-  confirmer only settles the nonce. A parent election's records are keyed by the process's id
+- Publish and metadata edit records settle their own job (`OrgTxKind.SettlesOwnJob`): the worker
+  confirms them and the confirmer only settles the nonce. A parent election's records are keyed by the process's id
   (`QuestionID`), so the 40905 check covers it too; its status change goes out only after every
   question's tx was taken (`ledgerJob.then`).
 - Deploys must stop the old instance before starting the new one: the lock is in-memory. The partial

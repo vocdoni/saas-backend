@@ -86,6 +86,12 @@ var (
 	// currently commits to, so the voter was shown a different ballot than the one on chain (which
 	// would reject the vote). The client must reload the process and cast the vote again.
 	ErrVoteMetadataChanged = Error{Code: 40906, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("ballot metadata changed, reload the process and vote again"), LogLevel: "info"}
+	// ErrMetadataUpdateInProgress: a metadata edit of the process is still being put on chain; poll
+	// its job and edit again once it finishes.
+	ErrMetadataUpdateInProgress = Error{Code: 40907, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("process metadata update already in progress"), LogLevel: "info"}
+	// ErrMetadataNotEditable: the published process does not commit its metadata hash (the chain
+	// requires one on every update), or an election the edit would change is not READY or PAUSED.
+	ErrMetadataNotEditable = Error{Code: 40908, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("election metadata cannot change: the process does not commit its metadata hash, or the election is not ready or paused"), LogLevel: "info"}
 
 	// TODO: most of theses errors should be unauthorized
 	// Subscription errors (400). Codes 40020-40023 and 40180 (subscription and plan errors) are retired: do not reuse them.

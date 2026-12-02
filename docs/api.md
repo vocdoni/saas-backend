@@ -91,6 +91,8 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 40904 | 409 Conflict | process is partially published: some questions already have on-chain elections | `ErrProcessPartiallyPublished` |
 | 40905 | 409 Conflict | a change of this question is being confirmed, retry in a few seconds | `ErrQuestionChangePending` |
 | 40906 | 409 Conflict | ballot metadata changed, reload the process and vote again | `ErrVoteMetadataChanged` |
+| 40907 | 409 Conflict | process metadata update already in progress | `ErrMetadataUpdateInProgress` |
+| 40908 | 409 Conflict | election metadata cannot change: the process does not commit its metadata hash, or the election is not ready or paused | `ErrMetadataNotEditable` |
 | 50001 | 500 Internal Server Error | server error: failed to process response | `ErrMarshalingServerJSONFailed` |
 | 50002 | 500 Internal Server Error | server error: operation failed | `ErrGenericInternalServerError` |
 | 50003 | 500 Internal Server Error | server error: faucet package creation failed | `ErrCouldNotCreateFaucetPackage` |
