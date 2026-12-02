@@ -323,9 +323,11 @@ func netPaidCents(session *stripeapi.CheckoutSession) pricing.Cents {
 
 // ProcessTopUp is a credited top-up that was opened for a process: the wallet now pays its
 // publish (HeadroomCents zero) or raises its census envelope from FromCents to HeadroomCents.
+// OrgAddress is the wallet it credited.
 type ProcessTopUp struct {
 	ProcessID     bson.ObjectID
 	SessionID     string
+	OrgAddress    common.Address
 	HeadroomCents pricing.Cents
 	FromCents     pricing.Cents
 }
@@ -442,7 +444,11 @@ func sessionProcessTopUp(session *stripeapi.CheckoutSession) (*ProcessTopUp, err
 	if err != nil {
 		return nil, err
 	}
-	topUp := &ProcessTopUp{ProcessID: processID, SessionID: session.ID}
+	// the wallet address was validated by the credit, which runs first
+	topUp := &ProcessTopUp{
+		ProcessID: processID, SessionID: session.ID,
+		OrgAddress: common.HexToAddress(session.Metadata[MetadataKeyWalletTopUpOrg]),
+	}
 	if raw := session.Metadata[MetadataKeyProcessTopUpCents]; raw != "" {
 		target, terr := strconv.ParseInt(raw, 10, 64)
 		from, ferr := strconv.ParseInt(session.Metadata[MetadataKeyProcessTopUpFromCents], 10, 64)

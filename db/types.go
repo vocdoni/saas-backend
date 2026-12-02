@@ -1035,8 +1035,33 @@ type WalletLedgerEntry struct {
 	// Pricing is the breakdown behind the amount of a topup opened for a process (a process
 	// checkout or census headroom), as read from its checkout session when it was credited.
 	// Display data only: no amount or decision is ever taken from it.
-	Pricing   *pricing.Breakdown `json:"pricing,omitempty" bson:"pricing,omitempty"`
-	CreatedAt time.Time          `json:"createdAt" bson:"createdAt"`
+	Pricing *pricing.Breakdown `json:"pricing,omitempty" bson:"pricing,omitempty"`
+	// FollowUp is what became of the census headroom a topup paid for, read by session id
+	// (GET /wallet/checkout/{sessionId}), not shown in the history.
+	FollowUp  *TopUpFollowUp `json:"-" bson:"followUp,omitempty"`
+	CreatedAt time.Time      `json:"createdAt" bson:"createdAt"`
+}
+
+// GrowthOpStatus is where a paid census operation stands: a census growth op, or the headroom
+// debit a topup paid for (TopUpFollowUp, which is never applying nor dropped).
+type GrowthOpStatus string
+
+// Statuses of a paid census operation.
+const (
+	GrowthOpPending  GrowthOpStatus = "pending"
+	GrowthOpApplying GrowthOpStatus = "applying"
+	GrowthOpApplied  GrowthOpStatus = "applied"
+	GrowthOpRefused  GrowthOpStatus = "refused"
+	GrowthOpDropped  GrowthOpStatus = "dropped"
+)
+
+// TopUpFollowUp is the outcome of the headroom debit a topup paid for. Pending means the last
+// delivery failed with LastError and Stripe redelivers; applied and refused are final.
+type TopUpFollowUp struct {
+	Status       GrowthOpStatus `json:"status" bson:"status"`
+	DebitedCents pricing.Cents  `json:"debitedCents" bson:"debitedCents"`
+	Refusal      *TopUpRefusal  `json:"refusal,omitempty" bson:"refusal,omitempty"`
+	LastError    string         `json:"lastError,omitempty" bson:"lastError,omitempty"`
 }
 
 // ProcessLedgerState is what a process's payer's wallet ledger says about it (ProcessLedgerState):
