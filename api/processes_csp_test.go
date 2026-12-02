@@ -536,20 +536,28 @@ func assertVotable(c *qt.C, q handlers.ProcessQuestionStatus, reason handlers.Vo
 	c.Assert(q.CanVote, qt.Equals, canVote)
 }
 
-// TestProcessCSPAuthCanceledProcess asserts that a process whose questions are all canceled sends
-// no challenge: step 0 and resend are refused before any email is spent.
+// TestProcessCSPAuthCanceledProcess asserts that step 0 and resend pass the canceled-process guard while a
+// question is still open, and are refused before any challenge once every question is canceled.
 func TestProcessCSPAuthCanceledProcess(t *testing.T) {
 	c := qt.New(t)
 	f := setupRelayVoting(t, 2)
 	questions, err := testDB.QuestionsByProcess(objectID(c, f.pid))
 	c.Assert(err, qt.IsNil)
 	c.Assert(questions, qt.HasLen, 2)
-	for i := range questions {
-		c.Assert(testDB.SetQuestionStatus(questions[i].ID, db.QuestionStatusCanceled), qt.IsNil)
-	}
+	step0 := &handlers.AuthRequest{Name: "Relay", Surname: "Voter"}
 
-	apiErr := requestAndExpectError(t, http.MethodPost, "", &handlers.AuthRequest{Name: "Relay", Surname: "Voter"},
-		"processes", f.pid, "auth", "0")
+	// one question canceled: both requests get past the guard and fail later with a 400 (no contact,
+	// no token), not the guard's 401, and neither sends a challenge
+	c.Assert(testDB.SetQuestionStatus(questions[0].ID, db.QuestionStatusCanceled), qt.IsNil)
+	apiErr := requestAndExpectError(t, http.MethodPost, "", step0, "processes", f.pid, "auth", "0")
+	c.Assert(apiErr.Code, qt.Equals, errors.ErrInvalidUserData.Code)
+	apiErr = requestAndExpectError(t, http.MethodPost, "", &handlers.AuthResendRequest{},
+		"processes", f.pid, "auth", "resend")
+	c.Assert(apiErr.Code, qt.Equals, errors.ErrInvalidData.Code)
+
+	// every question canceled: refused
+	c.Assert(testDB.SetQuestionStatus(questions[1].ID, db.QuestionStatusCanceled), qt.IsNil)
+	apiErr = requestAndExpectError(t, http.MethodPost, "", step0, "processes", f.pid, "auth", "0")
 	c.Assert(apiErr.Code, qt.Equals, errors.ErrUnauthorized.Code)
 	c.Assert(apiErr.Error(), qt.Contains, "process is canceled")
 
