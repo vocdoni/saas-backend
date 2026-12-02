@@ -89,12 +89,11 @@ func (a *API) runGrowthOp(op *db.CensusGrowthOp) (db.GrowthOpOutcome, error) {
 	if op.Result != nil {
 		debited = op.Result.Debited
 	}
-	// what an earlier attempt debited raised real envelopes: kept, with the payload to re-send
+	// what an earlier attempt debited raised real envelopes: recorded, though the refused op never runs again
 	refuse := func(err error) (db.GrowthOpOutcome, error) {
 		refusal := topUpRefusal(err)
 		return db.GrowthOpOutcome{
-			Status: db.GrowthOpRefused, Refusal: &refusal,
-			Result: &db.GrowthOpResult{Debited: debited}, ClearPayload: len(debited) == 0,
+			Status: db.GrowthOpRefused, Refusal: &refusal, Result: &db.GrowthOpResult{Debited: debited},
 		}, nil
 	}
 	refuseOr := func(err error) (db.GrowthOpOutcome, error) {
@@ -153,7 +152,7 @@ func (a *API) runGrowthOp(op *db.CensusGrowthOp) (db.GrowthOpOutcome, error) {
 		return refuseOr(err)
 	}
 	result.Debited = debited
-	return db.GrowthOpOutcome{Status: db.GrowthOpApplied, Result: result, ClearPayload: true}, nil
+	return db.GrowthOpOutcome{Status: db.GrowthOpApplied, Result: result}, nil
 }
 
 // agreedGrowthLines is the part of bill the op agreed to pay: every line must be in the stored bill,

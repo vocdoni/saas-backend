@@ -129,12 +129,14 @@ type censusGrowth struct {
 
 // growthScope is a census write to bill: the censuses it reaches (censusIDs) or one process (vp).
 // With memberIDs the growth is exact; otherwise count is an upper bound, to refuse but never charge.
+// removedIDs leave the censuses in the same write, so the participants among them offset the growth.
 type growthScope struct {
-	org       *db.Organization
-	censusIDs []string
-	vp        *db.VotingProcess
-	memberIDs []string
-	count     int
+	org        *db.Organization
+	censusIDs  []string
+	vp         *db.VotingProcess
+	memberIDs  []string
+	removedIDs []string
+	count      int
 }
 
 // growthBillLine is what one process reached by a growth leaves due: it paid FromCents, and the
@@ -183,6 +185,13 @@ func (a *API) censusGrowthBill(s growthScope) (growthBill, error) {
 			if by, err = a.db.CountNewCensusParticipants(t.census, s.memberIDs); err != nil {
 				return bill, fmt.Errorf("failed to count new census participants: %w", err)
 			}
+		}
+		if len(s.removedIDs) > 0 {
+			gone, err := a.db.CountListedCensusParticipants(t.census, s.removedIDs)
+			if err != nil {
+				return bill, err
+			}
+			by -= gone
 		}
 		line, err := a.censusGrowthLine(censusGrowth{vp: t.vp, census: t.census, org: s.org, by: by})
 		if err != nil {
@@ -307,6 +316,10 @@ func (a *API) censusGrowthLine(g censusGrowth) (growthBillLine, error) {
 // censusGrowthPaymentError is the refusal of growing g.vp's census by g.by members past what vp
 // was paid (growthBillError), and nil when the growth fits (censusGrowthLine).
 func (a *API) censusGrowthPaymentError(g censusGrowth) error {
+	// as growthTargets: a process past its end date never grows, so it is never priced
+	if !g.vp.TakesVotes(time.Now()) {
+		return nil
+	}
 	line, err := a.censusGrowthLine(g)
 	if err != nil || line.DueCents == 0 {
 		return err
@@ -429,6 +442,14 @@ func (a *API) createProcessCensusCheckoutHandler(w http.ResponseWriter, r *http.
 		writeAPIError(w, err)
 		return
 	}
+	// a charged growth bills each process from what it paid and debits line by line under this lock:
+	// moving a paid price under it would stop that charge halfway
+	growthLock, err := a.censusGrowthLocks.lockOrBusy(r.Context(), vp.OrgAddress)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	defer growthLock.Unlock()
 	census, err := a.db.Census(vp.CensusID.Hex())
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
@@ -472,6 +493,7 @@ func (a *API) createProcessCensusCheckoutHandler(w http.ResponseWriter, r *http.
 	// priced from what the process paid as read above and applies only while that still holds, and
 	// prices in no add-on of its own, so it never stamps a new one.
 	debited, err := a.chargeProcessWallet(processCharge{vp: vp, org: p.org, quote: quote, fromCents: &paidCents})
+	growthLock.Unlock() // not held through Stripe
 	if err == nil {
 		log.Infow("census headroom debited from the wallet", "processId", oid.Hex(),
 			"censusSize", req.CensusSize, "paidCents", paidCents, "targetCents", quote.TotalCents,

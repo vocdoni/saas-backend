@@ -707,6 +707,12 @@ func (a *API) debitHeadroomTopUp(t stripe.ProcessTopUp) (pricing.Cents, error) {
 	if err != nil {
 		return 0, fmt.Errorf("failed to get organization: %w", err)
 	}
+	// as the census checkout handler: never under a charged growth's line-by-line debit
+	growthLock, err := a.censusGrowthLocks.lockOrBusy(context.Background(), vp.OrgAddress)
+	if err != nil {
+		return 0, err
+	}
+	defer growthLock.Unlock()
 	// headroom prices in no add-on of its own: it never stamps a new one
 	from := t.FromCents
 	debited, err := a.chargeProcessWallet(processCharge{

@@ -185,25 +185,21 @@ func (ms *MongoStorage) AddCensusGrowthOpDebits(id bson.ObjectID, debited []Grow
 	return nil
 }
 
-// GrowthOpOutcome is how an applying op ends: applied with its result, or refused. ClearPayload
-// drops the member data, once applied or for a refusal that debited nothing.
+// GrowthOpOutcome is how an applying op ends: applied with its result, or refused.
 type GrowthOpOutcome struct {
-	Status       GrowthOpStatus
-	Refusal      *TopUpRefusal
-	Result       *GrowthOpResult
-	ClearPayload bool
+	Status  GrowthOpStatus
+	Refusal *TopUpRefusal
+	Result  *GrowthOpResult
 }
 
-// FinishCensusGrowthOp records the outcome of the applying op, clearing lastError, and reports
-// whether it did: false when the op is no longer applying.
+// FinishCensusGrowthOp records the outcome of the applying op, clearing lastError and the member
+// data it no longer needs, and reports whether it did: false when the op is no longer applying.
 func (ms *MongoStorage) FinishCensusGrowthOp(id bson.ObjectID, o GrowthOpOutcome) (bool, error) {
 	if o.Status != GrowthOpApplied && o.Status != GrowthOpRefused {
 		return false, ErrInvalidData
 	}
 	unset := bson.M{"lastError": ""}
-	if o.ClearPayload {
-		maps.Copy(unset, growthOpPayload)
-	}
+	maps.Copy(unset, growthOpPayload)
 	update := bson.M{"$set": bson.M{"status": o.Status, "refusal": o.Refusal, "result": o.Result}, "$unset": unset}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
@@ -235,18 +231,47 @@ type DropPendingParams struct {
 	// Except is the op that replaces them: only older ops are dropped; bson.NilObjectID drops every
 	// pending op.
 	Except bson.ObjectID
+	// Keep are ops never dropped: their checkout completed and its payment may still be clearing.
+	Keep []bson.ObjectID
+}
+
+func (p DropPendingParams) filter() bson.M {
+	filter := bson.M{"orgAddress": p.Org, "requestedBy": p.RequestedBy, "kind": p.Kind, "status": GrowthOpPending}
+	ids := bson.M{}
+	if !p.Except.IsZero() {
+		// shortcut: ObjectID order is request order only within one API instance, like the in-memory locks.
+		ids["$lt"] = p.Except
+	}
+	if len(p.Keep) > 0 {
+		ids["$nin"] = p.Keep
+	}
+	if len(ids) > 0 {
+		filter["_id"] = ids
+	}
+	return filter
+}
+
+// PendingCensusGrowthOps returns the ids and sessions of the ops DropPendingCensusGrowthOps would drop.
+func (ms *MongoStorage) PendingCensusGrowthOps(p DropPendingParams) ([]CensusGrowthOp, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	cursor, err := ms.censusGrowthOps.Find(ctx, p.filter(), options.Find().SetProjection(bson.M{"_id": 1, "sessionId": 1}))
+	if err != nil {
+		return nil, fmt.Errorf("failed to find pending census growth ops: %w", err)
+	}
+	var ops []CensusGrowthOp
+	if err := cursor.All(ctx, &ops); err != nil {
+		return nil, fmt.Errorf("failed to decode pending census growth ops: %w", err)
+	}
+	return ops, nil
 }
 
 // DropPendingCensusGrowthOps drops the pending ops of p.Kind that p.RequestedBy opened for p.Org
-// before p.Except, and returns them so the caller can expire their sessions.
+// before p.Except, but p.Keep, and returns them so the caller can expire their sessions.
 func (ms *MongoStorage) DropPendingCensusGrowthOps(p DropPendingParams) ([]CensusGrowthOp, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 	defer cancel()
-	filter := bson.M{"orgAddress": p.Org, "requestedBy": p.RequestedBy, "kind": p.Kind, "status": GrowthOpPending}
-	if !p.Except.IsZero() {
-		// shortcut: ObjectID order is request order only within one API instance, like the in-memory locks.
-		filter["_id"] = bson.M{"$lt": p.Except}
-	}
+	filter := p.filter()
 	// The session is read with the drop, so a bind that lands first is expired by the caller and one
 	// that lands after fails.
 	update := bson.M{"$set": bson.M{"status": GrowthOpDropped}, "$unset": growthOpPayload}

@@ -180,6 +180,24 @@ func TestChargedGroupUpdateValidatesFirst(t *testing.T) {
 	c.Assert(*resp.ChargedCents, qt.Equals, growthCents(t, growthTierEnd)-growthCents(t, 5))
 }
 
+// TestChargedGroupUpdateBillsTheNetGrowth: the members a charged group update removes from a paid
+// census offset those it adds, so swapping one for another charges nothing.
+func TestChargedGroupUpdateBillsTheNetGrowth(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "chargednetgroup1")
+	org := testCreateProvisionedOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, org, newOrgMembers(growthTierEnd+1)...))
+	group := postGroup(t, token, org, ids[:growthTierEnd]...)
+	publishPaidGrowthProcess(t, token, org, ids[:growthTierEnd],
+		growthProcess{census: &apicommon.CensusSpec{GroupID: group.ID}})
+
+	resp := requestAndParse[apicommon.UpdateOrganizationMemberGroupResponse](t, http.MethodPut, token,
+		&apicommon.UpdateOrganizationMemberGroupsRequest{
+			AddMembers: ids[growthTierEnd:], RemoveMembers: ids[:1], Charge: &apicommon.GrowthChargeRequest{},
+		}, "organizations", org.String(), "groups", group.ID)
+	c.Assert(*resp.ChargedCents, qt.Equals, pricing.Cents(0))
+}
+
 // TestChargedProcessCensusAdd (AC14 with charge): a charged add to the census of a live process
 // debits the growth; once the process ended, the same add is free.
 func TestChargedProcessCensusAdd(t *testing.T) {

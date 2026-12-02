@@ -260,6 +260,24 @@ func TestGrowthCheckoutExpired(t *testing.T) {
 	c.Assert(growthOp(c, third.OperationID).Status, qt.Equals, db.GrowthOpApplied)
 }
 
+// TestGrowthCheckoutKeepsACompletedOne: a newer checkout does not drop an older op whose checkout
+// completed with its payment still clearing, so the delayed payment still applies it.
+func TestGrowthCheckoutKeepsACompletedOne(t *testing.T) {
+	c := qt.New(t)
+	f := newGrowthCheckoutFixture(t, "growthclearing12")
+	first := f.createMember(t, newOrgMember())
+	f.fake.setSessionStatus(first.Payment.SessionID, stripe.SessionStatusComplete)
+	second := f.createMember(t, newOrgMember())
+	c.Assert(growthOp(c, first.OperationID).Status, qt.Equals, db.GrowthOpPending)
+	c.Assert(f.fake.expired, qt.Not(qt.Contains), first.Payment.SessionID)
+	c.Assert(growthOp(c, second.OperationID).Status, qt.Equals, db.GrowthOpPending)
+
+	c.Assert(postSignedStripeEvent(t, testWebhookSecret, "evt_growth_clearing", "checkout.session.async_payment_succeeded",
+		f.session(first.GrowthChargeResponse, "paid")), qt.Equals, http.StatusOK)
+	op := growthOp(c, first.OperationID)
+	c.Assert(op.Status, qt.Equals, db.GrowthOpApplied, qt.Commentf("refusal: %+v, error: %s", op.Refusal, op.LastError))
+}
+
 // TestGrowthCheckoutRetriesAfterAFailedDebit (AC6, AC15): a member reaching two processes, and a
 // delivery that fails right after the first debit. The redelivery debits the second process only,
 // writes the member once, and reports both debits.

@@ -193,11 +193,25 @@ func (a *API) openGrowthCheckout(c growthCheckout) (*apicommon.GrowthChargeRespo
 }
 
 // dropReplacedGrowthOps drops the user's earlier pending ops of c's kind and expires their checkouts,
-// only once c's own is bound, so a failed open keeps the previous checkout payable.
+// only once c's own is bound, so a failed open keeps the previous checkout payable. An op whose
+// checkout completed (a delayed payment still clearing) or cannot be read is kept, to run once paid.
 func (a *API) dropReplacedGrowthOps(c growthCheckout) {
-	dropped, err := a.db.DropPendingCensusGrowthOps(db.DropPendingParams{
-		Org: c.org.Address, RequestedBy: c.user.Email, Kind: c.op.Kind, Except: c.op.ID,
-	})
+	params := db.DropPendingParams{Org: c.org.Address, RequestedBy: c.user.Email, Kind: c.op.Kind, Except: c.op.ID}
+	pending, err := a.db.PendingCensusGrowthOps(params)
+	if err != nil {
+		log.Warnw("cannot list replaced census growth ops", "operationId", c.op.ID.Hex(), "error", err)
+		return
+	}
+	for _, old := range pending {
+		if old.SessionID == "" {
+			continue
+		}
+		if session, err := a.paymentGW.GetPaymentSession(old.SessionID); err != nil || session.Status == stripe.SessionStatusComplete {
+			params.Keep = append(params.Keep, old.ID)
+		}
+	}
+	// an op bound after the listing is dropped and expired below; paid in between, its webhook keeps the credit
+	dropped, err := a.db.DropPendingCensusGrowthOps(params)
 	if err != nil {
 		log.Warnw("cannot drop replaced census growth ops", "operationId", c.op.ID.Hex(), "error", err)
 		return

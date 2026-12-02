@@ -84,7 +84,7 @@ func TestCensusGrowthOpLifecycle(t *testing.T) {
 	c.Assert(got.Status, qt.Equals, GrowthOpApplied)
 	c.Assert(got.Result, qt.DeepEquals, result)
 	c.Assert(got.LastError, qt.Equals, "")
-	c.Assert(got.MemberIDs, qt.DeepEquals, []string{"m1", "m2"})
+	c.Assert(got.MemberIDs, qt.IsNil) // finishing clears the payload
 	dropped, err := testDB.DropCensusGrowthOp(op.ID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(dropped, qt.IsFalse)
@@ -103,13 +103,13 @@ func TestCensusGrowthOpRefusedAndDropped(t *testing.T) {
 	c := qt.New(t)
 	c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
 
-	// a refusal that debited nothing clears the payload
+	// a refusal clears the payload, whatever it debited
 	refused := newTestGrowthOp(c, "admin@example.com")
 	_, ok, err := testDB.ClaimCensusGrowthOp(refused.ID, time.Now())
 	c.Assert(err, qt.IsNil)
 	c.Assert(ok, qt.IsTrue)
 	done, err := testDB.FinishCensusGrowthOp(refused.ID, GrowthOpOutcome{
-		Status: GrowthOpRefused, Refusal: &TopUpRefusal{Code: 40177, Message: "price rose"}, ClearPayload: true,
+		Status: GrowthOpRefused, Refusal: &TopUpRefusal{Code: 40177, Message: "price rose"},
 	})
 	c.Assert(err, qt.IsNil)
 	c.Assert(done, qt.IsTrue)
@@ -157,6 +157,19 @@ func TestCensusGrowthOpRefusedAndDropped(t *testing.T) {
 	got, err = testDB.CensusGrowthOp(keep.ID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(got.Status, qt.Equals, GrowthOpPending)
+
+	// listed as they would be dropped, and Keep spares an op
+	clearing := newTestGrowthOp(c, "admin@example.com")
+	stale := newTestGrowthOp(c, "admin@example.com")
+	params := DropPendingParams{Org: testOrgAddress, RequestedBy: "admin@example.com", Kind: GrowthOpGroupAdd}
+	listed, err := testDB.PendingCensusGrowthOps(params)
+	c.Assert(err, qt.IsNil)
+	c.Assert(listed, qt.HasLen, 3) // keep, clearing and stale
+	params.Keep = []bson.ObjectID{keep.ID, clearing.ID}
+	ops, err = testDB.DropPendingCensusGrowthOps(params)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ops, qt.HasLen, 1)
+	c.Assert(ops[0].ID, qt.Equals, stale.ID)
 
 	c.Assert(testDB.InsertCensusGrowthOp(&CensusGrowthOp{OrgAddress: common.Address{}}), qt.ErrorIs, ErrInvalidData)
 	c.Assert(testDB.InsertCensusGrowthOp(&CensusGrowthOp{

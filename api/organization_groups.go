@@ -396,7 +396,8 @@ func (a *API) updateOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 		}
 	} else {
 		paid, err := a.chargeGroupUpdate(r, chargedGroupUpdate{
-			user: user, org: org, group: group, req: &toUpdate, added: addedMembers, growthLock: growthLock,
+			user: user, org: org, group: group, req: &toUpdate, added: addedMembers, removed: removedInGroup,
+			growthLock: growthLock,
 		})
 		if err != nil {
 			writeAPIError(w, err)
@@ -427,19 +428,20 @@ func (a *API) updateOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 	apicommon.HTTPWriteJSON(w, resp)
 }
 
-// chargedGroupUpdate is a group update sent with charge, under censusGrowthLocks: added are the
-// members it adds that the group does not hold yet.
+// chargedGroupUpdate is a group update sent with charge, under censusGrowthLocks: added and removed
+// are the members it adds that the group does not hold yet and removes that it holds.
 type chargedGroupUpdate struct {
 	user       *db.User
 	org        *db.Organization
 	group      *db.OrganizationMemberGroup
 	req        *apicommon.UpdateOrganizationMemberGroupsRequest
 	added      []string
+	removed    []string
 	growthLock *orgTxLock
 }
 
-// chargeGroupUpdate pays the growth of a charged group update (payGrowth): only the added members not
-// in each census yet, after every check that can refuse the update. A short wallet opens a checkout
+// chargeGroupUpdate pays the growth of a charged group update (payGrowth): the added members not in
+// each census yet, less the removed ones it holds, after every check that can refuse the update. A short wallet opens a checkout
 // for the addition alone (Payment set), so the update may then not also remove members or edit it.
 func (a *API) chargeGroupUpdate(r *http.Request, c chargedGroupUpdate) (*apicommon.GrowthChargeResponse, error) {
 	if c.group.IsAutoGroup && (len(c.req.AddMembers) > 0 || len(c.req.RemoveMembers) > 0) {
@@ -453,7 +455,9 @@ func (a *API) chargeGroupUpdate(r *http.Request, c chargedGroupUpdate) (*apicomm
 			return nil, err
 		}
 	}
-	bill, err := a.censusGrowthBill(growthScope{org: c.org, censusIDs: c.group.CensusIDs, memberIDs: c.added})
+	bill, err := a.censusGrowthBill(growthScope{
+		org: c.org, censusIDs: c.group.CensusIDs, memberIDs: c.added, removedIDs: c.removed,
+	})
 	if err != nil {
 		return nil, err
 	}

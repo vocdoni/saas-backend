@@ -78,7 +78,7 @@ func TestEraseUser(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(claimed, qt.IsTrue)
 	finished, err := testDB.FinishCensusGrowthOp(targetApplied.ID, GrowthOpOutcome{
-		Status: GrowthOpApplied, Result: &GrowthOpResult{Added: 1}, ClearPayload: true,
+		Status: GrowthOpApplied, Result: &GrowthOpResult{Added: 1},
 	})
 	c.Assert(err, qt.IsNil)
 	c.Assert(finished, qt.IsTrue)

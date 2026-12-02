@@ -711,7 +711,10 @@ is due) debits the wallet within the request and reports `chargedCents`. When th
 for a user session of a self-paying organization, nothing is written and the answer is a 202 with
 `payment` (the top-up checkout) and `operationId`: once it is paid, the webhook applies the stored
 operation, and `GET /wallet/checkout/{sessionId}` reports it under `operation`. An API key or a
-managed organization never gets that checkout: its short wallet answers 402.
+managed organization never gets that checkout: its short wallet answers 402. A group update is
+billed for its net growth: the members it removes from a census offset those it adds. A newer
+checkout of the same kind replaces the requester's earlier pending one, unless that one completed
+with its payment still clearing: it stays and is applied once paid.
 
 A member upsert (`PUT /organizations/{org}/members`) whose edit turned into a creation, because
 the member was deleted concurrently, is guarded like a create: when that growth is refused (409,
