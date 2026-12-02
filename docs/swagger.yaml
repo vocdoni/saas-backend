@@ -1553,6 +1553,29 @@ definitions:
           $ref: '#/definitions/apicommon.RelayVoteRequest'
         type: array
     type: object
+  apicommon.RemoveCensusParticipantsRequest:
+    properties:
+      memberIds:
+        description: MemberIDs are the organization member IDs to remove from the
+          census
+        items:
+          type: string
+        type: array
+    type: object
+  apicommon.RemoveProcessCensusResponse:
+    properties:
+      errors:
+        items:
+          type: string
+        type: array
+      jobId:
+        type: string
+      removed:
+        description: |-
+          Removed is how many census participants the DELETE actually removed: an id naming nobody
+          does not count.
+        type: integer
+    type: object
   apicommon.SetProcessEndDateRequest:
     properties:
       endDate:
@@ -1689,12 +1712,6 @@ definitions:
         type: string
       payment:
         $ref: '#/definitions/apicommon.GrowthPayment'
-      removed:
-        description: |-
-          Removed is how many census participants the DELETE actually removed — an id naming nobody
-          does not count. Always present, like Added, so "none removed" is not indistinguishable from
-          a field the PUT simply never sets.
-        type: integer
     type: object
   apicommon.UpdateQuestionCensusRequest:
     properties:
@@ -6164,18 +6181,18 @@ paths:
         name: request
         required: true
         schema:
-          $ref: '#/definitions/apicommon.AddCensusParticipantsRequest'
+          $ref: '#/definitions/apicommon.RemoveCensusParticipantsRequest'
       produces:
       - application/json
       responses:
         "200":
           description: Members removed
           schema:
-            $ref: '#/definitions/apicommon.UpdateProcessCensusResponse'
+            $ref: '#/definitions/apicommon.RemoveProcessCensusResponse'
         "202":
           description: Members removed; maxCensusSize update enqueued
           schema:
-            $ref: '#/definitions/apicommon.UpdateProcessCensusResponse'
+            $ref: '#/definitions/apicommon.RemoveProcessCensusResponse'
         "400":
           description: Invalid input data
           schema:

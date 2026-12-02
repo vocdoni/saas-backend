@@ -108,18 +108,29 @@ type ValidateProcessCensusRequest struct {
 	Census     CensusSpec        `json:"census"`
 }
 
-// UpdateProcessCensusResponse is the result of PUT and DELETE /processes/{processId}/census: the
-// number of members added to or removed from the census synchronously, plus the async job id that
-// raises each published election's maxCensusSize on-chain (empty when no on-chain update was
-// needed).
+// UpdateProcessCensusResponse is the result of PUT /processes/{processId}/census: the number of
+// members added to the census synchronously, plus the async job id that raises each published
+// election's maxCensusSize on-chain (empty when no on-chain update was needed).
 type UpdateProcessCensusResponse struct {
 	GrowthChargeResponse
 	JobID  string   `json:"jobId,omitempty"`
 	Added  uint32   `json:"added"`
 	Errors []string `json:"errors,omitempty"`
-	// Removed is how many census participants the DELETE actually removed — an id naming nobody
-	// does not count. Always present, like Added, so "none removed" is not indistinguishable from
-	// a field the PUT simply never sets.
+}
+
+// RemoveCensusParticipantsRequest is the body of DELETE /processes/{processId}/census.
+type RemoveCensusParticipantsRequest struct {
+	// MemberIDs are the organization member IDs to remove from the census
+	MemberIDs []string `json:"memberIds"`
+}
+
+// RemoveProcessCensusResponse is the result of DELETE /processes/{processId}/census, with the async
+// job id of the resize the removal needed (see UpdateProcessCensusResponse).
+type RemoveProcessCensusResponse struct {
+	JobID  string   `json:"jobId,omitempty"`
+	Errors []string `json:"errors,omitempty"`
+	// Removed is how many census participants the DELETE actually removed: an id naming nobody
+	// does not count.
 	Removed uint32 `json:"removed"`
 }
 

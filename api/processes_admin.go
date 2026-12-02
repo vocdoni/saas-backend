@@ -1096,15 +1096,15 @@ func diffMemberIDs(previous, next []string) (added, removed []string) {
 //	@Accept			json
 //	@Produce		json
 //	@Security		BearerAuth
-//	@Param			processId	path		string									true	"Process ID"
-//	@Param			request		body		apicommon.AddCensusParticipantsRequest	true	"Member IDs to remove"
-//	@Success		200			{object}	apicommon.UpdateProcessCensusResponse	"Members removed"
-//	@Success		202			{object}	apicommon.UpdateProcessCensusResponse	"Members removed; maxCensusSize update enqueued"
-//	@Failure		400			{object}	errors.Error							"Invalid input data"
-//	@Failure		401			{object}	errors.Error							"Unauthorized"
-//	@Failure		404			{object}	errors.Error							"Process not found"
-//	@Failure		409			{object}	errors.Error							"Process is not published, or a member has already been signed for"
-//	@Failure		500			{object}	errors.Error							"Internal server error"
+//	@Param			processId	path		string										true	"Process ID"
+//	@Param			request		body		apicommon.RemoveCensusParticipantsRequest	true	"Member IDs to remove"
+//	@Success		200			{object}	apicommon.RemoveProcessCensusResponse		"Members removed"
+//	@Success		202			{object}	apicommon.RemoveProcessCensusResponse		"Members removed; maxCensusSize update enqueued"
+//	@Failure		400			{object}	errors.Error								"Invalid input data"
+//	@Failure		401			{object}	errors.Error								"Unauthorized"
+//	@Failure		404			{object}	errors.Error								"Process not found"
+//	@Failure		409			{object}	errors.Error								"Process is not published, or a member has already been signed for"
+//	@Failure		500			{object}	errors.Error								"Internal server error"
 //	@Router			/processes/{processId}/census [delete]
 func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -1123,13 +1123,13 @@ func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	var req apicommon.AddCensusParticipantsRequest
+	var req apicommon.RemoveCensusParticipantsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		errors.ErrMalformedBody.Withf("couldn't decode participant IDs").Write(w)
 		return
 	}
 	if len(req.MemberIDs) == 0 {
-		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Removed: 0})
+		apicommon.HTTPWriteJSON(w, &apicommon.RemoveProcessCensusResponse{Removed: 0})
 		return
 	}
 	if len(req.MemberIDs) > maxCensusRemoval {
@@ -1151,7 +1151,7 @@ func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if len(targetIDs) == 0 {
-		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Removed: 0})
+		apicommon.HTTPWriteJSON(w, &apicommon.RemoveProcessCensusResponse{Removed: 0})
 		return
 	}
 
@@ -1169,7 +1169,7 @@ func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 
 	// the participant rows actually deleted, not the ids submitted: an id naming nobody, or the
 	// same id twice, must not be reported as a removal
-	resp := &apicommon.UpdateProcessCensusResponse{Removed: uint32(removed)}
+	resp := &apicommon.RemoveProcessCensusResponse{Removed: uint32(removed)}
 	jobID, resizeErrs := a.resizeEmptiedQuestions(vp.OrgAddress, emptied)
 	resp.Errors = resizeErrs
 	if jobID != "" {
