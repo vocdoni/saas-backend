@@ -715,3 +715,28 @@ func TestHandleReconcilesDeadStatus(t *testing.T) {
 	c.Assert(got, qt.DeepEquals, []string{internal.HexBytes{7}.String() + ":PAUSED"}) // the mined record set it
 	c.Assert(confirmed, qt.Equals, 1)
 }
+
+// TestStallNeverResendsUnsent: a record left live without being sent (a crash or a failed reject
+// after BeforeSend) is never resent by the confirmer: it was refused, or its send never committed.
+func TestStallNeverResendsUnsent(t *testing.T) {
+	c := qt.New(t)
+	ledger, chain := newTestLedger(t)
+	txs := statusTxs("e", 1)
+	txs[0].Kind = db.OrgTxEndDate
+	submit := func() {
+		_, _ = ledger.Submit(context.Background(), Batch{
+			Org: testOrg, Txs: txs, Sign: signAs("e"),
+			BeforeSend: func([]db.OrgTx) error { panic("crash before the send") },
+		})
+	}
+	c.Assert(submit, qt.PanicMatches, "crash before the send")
+	live, err := testDB.LiveOrgTxs()
+	c.Assert(err, qt.IsNil)
+	c.Assert(live, qt.HasLen, 1)
+	c.Assert(live[0].SignedTx, qt.HasLen, 0)
+
+	chain.set(func(f *fakeChain) { f.height = stallBlocks })
+	ledger.tick()
+	c.Assert(chain.sentTxs(), qt.HasLen, 0)
+	c.Assert(stored(c, live[0]).State, qt.Equals, db.OrgTxLive)
+}

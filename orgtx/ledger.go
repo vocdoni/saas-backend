@@ -180,7 +180,12 @@ func (l *Ledger) Submit(ctx context.Context, b Batch) ([]Outcome, error) {
 	if err := hold.Err(); err != nil {
 		return nil, errors.ErrOrgTxBusy.WithErr(err)
 	}
-	if err := l.cfg.DB.InsertOrgTxs(recs); err != nil {
+	// stored without their bytes: the confirmer resends only what send stores right before sending
+	unsent := slices.Clone(recs)
+	for i := range unsent {
+		unsent[i].SignedTx = nil
+	}
+	if err := l.cfg.DB.InsertOrgTxs(unsent); err != nil {
 		if errors.Is(err, db.ErrConflict) {
 			return nil, errors.ErrOrgTxBusy.WithErr(err)
 		}
@@ -235,7 +240,8 @@ func (l *Ledger) refuseBusy(b Batch) error {
 	return nil
 }
 
-// send sends recs (their SignedTx) in node batches. A refused item dies alone: the items after it were
+// send stores the SignedTx of recs, chunk by chunk right before sending it, and sends them in node
+// batches. A refused item dies alone: the items after it were
 // not sent, so they move down one nonce and go again (publish retries them in its own rounds instead).
 // Items that cannot be sent die; items that may have reached the node stay live.
 func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx) []Outcome {
@@ -247,8 +253,14 @@ func (l *Ledger) send(ctx context.Context, b Batch, recs []db.OrgTx) []Outcome {
 		}
 		to := min(from+maxBatchTxs, len(recs))
 		stxs := make([][]byte, to-from)
+		chunk := make([]db.OrgTx, to-from)
 		for k := range stxs {
-			stxs[k] = out[from+k].Record.SignedTx
+			stxs[k], chunk[k] = out[from+k].Record.SignedTx, out[from+k].Record
+		}
+		if err := l.cfg.DB.SetOrgTxsSignedTx(chunk); err != nil {
+			log.Warnw("could not store org txs about to be sent", "org", b.Org.Hex(), "error", err)
+			l.rejectOutcomes(out[from:], "")
+			break
 		}
 		results, err := l.cfg.Chain.SubmitSignedTxBatch(stxs)
 		if err != nil || len(results) != to-from {
