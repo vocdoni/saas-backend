@@ -1053,8 +1053,8 @@ func publishSendError(err error) error {
 }
 
 // heldRecords returns, for each held question, the live ledger record at its records' nonce: the
+// one Resubmit re-signs. One that settled meanwhile is resolved again by the next attempt; a
 // question with none live (sent before the ledger, or its record died) gets one (adoptPublishTxs).
-// question that never had one (sent before the ledger) gets one (adoptPublishTxs).
 func (pw *publishWorker) heldRecords(held []*db.VotingProcessQuestion) ([]db.OrgTx, error) {
 	if len(held) == 0 {
 		return nil, nil
