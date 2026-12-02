@@ -1180,7 +1180,7 @@ definitions:
     properties:
       balanceCents:
         description: BalanceCents is the payer's wallet balance, ShortfallCents what
-          DueCents exceeds it by.
+          TotalDueCents exceeds it by.
         type: integer
       censusSize:
         description: CensusSize is the projected size the quote was computed for.
@@ -1202,9 +1202,18 @@ definitions:
           ProcessID is the process whose envelope is exceeded. A memberbase change can reach the
           census of several processes, so it names the one to buy headroom for.
         type: string
+      processes:
+        description: |-
+          Processes is every process the growth reaches with something due, ProcessID first, and
+          TotalDueCents their sum: what paying for the growth debits.
+        items:
+          $ref: '#/definitions/apicommon.ProcessGrowthDue'
+        type: array
       shortfallCents:
         type: integer
       totalCents:
+        type: integer
+      totalDueCents:
         type: integer
     type: object
   apicommon.ProcessCheckoutRequest:
@@ -1225,6 +1234,15 @@ definitions:
       currency:
         type: string
       sessionId:
+        type: string
+    type: object
+  apicommon.ProcessGrowthDue:
+    properties:
+      censusSize:
+        type: integer
+      dueCents:
+        type: integer
+      processId:
         type: string
     type: object
   apicommon.ProcessParticipantEntry:

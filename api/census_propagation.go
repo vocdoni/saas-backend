@@ -8,7 +8,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/db"
-	"github.com/vocdoni/saas-backend/errors"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/log"
 )
@@ -159,62 +158,21 @@ func (a *API) preflightCensusGrowth(org *db.Organization, censusIDs []string, co
 	if len(censusIDs) == 0 || count == 0 {
 		return nil
 	}
-	// the processes built on these censuses, and which still take votes, read once for all of them.
-	// Only what the growth reaches on chain is priced: a process with a question accepting votes,
-	// the ones propagation resizes. An ended election never grows, and pricing it would refuse
-	// every member from then on. A draft — paid or not, held by a credit-back — is never priced
-	// here: its publish debit prices the census it publishes, under this same lock, and charges the
-	// difference from what it already paid (debitProcessWallet). Its mined questions, if an earlier
-	// publish got that far, take votes and are priced.
-	processes, err := a.db.VotingProcessesByCensus(censusIDs)
+	bill, err := a.censusGrowthBill(growthScope{org: org, censusIDs: censusIDs, count: count})
 	if err != nil {
-		return fmt.Errorf("could not resolve the processes of the censuses: %w", err)
+		return err
 	}
-	// A publish in flight builds every election it has yet to mine from the census it stored
-	// before releasing this lock, and nothing resizes those once mined: a member added now would be
-	// in the census and the CSP, but not in their maxCensusSize. The worker only drops the claim
-	// once every question is persisted live (SetVotingProcessPublished after the last
-	// SetQuestionPublished), so "claimed" covers the whole window, mined questions included.
-	for i := range processes {
-		if processes[i].PublishInProgress() {
-			return errors.ErrPublishInProgress.Withf(
-				"a publish of process %s is in progress; retry once it completes", processes[i].ID.Hex())
-		}
+	// the refusal is the 402 the census routes answer, naming the process: the organization
+	// buys the headroom with POST /processes/{processId}/census/checkout and retries
+	if err := a.growthBillError(bill); err != nil {
+		return err
 	}
-	ongoing, err := a.db.OngoingQuestionsOfProcesses(processes)
-	if err != nil {
-		return fmt.Errorf("could not resolve the ongoing questions of the censuses: %w", err)
-	}
-	live := make(map[bson.ObjectID]bool, len(ongoing))
-	for _, q := range ongoing {
-		live[q.ProcessID] = true
-	}
-	// a stored-ongoing question of a process past its end date (plus db.EndGrace) is not live: the
-	// CSP signs no one there, and statussync only marks it ended when something reads it
-	now := time.Now()
-	priced := make(map[bson.ObjectID][]*db.VotingProcess, len(censusIDs))
-	for i := range processes {
-		if live[processes[i].ID] && processes[i].TakesVotes(now) {
-			priced[processes[i].CensusID] = append(priced[processes[i].CensusID], &processes[i])
-		}
-	}
-	for _, censusID := range censusIDs {
-		census, err := a.db.Census(censusID)
-		if stderrors.Is(err, db.ErrNotFound) {
-			// deleted while still linked (a draft reaped under a concurrent read): it cannot grow
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("could not load census %s: %w", censusID, err)
-		}
-		// the refusal is the 402 the census routes answer, naming the process: the organization
-		// buys the headroom with POST /processes/{processId}/census/checkout and retries
-		for _, vp := range priced[census.ID] {
-			if err := a.censusGrowthPaymentError(censusGrowth{vp: vp, census: census, org: org, by: int64(count)}); err != nil {
-				return err
-			}
-		}
-	}
+	return a.signerPreflight(org)
+}
+
+// signerPreflight proves the organization's chain signer can be restored, before a write whose
+// on-chain resize needs it.
+func (a *API) signerPreflight(org *db.Organization) error {
 	if _, err := account.OrganizationSigner(a.secret, org.SignerSeedValue(), org.Nonce); err != nil {
 		return fmt.Errorf("could not restore organization signer: %w", err)
 	}

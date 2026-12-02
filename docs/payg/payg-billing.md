@@ -714,7 +714,8 @@ the upsert does not add it, since it now exists: add it with `PUT /processes/{id
 
 Growth past that price answers **402** (40178) with a `ProcessCensusGrowthQuote`
 (`{lines, totalCents, paidCents, dueCents, censusSize, currency, balanceCents, shortfallCents}`:
-`shortfallCents` is what the payer's wallet lacks of `dueCents`) rather than a flat refusal, and
+`shortfallCents` is what the payer's wallet lacks of `totalDueCents`, the sum due over every
+process the growth reaches) rather than a flat refusal, and
 `POST /processes/{processId}/census/checkout {censusSize, returnURL, locale}` sells exactly that
 difference, for every payer, from the wallet:
 

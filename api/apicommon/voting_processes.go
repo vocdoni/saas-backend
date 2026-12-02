@@ -228,8 +228,8 @@ type ProcessCheckoutResponse struct {
 
 // ProcessCensusGrowthQuote is the 402 payload of a census that would grow a published
 // process past the price it was paid for: the projected quote at the requested size, what is
-// already covered, the difference the organization has to buy, and how much of it the payer's
-// wallet lacks. Raise the envelope with POST /processes/{processId}/census/checkout, then retry
+// already covered, the difference the organization has to buy, and how much of the whole growth
+// the payer's wallet lacks. Raise the envelope with POST /processes/{processId}/census/checkout, then retry
 // the request that was refused.
 type ProcessCensusGrowthQuote struct {
 	// ProcessID is the process whose envelope is exceeded. A memberbase change can reach the
@@ -243,9 +243,20 @@ type ProcessCensusGrowthQuote struct {
 	// CensusSize is the projected size the quote was computed for.
 	CensusSize int64  `json:"censusSize"`
 	Currency   string `json:"currency"`
-	// BalanceCents is the payer's wallet balance, ShortfallCents what DueCents exceeds it by.
+	// BalanceCents is the payer's wallet balance, ShortfallCents what TotalDueCents exceeds it by.
 	BalanceCents   pricing.Cents `json:"balanceCents"`
 	ShortfallCents pricing.Cents `json:"shortfallCents"`
+	// Processes is every process the growth reaches with something due, ProcessID first, and
+	// TotalDueCents their sum: what paying for the growth debits.
+	Processes     []ProcessGrowthDue `json:"processes"`
+	TotalDueCents pricing.Cents      `json:"totalDueCents"`
+}
+
+// ProcessGrowthDue is what a census growth leaves due on one process it reaches.
+type ProcessGrowthDue struct {
+	ProcessID  string        `json:"processId"`
+	DueCents   pricing.Cents `json:"dueCents"`
+	CensusSize int64         `json:"censusSize"`
 }
 
 // ProcessPaymentRequired is the 402 (40178) payload of a publish the organization's wallet does

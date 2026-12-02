@@ -127,3 +127,30 @@ func TestSignedVoterGuardPastEndDate(t *testing.T) {
 		organizationMembersURL(org.String()))
 	c.Assert(errResp.Code, qt.Equals, errors.ErrCensusMemberAlreadySignedFor.Code)
 }
+
+// TestGrowthRefusalListsEveryProcess (AC6, bill): a member added to the auto group reaches two
+// live processes. The 402 still names the first, and lists both with their sum and what the wallet lacks for it.
+func TestGrowthRefusalListsEveryProcess(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "twoprocessgrowth")
+	org := testCreateProvisionedOrganization(t, token)
+	ids := memberIDs(postOrgMembers(t, token, org, newOrgMembers(growthTierEnd)...))
+	first := publishPaidGrowthProcess(t, token, org, ids, growthProcess{})
+	second := publishPaidGrowthProcess(t, token, org, ids, growthProcess{})
+	due := growthCents(t, growthTierEnd+1) - growthCents(t, growthTierEnd)
+	fundWallet(t, org, due)
+
+	refusal := requestAndParseWithAssertCode[censusGrowthRefusal](http.StatusPaymentRequired, t, http.MethodPut,
+		token, newOrgMember(), organizationMembersURL(org.String()))
+	c.Assert(refusal.Data.Processes, qt.HasLen, 2)
+	c.Assert(refusal.Data.ProcessID, qt.Equals, refusal.Data.Processes[0].ProcessID)
+	got := []string{refusal.Data.Processes[0].ProcessID, refusal.Data.Processes[1].ProcessID}
+	c.Assert(got, qt.ContentEquals, []string{first, second})
+	for _, p := range refusal.Data.Processes {
+		c.Assert(p.DueCents, qt.Equals, due)
+		c.Assert(p.CensusSize, qt.Equals, int64(growthTierEnd+1))
+	}
+	c.Assert(refusal.Data.TotalDueCents, qt.Equals, 2*due)
+	c.Assert(refusal.Data.BalanceCents, qt.Equals, due)
+	c.Assert(refusal.Data.ShortfallCents, qt.Equals, due)
+}
