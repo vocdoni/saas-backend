@@ -29,6 +29,8 @@ type fakePaymentGW struct {
 	sessions map[string]*stripe.PaymentSessionInfo
 	created  []*stripe.PaymentSessionParams
 	expired  []string
+	// expireCalls is every ExpirePaymentSession call, refused ones included
+	expireCalls []string
 	// expireErr, when set, makes ExpirePaymentSession fail (Stripe unreachable)
 	expireErr error
 	// createErr, when set, makes CreatePaymentSession fail (Stripe unreachable)
@@ -97,6 +99,7 @@ func (f *fakePaymentGW) setSessionStatus(sessionID string, status stripe.Session
 func (f *fakePaymentGW) ExpirePaymentSession(sessionID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.expireCalls = append(f.expireCalls, sessionID)
 	if f.expireErr != nil {
 		return f.expireErr
 	}

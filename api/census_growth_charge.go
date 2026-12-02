@@ -214,11 +214,13 @@ func (a *API) dropReplacedGrowthOps(c growthCheckout) {
 			continue
 		}
 		// Stripe expired it on its own and its webhook has not landed yet: drop the op
-		if session, rerr := a.paymentGW.GetPaymentSession(old.SessionID); rerr == nil && session.Status == stripe.SessionStatusExpired {
+		session, rerr := a.paymentGW.GetPaymentSession(old.SessionID)
+		if rerr == nil && session.Status == stripe.SessionStatusExpired {
 			expired[old.SessionID] = true
 			continue
 		}
-		log.Infow("replaced census growth checkout kept", "operationId", old.ID.Hex(), "sessionId", old.SessionID, "error", err)
+		log.Infow("replaced census growth checkout kept", "operationId", old.ID.Hex(), "sessionId", old.SessionID,
+			"error", err, "readError", rerr)
 		params.Keep = append(params.Keep, old.ID)
 	}
 	dropped, err := a.db.DropPendingCensusGrowthOps(params)

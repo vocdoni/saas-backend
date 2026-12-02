@@ -245,7 +245,7 @@ func TestGrowthCheckoutExpired(t *testing.T) {
 	first := f.createMember(t, newOrgMember())
 	second := f.createMember(t, newOrgMember())
 	c.Assert(growthOp(c, first.OperationID).Status, qt.Equals, db.GrowthOpDropped)
-	c.Assert(f.fake.expired, qt.DeepEquals, []string{first.Payment.SessionID}) // expired once
+	c.Assert(f.fake.expireCalls, qt.DeepEquals, []string{first.Payment.SessionID}) // expired once
 
 	c.Assert(postSignedStripeEvent(t, testWebhookSecret, "evt_growth_expired", "checkout.session.expired",
 		f.session(second.GrowthChargeResponse, "unpaid")), qt.Equals, http.StatusOK)
@@ -297,6 +297,9 @@ func TestGrowthCheckoutReplacedExpireFails(t *testing.T) {
 	c.Assert(growthOp(c, second.OperationID).Status, qt.Equals, db.GrowthOpDropped)
 	c.Assert(growthOp(c, third.OperationID).Status, qt.Equals, db.GrowthOpPending)
 	c.Assert(f.fake.expired, qt.DeepEquals, []string{first.Payment.SessionID})
+	// the failed try, then one call per replaced session
+	c.Assert(f.fake.expireCalls, qt.DeepEquals,
+		[]string{first.Payment.SessionID, first.Payment.SessionID, second.Payment.SessionID})
 }
 
 // TestGrowthCheckoutRetriesAfterAFailedDebit (AC6, AC15): a member reaching two processes, and a
