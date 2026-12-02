@@ -225,7 +225,7 @@ func voteReason(in voteReasonInput) VoteReason {
 //	@Param			request		body		handlers.AuthRequest	true	"Step 0 body; step 1 uses AuthChallengeRequest (see description)"
 //	@Success		200			{object}	handlers.AuthResponse
 //	@Failure		400			{object}	errors.Error	"Bad input, send limit (40017), no anonymous voting, or no SMS/email provider (40025)"
-//	@Failure		401			{object}	errors.Error	"Invalid authentication data, cooldown not reached, or invalid challenge"
+//	@Failure		401			{object}	errors.Error	"Unpublished or canceled process, bad auth data, cooldown not reached, or bad challenge"
 //	@Failure		404			{object}	errors.Error	"Process, census, or organization not found"
 //	@Failure		500			{object}	errors.Error	"Internal server error"
 //	@Failure		503			{object}	errors.Error	"Password- or phone-hashing capacity exhausted, retry later (50302)"
@@ -249,7 +249,30 @@ func (c *CSPHandlers) ProcessAuthHandler(w http.ResponseWriter, r *http.Request)
 		errors.ErrUnauthorized.Withf("process is not published").Write(w)
 		return
 	}
+	if c.refuseCanceledProcess(w, vp) {
+		return
+	}
 	c.handleAuthStep(w, r, step, anchor, vp.CensusID.Hex())
+}
+
+// refuseCanceledProcess writes a 401 and returns true when every question of the process is
+// canceled: no election can open again, so a challenge would only burn the voter's email/SMS allowance.
+func (c *CSPHandlers) refuseCanceledProcess(w http.ResponseWriter, vp *db.VotingProcess) bool {
+	questions, err := c.mainDB.QuestionsByProcess(vp.ID)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return true
+	}
+	if len(questions) == 0 {
+		return false
+	}
+	for i := range questions {
+		if questions[i].Status != db.QuestionStatusCanceled {
+			return false
+		}
+	}
+	errors.ErrUnauthorized.Withf("process is canceled").Write(w)
+	return true
 }
 
 // ProcessAuthResendHandler godoc
@@ -268,7 +291,7 @@ func (c *CSPHandlers) ProcessAuthHandler(w http.ResponseWriter, r *http.Request)
 //	@Param			request		body		handlers.AuthResendRequest	true	"Resend request with auth token and contact data"
 //	@Success		200			{object}	handlers.AuthResponse
 //	@Failure		400			{object}	errors.Error	"Bad body/token/contact, verified token, limit (40017), or no SMS/email provider (40025)"
-//	@Failure		401			{object}	errors.Error	"Invalid/expired token, token not belonging to the process, or contact mismatch"
+//	@Failure		401			{object}	errors.Error	"Canceled process, invalid/expired token, token of another process, or contact mismatch"
 //	@Failure		404			{object}	errors.Error	"Census or organization not found"
 //	@Failure		500			{object}	errors.Error	"Internal server error"
 //	@Failure		503			{object}	errors.Error	"Phone-hashing capacity exhausted, retry later (50302)"
@@ -280,6 +303,9 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 	}
 	vp, ok := c.getVotingProcess(w, oid)
 	if !ok {
+		return
+	}
+	if c.refuseCanceledProcess(w, vp) {
 		return
 	}
 	var req AuthResendRequest

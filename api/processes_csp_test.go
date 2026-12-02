@@ -536,6 +536,29 @@ func assertVotable(c *qt.C, q handlers.ProcessQuestionStatus, reason handlers.Vo
 	c.Assert(q.CanVote, qt.Equals, canVote)
 }
 
+// TestProcessCSPAuthCanceledProcess asserts that a process whose questions are all canceled sends
+// no challenge: step 0 and resend are refused before any email is spent.
+func TestProcessCSPAuthCanceledProcess(t *testing.T) {
+	c := qt.New(t)
+	f := setupRelayVoting(t, 2)
+	questions, err := testDB.QuestionsByProcess(objectID(c, f.pid))
+	c.Assert(err, qt.IsNil)
+	c.Assert(questions, qt.HasLen, 2)
+	for i := range questions {
+		c.Assert(testDB.SetQuestionStatus(questions[i].ID, db.QuestionStatusCanceled), qt.IsNil)
+	}
+
+	apiErr := requestAndExpectError(t, http.MethodPost, "", &handlers.AuthRequest{Name: "Relay", Surname: "Voter"},
+		"processes", f.pid, "auth", "0")
+	c.Assert(apiErr.Code, qt.Equals, errors.ErrUnauthorized.Code)
+	c.Assert(apiErr.Error(), qt.Contains, "process is canceled")
+
+	apiErr = requestAndExpectError(t, http.MethodPost, "", &handlers.AuthResendRequest{AuthToken: f.authToken},
+		"processes", f.pid, "auth", "resend")
+	c.Assert(apiErr.Code, qt.Equals, errors.ErrUnauthorized.Code)
+	c.Assert(apiErr.Error(), qt.Contains, "process is canceled")
+}
+
 // TestProcessCSPCheckVotableNow asserts that /check reports votableNow and reason per question.
 // It edits the stored state the CSP authorizes from through testDB, not on-chain status txs.
 func TestProcessCSPCheckVotableNow(t *testing.T) {
