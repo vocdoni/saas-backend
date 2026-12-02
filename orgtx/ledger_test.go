@@ -389,7 +389,10 @@ func TestResubmit(t *testing.T) {
 	ran := false
 	_, err = ledger.Resubmit(context.Background(), Batch{
 		Org: testOrg, Txs: []PreparedTx{{Kind: db.OrgTxPublish}}, Sign: signAs("t"),
-		BeforeSend: func([]db.OrgTx) error { ran = true; return testDB.RejectOrgTxs([]bson.ObjectID{stale.ID}, db.OrgTxRejected, "") },
+		BeforeSend: func([]db.OrgTx) error {
+			ran = true
+			return testDB.RejectOrgTxs([]bson.ObjectID{stale.ID}, db.OrgTxRejected, "")
+		},
 	}, []db.OrgTx{stale})
 	c.Assert(ran, qt.IsTrue)
 	c.Assert(err, qt.Equals, errResubmitStale)
