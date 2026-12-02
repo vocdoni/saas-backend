@@ -30,10 +30,15 @@ type growthCheckoutFixture struct {
 	fake  *fakePaymentGW
 }
 
+// growthFixtureSessions gives each growth fixture its own block of fake checkout session ids.
+var growthFixtureSessions atomic.Int64
+
 func newGrowthCheckoutFixture(t *testing.T, password string) growthCheckoutFixture {
 	t.Helper()
 	c := qt.New(t)
 	fake := installFakePaymentGW(t)
+	// ops of earlier tests stay stored, and their session ids are unique across the collection
+	fake.seq = int(growthFixtureSessions.Add(1000))
 	installStripeWebhookService(t)
 	token := testCreateUser(t, password)
 	org := testCreateProvisionedOrganization(t, token)
