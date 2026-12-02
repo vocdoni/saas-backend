@@ -1598,6 +1598,16 @@ func (a *API) changeQuestionsStatus(
 	for i := range published {
 		ids[i] = published[i].ID
 	}
+	// a drain outranks a pending change, as Submit checks: its cause is often one of these targets
+	draining, err := a.db.OrgTxDraining(vp.OrgAddress)
+	if err != nil {
+		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
+		return
+	}
+	if draining {
+		writeAPIError(w, orgtx.ErrDraining)
+		return
+	}
 	busy, err := a.db.HasUnappliedOrgTx(ids, false)
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
