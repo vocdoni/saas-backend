@@ -725,4 +725,17 @@ func TestProcessCSPCheckVotableNow(t *testing.T) {
 		assertVotable(c, got[f.processIDs[0].String()], handlers.VoteReasonSignatureLimitReached, true)
 		assertVotable(c, got[f.processIDs[1].String()], "", true)
 	})
+
+	t.Run("already voted", func(t *testing.T) {
+		c := qt.New(t)
+		f := setupRelayVoting(t, 2)
+		voted := f.processIDs[0]
+		testRelayVoteRequest(t, f.voter, voted, f.proofFor(t, voted), []byte("[\"1\"]"), nil)
+		// clients read canVote as "this question is for you": a cast vote must not turn it off (#787)
+		got := checkVotable(t, f.pid, f.authToken)
+		c.Assert(got, qt.HasLen, 2)
+		for _, q := range got {
+			c.Assert(q.CanVote, qt.IsTrue, qt.Commentf("question %s", q.QuestionID))
+		}
+	})
 }
