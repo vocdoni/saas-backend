@@ -564,8 +564,7 @@ func (a *API) reversePublishDebit(processID bson.ObjectID) error {
 			"txHashes", publishTxHashes(questions))
 		return nil
 	}
-	// HasMinedElections also covers an election that mined but whose id never reached its question
-	if anyMined(questions) || vp.HasMinedElections {
+	if paidElectionsMined(vp, questions) {
 		return nil
 	}
 	org, err := a.db.Organization(vp.OrgAddress)

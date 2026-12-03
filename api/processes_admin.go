@@ -139,9 +139,8 @@ func (a *API) deleteDraftProcess(vp *db.VotingProcess, teardown *orgTeardown) er
 	if res.unresolved {
 		return errPublishNotSettled
 	}
-	// the flag is set before a mined election id is stored, so it also covers an election whose
-	// id never reached its question
-	if anyMined(questions) || current.HasMinedElections {
+	// a draft with only its unbilled parent election on chain is refunded like any other
+	if paidElectionsMined(current, questions) {
 		if teardown == nil {
 			return errors.ErrProcessPartiallyPublished
 		}

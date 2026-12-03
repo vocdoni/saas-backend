@@ -25,7 +25,23 @@ const (
 	OrgTxEndDate OrgTxKind = "endDate"
 	// OrgTxCensusSize is a SET_PROCESS_CENSUS tx; Target is the new census size.
 	OrgTxCensusSize OrgTxKind = "censusSize"
+	// OrgTxParentPublish is the NEW_PROCESS tx of a process's metadata-only parent election; Target
+	// is its metadata URL.
+	OrgTxParentPublish OrgTxKind = "parentPublish"
+	// OrgTxParentStatus is a SET_PROCESS_STATUS tx of a process's parent election; Target is the status.
+	OrgTxParentStatus OrgTxKind = "parentStatus"
 )
+
+// IsPublish reports whether the kind creates an election.
+func (k OrgTxKind) IsPublish() bool {
+	return k == OrgTxPublish || k == OrgTxParentPublish
+}
+
+// SettlesOwnJob reports whether the worker that sent a tx of this kind writes its job: the ledger
+// only settles its nonce.
+func (k OrgTxKind) SettlesOwnJob() bool {
+	return k.IsPublish()
+}
 
 // OrgTxState is where an OrgTx is in its life: live until the chain settles it as mined or dead.
 type OrgTxState string
@@ -72,7 +88,9 @@ type OrgTx struct {
 	Kind            OrgTxKind     `bson:"kind"`
 	JobID           string        `bson:"jobId,omitempty"`
 	ProcessID       bson.ObjectID `bson:"processId,omitempty"`
-	QuestionID      bson.ObjectID `bson:"questionId,omitempty"`
+	// QuestionID is the question whose election the tx changes, or the process's own id for its
+	// parent election, so the pending-change checks cover the parent too.
+	QuestionID bson.ObjectID `bson:"questionId,omitempty"`
 	// Target is the value the tx sets, as its Kind says.
 	Target     string          `bson:"target,omitempty"`
 	State      OrgTxState      `bson:"state"`
@@ -224,6 +242,43 @@ func (ms *MongoStorage) HasLaterMinedEndDate(questionIDs []bson.ObjectID, end ti
 		return false, fmt.Errorf("failed to look for later end date org txs: %w", err)
 	}
 	return n > 0, nil
+}
+
+// ParentPublishOrgTx returns the newest live or mined parent election record of a process, or nil:
+// a publish waits for it instead of sending a second parent, which could mine too.
+func (ms *MongoStorage) ParentPublishOrgTx(processID bson.ObjectID) (*OrgTx, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	var rec OrgTx
+	err := ms.orgTxs.FindOne(ctx, bson.M{
+		"questionId": processID, "kind": OrgTxParentPublish,
+		"state": bson.M{"$in": bson.A{OrgTxLive, OrgTxMined}},
+	}, options.FindOne().SetSort(bson.D{{Key: "nonce", Value: -1}})).Decode(&rec)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to find the parent publish org tx: %w", err)
+	}
+	return &rec, nil
+}
+
+// DeadParentPublishOrgTx returns the oldest dead parent election record of a process carrying
+// metadataURL, or nil: one that expired in the indexer's lag may still have mined its election.
+func (ms *MongoStorage) DeadParentPublishOrgTx(processID bson.ObjectID, metadataURL string) (*OrgTx, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	var rec OrgTx
+	err := ms.orgTxs.FindOne(ctx, bson.M{
+		"questionId": processID, "kind": OrgTxParentPublish, "state": OrgTxDead, "target": metadataURL,
+	}, options.FindOne().SetSort(bson.D{{Key: "nonce", Value: 1}})).Decode(&rec)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to find a dead parent publish org tx: %w", err)
+	}
+	return &rec, nil
 }
 
 // LiveOrgTxs returns every live record, by organization and nonce.

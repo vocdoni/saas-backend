@@ -26,8 +26,8 @@ require (
 	github.com/vocdoni/go-blindsecp256k1 v0.2.0
 	github.com/xlzd/gotp v0.1.0
 	go.mongodb.org/mongo-driver/v2 v2.9.2
-	go.vocdoni.io/dvote v1.10.2-0.20261007150445-b55638102456
-	go.vocdoni.io/proto v1.17.0
+	go.vocdoni.io/dvote v1.10.2-0.20261008143742-667a67b06b33
+	go.vocdoni.io/proto v1.17.1-0.20261008135750-04e7afe6fe2b
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sync v0.24.0
 	google.golang.org/protobuf v1.36.12

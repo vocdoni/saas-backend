@@ -194,6 +194,8 @@ type API struct {
 	relayTxQueue *txQueue
 	orgTxLocks   *orgTxMutex
 	heldTxJobs   *heldTxJobs
+	// ledgerFollowUps holds the ledger jobs whose follow-up batch (ledgerJob.then) is still to send
+	ledgerFollowUps sync.Map
 	// ledger hands out organization nonces and confirms org txs (orgtx); nil without an account
 	ledger *orgtx.Ledger
 	// walletLocks serializes charges against one integrator's prepaid wallet
@@ -276,8 +278,12 @@ func (a *API) startLedger() {
 		Reconcile:    a.enqueueReconcile, // unthrottled: a dead tx is rare and must converge now
 		ResendCensus: a.resendCensusResize,
 		Paused:       func() bool { return a.maintenance.Active(time.Now()) },
-		Hold:         a.heldTxJobs.hold,
-		Release:      a.heldTxJobs.release,
+		FollowingUp: func(jobID string) bool {
+			_, ok := a.ledgerFollowUps.Load(jobID)
+			return ok
+		},
+		Hold:    a.heldTxJobs.hold,
+		Release: a.heldTxJobs.release,
 	})
 	// the previous process's jobs go stale only after db.TxJobStaleAfter: retry a slow start
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -324,6 +330,17 @@ func (a *API) enqueueReconcileIfStale(q *db.VotingProcessQuestion) {
 		return
 	}
 	a.enqueueReconcile(q.UpstreamID, q.Status)
+}
+
+// enqueueParentReconcileIfStale is enqueueReconcileIfStale for a process's parent election.
+func (a *API) enqueueParentReconcileIfStale(vp *db.VotingProcess) {
+	if a.statusSyncer == nil || len(vp.UpstreamID) == 0 {
+		return
+	}
+	if !vp.UpstreamSyncedAt.IsZero() && time.Since(vp.UpstreamSyncedAt) < statusReconcileMinAge {
+		return
+	}
+	a.enqueueReconcile(vp.UpstreamID, vp.UpstreamStatus)
 }
 
 // New creates a new API HTTP server. It does not start the server. Use Start() for that.

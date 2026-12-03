@@ -50,30 +50,60 @@ func waitForElectionStatus(t *testing.T, address internal.HexBytes, accepted ...
 	c.Fatalf("election %s never reached status %v (last seen %q)", address.String(), accepted, lastStatus)
 }
 
+// testVoteHashes are the metadata hashes a vote envelope attests: its election's and, as
+// parentMetadataHash, its parent election's.
+type testVoteHashes struct {
+	metadata, parent []byte
+}
+
+// testStoredVoteHashes returns the hashes stored for the question published as processID, as a
+// voting client attests the ones it read: the question's and its process's parent election's.
+// Processes that are not questions attest none.
+func testStoredVoteHashes(t *testing.T, processID internal.HexBytes) testVoteHashes {
+	t.Helper()
+	question, err := testDB.QuestionByUpstreamID(processID)
+	if err != nil {
+		return testVoteHashes{}
+	}
+	hashes := testVoteHashes{metadata: question.MetadataHash}
+	if len(question.ParentUpstreamID) > 0 {
+		vp, err := testDB.VotingProcess(question.ProcessID)
+		qt.Assert(t, err, qt.IsNil)
+		hashes.parent = vp.MetadataHash
+	}
+	return hashes
+}
+
 // testSignVoteTx builds a vote envelope for processID and signs it as the voter would,
 // returning the marshaled models.SignedTx the relay endpoints take as their payload. The
-// envelope attests the metadata hash stored for the question published as processID, as a
-// voting client attests the one it read; processes that are not questions attest none.
+// envelope attests the stored hashes (testStoredVoteHashes).
 func testSignVoteTx(t *testing.T, signer *ethereum.SignKeys, processID internal.HexBytes,
 	proof *models.Proof, votePackage, memo []byte,
 ) internal.HexBytes {
 	t.Helper()
-	var metadataHash []byte
-	if question, err := testDB.QuestionByUpstreamID(processID); err == nil {
-		metadataHash = question.MetadataHash
-	}
-	return testSignVoteTxWithMetadataHash(t, signer, processID, proof, votePackage, memo, metadataHash)
+	return testSignVoteTxWithHashes(t, signer, processID, proof, votePackage, memo, testStoredVoteHashes(t, processID))
 }
 
-// testSignVoteTxWithMetadataHash is testSignVoteTx attesting the given metadata hash.
+// testSignVoteTxWithMetadataHash is testSignVoteTx attesting the given election metadata hash
+// (and the stored parent hash).
 func testSignVoteTxWithMetadataHash(t *testing.T, signer *ethereum.SignKeys, processID internal.HexBytes,
 	proof *models.Proof, votePackage, memo, metadataHash []byte,
+) internal.HexBytes {
+	t.Helper()
+	hashes := testStoredVoteHashes(t, processID)
+	hashes.metadata = metadataHash
+	return testSignVoteTxWithHashes(t, signer, processID, proof, votePackage, memo, hashes)
+}
+
+// testSignVoteTxWithHashes is testSignVoteTx attesting the given hashes.
+func testSignVoteTxWithHashes(t *testing.T, signer *ethereum.SignKeys, processID internal.HexBytes,
+	proof *models.Proof, votePackage, memo []byte, hashes testVoteHashes,
 ) internal.HexBytes {
 	t.Helper()
 	c := qt.New(t)
 	tx := &models.Tx{Payload: &models.Tx_Vote{Vote: &models.VoteEnvelope{
 		ProcessId: processID.Bytes(), Nonce: internal.RandomBytes(16), Proof: proof, VotePackage: votePackage,
-		Memo: memo, MetadataHash: metadataHash,
+		Memo: memo, MetadataHash: hashes.metadata, ParentMetadataHash: hashes.parent,
 	}}}
 	txBytes, err := proto.Marshal(tx)
 	c.Assert(err, qt.IsNil)
@@ -468,23 +498,6 @@ func TestVoteNullifierIgnoresClientNullifier(t *testing.T) {
 	c.Assert(voter, qt.IsNil)
 }
 
-// metaProcessOf returns the meta.process block a metadata document carries for a process's title
-// and description, in the shape decoding the document into any yields.
-func metaProcessOf(title, description db.MultiLangString) map[string]any {
-	toAny := func(text db.MultiLangString) map[string]any {
-		m := make(map[string]any, len(text))
-		for lang, value := range text {
-			m[lang] = value
-		}
-		return m
-	}
-	process := map[string]any{"title": toAny(title)}
-	if len(description) > 0 {
-		process["description"] = toAny(description)
-	}
-	return process
-}
-
 // optInMetadataHash opts a process request in to committing its metadata hash on chain.
 func optInMetadataHash(req *apicommon.CreateVotingProcessRequest) { req.CommitMetadataHash = true }
 
@@ -505,12 +518,13 @@ func TestProcessMetadataHash(t *testing.T) {
 		c.Assert(code, qt.Equals, http.StatusOK, comment)
 		want := sha256.Sum256(served)
 		c.Assert([]byte(q.MetadataHash), qt.DeepEquals, want[:], comment)
-		// the process text voters see as the heading is part of the hashed document
+		// a question's document carries only the question and its id: the process text and media
+		// are the parent election's
 		var doc dvoteapi.ElectionMetadata
 		c.Assert(json.Unmarshal(served, &doc), qt.IsNil, comment)
-		meta, ok := doc.Meta.(map[string]any)
-		c.Assert(ok, qt.IsTrue, comment)
-		c.Assert(meta["process"], qt.DeepEquals, metaProcessOf(got.Title, got.Description), comment)
+		c.Assert(doc.Meta, qt.DeepEquals, map[string]any{"questionId": q.ID.Hex()}, comment)
+		c.Assert(doc.Media, qt.Equals, dvoteapi.ProcessMedia{}, comment)
+		c.Assert(doc.Questions, qt.HasLen, 1, comment)
 
 		election, err := f.client.Election(q.UpstreamID.Bytes())
 		c.Assert(err, qt.IsNil, comment)
@@ -552,23 +566,54 @@ func TestProcessMetadataHash(t *testing.T) {
 	}
 }
 
-// TestProcessMetadataHashOptOut checks a process that does not opt in (the default): its elections
-// point to their metadata but commit no hash, and the relay does not check the hash a vote attests.
+// metaProcessOf returns the meta.process block a metadata document carries for a process's title
+// and description, in the shape decoding the document into any yields.
+func metaProcessOf(title, description db.MultiLangString) map[string]any {
+	toAny := func(text db.MultiLangString) map[string]any {
+		m := make(map[string]any, len(text))
+		for lang, value := range text {
+			m[lang] = value
+		}
+		return m
+	}
+	process := map[string]any{"title": toAny(title)}
+	if len(description) > 0 {
+		process["description"] = toAny(description)
+	}
+	return process
+}
+
+// TestProcessMetadataHashOptOut checks a process that does not opt in (the default): it gets no
+// parent election, its elections point to documents carrying the process text but commit no hash,
+// and the relay does not check the hash a vote attests.
 func TestProcessMetadataHashOptOut(t *testing.T) {
 	c := qt.New(t)
 	f := setupRelayVoting(t, 2)
 
 	got := requestAndParse[apicommon.VotingProcessResponse](t, http.MethodGet, f.token, nil, "processes", f.pid)
 	c.Assert(got.CommitMetadataHash, qt.IsFalse)
+	c.Assert(got.UpstreamID, qt.HasLen, 0)
+	c.Assert(got.MetadataURL, qt.Equals, "")
+	c.Assert(got.MetadataHash, qt.HasLen, 0)
 	c.Assert(got.Questions, qt.HasLen, 2)
 	for i, q := range got.Questions {
 		comment := qt.Commentf("question %d", i)
 		c.Assert(q.MetadataURL, qt.Not(qt.Equals), "", comment)
 		c.Assert(q.MetadataHash, qt.HasLen, 0, comment)
+		c.Assert(q.ParentUpstreamID, qt.HasLen, 0, comment)
+		served, code := testRequest(t, http.MethodGet, "", nil, "storage", path.Base(q.MetadataURL))
+		c.Assert(code, qt.Equals, http.StatusOK, comment)
+		var doc dvoteapi.ElectionMetadata
+		c.Assert(json.Unmarshal(served, &doc), qt.IsNil, comment)
+		meta, ok := doc.Meta.(map[string]any)
+		c.Assert(ok, qt.IsTrue, comment)
+		c.Assert(meta["process"], qt.DeepEquals, metaProcessOf(got.Title, got.Description), comment)
+
 		election, err := f.client.Election(q.UpstreamID.Bytes())
 		c.Assert(err, qt.IsNil, comment)
 		c.Assert(election.MetadataURL, qt.Equals, q.MetadataURL, comment)
 		c.Assert(election.MetadataHash, qt.HasLen, 0, comment)
+		c.Assert(election.ParentElectionID, qt.HasLen, 0, comment)
 	}
 
 	// a vote attesting no hash is relayed and counted

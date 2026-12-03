@@ -825,3 +825,34 @@ func TestStatusJobOutcomeCountsAttempted(t *testing.T) {
 	c.Assert(status, qt.Equals, db.JobStatusFailed)
 	c.Assert(msg, qt.Equals, "1 of 2 questions failed to change status")
 }
+
+// TestFinishJobUnsentParent: a status job whose questions settled while its parent's follow-up batch
+// was never sent waits while its submitter may still send it, and otherwise fails the parent entry
+// as not sent instead of completing with it pending.
+func TestFinishJobUnsentParent(t *testing.T) {
+	c := qt.New(t)
+	ledger, _ := newTestLedger(t)
+	following := true
+	ledger.cfg.FollowingUp = func(string) bool { return following }
+	rec := liveRec(db.OrgTxStatus, "parent", 0, 0)
+	c.Assert(testDB.InsertOrgTxs([]db.OrgTx{rec}), qt.IsNil)
+	c.Assert(testDB.CreateTxJobWithResult("parent", db.JobTypeSetProcessStatus, testOrg, &db.JobResult{
+		Questions: []db.QuestionJobResult{{QuestionID: rec.QuestionID.Hex(), Status: db.JobStatusPending}},
+		Parent:    &db.QuestionJobResult{Status: db.JobStatusPending},
+	}), qt.IsNil)
+	rec.State = db.OrgTxMined
+	_, err := testDB.SettleOrgTx(&rec)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ledger.handle(rec), qt.IsNil)
+	c.Assert(testDB.MarkOrgTxHandled(rec.ID), qt.IsNil)
+
+	c.Assert(ledger.FinishJob("parent"), qt.IsNil)
+	c.Assert(job(c, "parent").Status, qt.Equals, db.JobStatusPending)
+
+	following = false
+	c.Assert(ledger.FinishJob("parent"), qt.IsNil)
+	got := job(c, "parent")
+	c.Assert(got.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(got.Result.Parent.Status, qt.Equals, db.JobStatusFailed)
+	c.Assert(got.Result.Parent.Error, qt.Equals, NotSentError)
+}

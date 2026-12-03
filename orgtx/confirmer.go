@@ -76,7 +76,7 @@ func (l *Ledger) Start() error {
 	var ids []string
 	for _, rec := range append(live, unhandled...) {
 		// a publish job is its worker's, which died with the process
-		if rec.Kind != db.OrgTxPublish && rec.JobID != "" && !seen[rec.JobID] {
+		if !rec.Kind.SettlesOwnJob() && rec.JobID != "" && !seen[rec.JobID] {
 			seen[rec.JobID] = true
 			ids = append(ids, rec.JobID)
 		}
@@ -316,7 +316,7 @@ func (l *Ledger) resolve(rec db.OrgTx, chainNonce uint32, height func() (uint32,
 		delete(l.notFound, rec.ID)
 		h, err := height()
 		margin := ExpiryMargin
-		if rec.Kind == db.OrgTxPublish {
+		if rec.Kind.IsPublish() {
 			margin = PublishExpiryMargin
 		}
 		if err != nil || h <= rec.SubmittedHeight+MempoolTTL+margin {
@@ -421,7 +421,7 @@ func (l *Ledger) handleSettled(draining map[common.Address]bool) {
 			blocked[rec.OrgAddress] = true
 			continue
 		}
-		if rec.Kind != db.OrgTxPublish && rec.JobID != "" {
+		if !rec.Kind.SettlesOwnJob() && rec.JobID != "" {
 			l.unfinished[rec.JobID] = true
 		}
 	}
@@ -456,18 +456,18 @@ func (l *Ledger) resendCensus(rec db.OrgTx) bool {
 // handle applies a settled record to its job entry and, for a mined status, to the question.
 // Idempotent: a crash before MarkOrgTxHandled runs it again.
 func (l *Ledger) handle(rec db.OrgTx) error {
-	if rec.Kind == db.OrgTxPublish {
-		return nil // the publish worker settles its own job; the record only settles the nonce
+	if rec.Kind.SettlesOwnJob() {
+		return nil // its worker settles its own job; the record only settles the nonce
+	}
+	if rec.Kind == db.OrgTxParentStatus {
+		return l.handleParentStatus(rec)
 	}
 	entry := db.QuestionJobResult{QuestionID: rec.QuestionID.Hex(), Status: db.JobStatusCompleted}
 	if rec.State == db.OrgTxDead {
 		if rec.Kind == db.OrgTxStatus {
 			l.reconcile(rec.QuestionID)
 		}
-		entry.Status, entry.Error = db.JobStatusFailed, deadReasonMessages[rec.DeadReason]
-		if rec.DeadReason == db.OrgTxRejected && rec.DeadDetail != "" {
-			entry.Error += ": " + rec.DeadDetail
-		}
+		entry.Status, entry.Error = deadEntry(rec)
 	} else if rec.Kind == db.OrgTxStatus {
 		q, err := l.cfg.DB.Question(rec.QuestionID)
 		switch {
@@ -484,6 +484,41 @@ func (l *Ledger) handle(rec db.OrgTx) error {
 		}
 	}
 	return l.cfg.DB.SetJobQuestionEntry(rec.JobID, entry)
+}
+
+// deadEntry is the job entry status and error of a dead record.
+func deadEntry(rec db.OrgTx) (db.JobStatus, string) {
+	msg := deadReasonMessages[rec.DeadReason]
+	if rec.DeadReason == db.OrgTxRejected && rec.DeadDetail != "" {
+		msg += ": " + rec.DeadDetail
+	}
+	return db.JobStatusFailed, msg
+}
+
+// handleParentStatus is handle for a status change of a process's parent election: the job's parent
+// entry, and the process's stored parent status once mined, which the status syncer confirms.
+func (l *Ledger) handleParentStatus(rec db.OrgTx) error {
+	entry := db.QuestionJobResult{Status: db.JobStatusCompleted}
+	vp, err := l.cfg.DB.VotingProcess(rec.ProcessID)
+	if errors.Is(err, db.ErrNotFound) {
+		vp = nil
+	} else if err != nil {
+		return err
+	}
+	if rec.State == db.OrgTxDead {
+		entry.Status, entry.Error = deadEntry(rec)
+		if vp != nil && l.cfg.Reconcile != nil {
+			l.cfg.Reconcile(vp.UpstreamID, vp.UpstreamStatus)
+		}
+	} else if vp != nil {
+		if err := l.cfg.DB.SetVotingProcessUpstreamStatus(vp.ID, rec.Target); err != nil {
+			return err
+		}
+		if l.cfg.Confirm != nil {
+			l.cfg.Confirm(vp.UpstreamID, rec.Target)
+		}
+	}
+	return l.cfg.DB.SetJobParentEntry(rec.JobID, entry)
 }
 
 // reconcile asks the status syncer to compare a question's stored status with the chain: a dead
@@ -519,6 +554,18 @@ func (l *Ledger) FinishJob(jobID string) error {
 		return err
 	}
 	if job.Status == db.JobStatusPending {
+		if job.Type == db.JobTypeSetProcessStatus && job.Result != nil && job.Result.Parent != nil &&
+			job.Result.Parent.Status == db.JobStatusPending && !hasKind(recs, db.OrgTxParentStatus) {
+			if l.cfg.FollowingUp != nil && l.cfg.FollowingUp(jobID) {
+				return nil // its submitter finishes it once the parent's batch is sent
+			}
+			// the parent's batch was never sent: its submitter died between the two batches
+			entry := db.QuestionJobResult{Status: db.JobStatusFailed, Error: NotSentError}
+			if err := l.cfg.DB.SetJobParentEntry(jobID, entry); err != nil {
+				return err
+			}
+			job.Result.Parent = &entry
+		}
 		status, msg := l.jobOutcome(job, recs)
 		if _, err := l.cfg.DB.FinishTxJob(jobID, status, msg); err != nil {
 			return err
@@ -526,6 +573,16 @@ func (l *Ledger) FinishJob(jobID string) error {
 	}
 	l.cfg.Release(jobID)
 	return nil
+}
+
+// hasKind reports whether one of recs is of kind.
+func hasKind(recs []db.OrgTx, kind db.OrgTxKind) bool {
+	for i := range recs {
+		if recs[i].Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // EndDateOutcome is the end date job rule: an error, the job's message, when an entry failed or
@@ -566,6 +623,12 @@ func (l *Ledger) jobOutcome(job *db.Job, recs []db.OrgTx) (db.JobStatus, string)
 		}
 		if e.Status == db.JobStatusFailed {
 			failures = append(failures, fmt.Sprintf("question %s: %s", e.QuestionID, e.Error))
+		}
+	}
+	if job.Result != nil && job.Result.Parent != nil {
+		attempted++
+		if job.Result.Parent.Status == db.JobStatusFailed {
+			failures = append(failures, "parent election: "+job.Result.Parent.Error)
 		}
 	}
 	switch job.Type {
