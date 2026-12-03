@@ -395,6 +395,41 @@ func (*Account) BuildSetProcessCensusTx(processID, censusRoot []byte, censusURI 
 	}, nil
 }
 
+// SetProcessMetadataParams bundles the inputs of a SET_PROCESS_METADATA transaction.
+type SetProcessMetadataParams struct {
+	ProcessID []byte // on-chain election id
+	// MetadataURL is the public URL of the new ElectionMetadata document; the chain accepts 1 to
+	// 2083 bytes.
+	MetadataURL string
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL; every vote cast after
+	// the update must attest it.
+	MetadataHash []byte
+}
+
+// BuildSetProcessMetadataTx builds an unsigned SET_PROCESS_METADATA transaction that repoints a
+// published election at a new metadata document and hash. The chain accepts it only while the
+// election is READY or PAUSED, and rejects one carrying the URL and hash it already has. The ledger
+// sets its nonce (SetTxNonce).
+func (*Account) BuildSetProcessMetadataTx(p *SetProcessMetadataParams) (*models.Tx, error) {
+	if p == nil || len(p.ProcessID) == 0 {
+		return nil, fmt.Errorf("empty process id")
+	}
+	if p.MetadataURL == "" || len(p.MetadataHash) == 0 {
+		return nil, fmt.Errorf("metadata url and hash are required")
+	}
+	metadataURL := p.MetadataURL
+	return &models.Tx{
+		Payload: &models.Tx_SetProcess{
+			SetProcess: &models.SetProcessTx{
+				Txtype:       models.TxType_SET_PROCESS_METADATA,
+				ProcessId:    p.ProcessID,
+				Metadata:     &metadataURL,
+				MetadataHash: p.MetadataHash,
+			},
+		},
+	}, nil
+}
+
 // Election fetches the current on-chain state of the election (process) with
 // the given id from the Vochain.
 func (a *Account) Election(processID []byte) (*api.Election, error) {
