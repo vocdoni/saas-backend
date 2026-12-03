@@ -2,8 +2,7 @@
 
 Epic: vocdoni/saas-backend#769. Follows the design in
 [Pau's comment](https://github.com/vocdoni/saas-backend/issues/769#issuecomment-6313755166); the
-differences are listed at the end. The full design, with current state,
-acceptance criteria and failure modes, is [design-full](2026-10-22-csp-key-per-election-design-full.md).
+differences are listed at the end.
 
 ## Problem
 
@@ -76,6 +75,10 @@ Proto (dvote-protobuf 1.20.0): the two origins, plus
   or `ECDSA_BLIND` (V3_BLIND); otherwise it is refused before any nonce is armed, address pinned or
   slot consumed (`proof_type_unsupported` inline, or 400 with code 40803 on the single sign). An
   older client would build a legacy proof the chain rejects after the voter's signature is spent.
+- **Refused before spending:** a nil weight is signed as 1; an empty, zero or >32-byte weight
+  (`invalid_weight`), and a question with no id, an unknown origin or a census root its derived key
+  does not match (`election_misconfigured`, 50009 on the single sign), are refused before any nonce
+  is armed, address pinned or slot consumed.
 - **#779 is folded in:** we keep its per-question origin and drop its switch of ECDSA to V2.
 - **Publish is idempotent per question.** Keys depend only on root and `_id`, so retries reproduce
   them. An orphan election from a lost ack is adopted by its recorded tx hash, and takes its origin
@@ -104,7 +107,8 @@ Legacy elections keep working until they end. Per environment, each step with th
    it; the code keeps the switch.
 4. **Contract (#797):** remove the salted signers once no legacy CSP election is open.
 
-saas-backend is forward-only once V3 elections exist: an older saas signs V3 questions as legacy
+saas-backend deploys after the chain step: an older sequencer rejects V3 publishes at CheckTx, and
+the publish job retries. saas-backend is forward-only once V3 elections exist: an older saas signs V3 questions as legacy
 and spends voters' signatures, so problems are fixed forward.
 
 Rejecting new legacy processes in the sequencer (#187) belongs to a separate epic, with V3 creation
@@ -120,6 +124,7 @@ in vocdoni-sdk, and waits until the count of step 1 shows nobody needs them.
   polynomial ROS attack (Benhamouda et al. 2020) makes this practical. This is the same as with
   today's V2, and it cannot cross elections or weights. It is a property of the blind scheme; if
   we want to mitigate it, we would do it separately.
+- **Weight encodings:** leading zeros map to the same integer, which the certificate binds.
 - **Key leaks:** a leaked `dB`/`dX` exposes one election; a leaked root exposes all of them, as
   today.
 
