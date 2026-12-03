@@ -65,6 +65,28 @@ func TestEraseUser(t *testing.T) {
 		UserID: target.ID, SealedCode: []byte("sealed"), Type: CodeTypePasswordReset, Expiration: time.Now().Add(time.Hour),
 	}), qt.IsNil)
 
+	// growth ops in orgB: the target's pending and applied ones, and the other admin's
+	newOp := func(email string) *CensusGrowthOp {
+		op := &CensusGrowthOp{
+			OrgAddress: orgB, RequestedBy: email, Kind: GrowthOpGroupAdd, GroupID: "group", MemberIDs: []string{"m1"},
+		}
+		c.Assert(testDB.InsertCensusGrowthOp(op), qt.IsNil)
+		return op
+	}
+	targetPending, targetApplied, otherPending := newOp(target.Email), newOp(target.Email), newOp(other.Email)
+	_, claimed, err := testDB.ClaimCensusGrowthOp(targetApplied.ID, time.Now())
+	c.Assert(err, qt.IsNil)
+	c.Assert(claimed, qt.IsTrue)
+	finished, err := testDB.FinishCensusGrowthOp(targetApplied.ID, GrowthOpOutcome{
+		Status: GrowthOpApplied, Result: &GrowthOpResult{Added: 1},
+	})
+	c.Assert(err, qt.IsNil)
+	c.Assert(finished, qt.IsTrue)
+	// a growth op of the organization the erasure deletes entirely
+	orgAOp := &CensusGrowthOp{
+		OrgAddress: orgA, RequestedBy: other.Email, Kind: GrowthOpGroupAdd, GroupID: "group", MemberIDs: []string{"m1"},
+	}
+	c.Assert(testDB.InsertCensusGrowthOp(orgAOp), qt.IsNil)
 	report, err := testDB.EraseUser(targetID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(report.DeletedOrgs, qt.DeepEquals, []common.Address{orgA})
@@ -87,6 +109,10 @@ func TestEraseUser(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(participantsA, qt.Equals, int64(0))
 
+	// the growth ops of the deleted organization are gone
+	_, err = testDB.CensusGrowthOp(orgAOp.ID)
+	c.Assert(err, qt.ErrorIs, ErrNotFound)
+
 	// both invitations (issued by and addressed to the target) are gone
 	_, err = testDB.InvitationByCode("erasecodea")
 	c.Assert(err, qt.Equals, ErrNotFound)
@@ -101,4 +127,18 @@ func TestEraseUser(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(usersB, qt.HasLen, 1)
 	c.Assert(usersB[0].ID, qt.Equals, otherID)
+	// the target's pending op is gone, their applied one keeps its outcome without the email, and
+	// the other admin's is untouched; an emptied requester matches no user
+	_, err = testDB.CensusGrowthOp(targetPending.ID)
+	c.Assert(err, qt.ErrorIs, ErrNotFound)
+	applied, err := testDB.CensusGrowthOp(targetApplied.ID)
+	c.Assert(err, qt.IsNil)
+	c.Assert(applied.RequestedBy, qt.Equals, "")
+	c.Assert(applied.Status, qt.Equals, GrowthOpApplied)
+	c.Assert(applied.Result.Added, qt.Equals, 1)
+	kept, err := testDB.CensusGrowthOp(otherPending.ID)
+	c.Assert(err, qt.IsNil)
+	c.Assert(kept.RequestedBy, qt.Equals, other.Email)
+	_, err = testDB.UserByEmail("")
+	c.Assert(err, qt.ErrorIs, ErrNotFound)
 }

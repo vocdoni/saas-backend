@@ -101,7 +101,7 @@ func (ms *MongoStorage) CreateOrganizationMemberGroup(group *OrganizationMemberG
 		return "", fmt.Errorf("organization not found: %w", err)
 	}
 	// check that the members are valid
-	err := ms.validateOrgMembers(ctx, group.OrgAddress, group.MemberIDs)
+	err := ms.ValidateOrgMembers(group.OrgAddress, group.MemberIDs)
 	if err != nil {
 		return "", err
 	}
@@ -163,7 +163,7 @@ func (ms *MongoStorage) UpdateOrganizationMemberGroup(
 
 	// check that the addedMembers contains valid IDs from the orgMembers collection
 	if len(addedMembers) > 0 {
-		err = ms.validateOrgMembers(ctx, group.OrgAddress, addedMembers)
+		err = ms.ValidateOrgMembers(group.OrgAddress, addedMembers)
 		if err != nil {
 			return nil, err
 		}

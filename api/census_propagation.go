@@ -1,13 +1,14 @@
 package api
 
 import (
+	"cmp"
 	stderrors "errors"
 	"fmt"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/db"
-	"github.com/vocdoni/saas-backend/errors"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/log"
 )
@@ -17,6 +18,8 @@ import (
 type censusPropagation struct {
 	JobIDs []string
 	Errors []string
+	// failed is the first census read, write, pricing read or enqueue failure: a retry may clear it, unlike Errors
+	failed error
 }
 
 // propagateMembersToCensuses adds members to every given census and raises the maxCensusSize of the
@@ -56,6 +59,7 @@ func (a *API) propagateMembersToCensuses(
 		if err != nil {
 			log.Warnw("could not add members to census", "census", censusID, "error", err)
 			out.Errors = append(out.Errors, fmt.Sprintf("census %s: %v", censusID, err))
+			out.failed = cmp.Or(out.failed, err)
 			continue
 		}
 		out.Errors = append(out.Errors, memberErrs...)
@@ -68,12 +72,14 @@ func (a *API) propagateMembersToCensuses(
 		if err != nil {
 			log.Warnw("could not reload census after adding members", "census", censusID, "error", err)
 			out.Errors = append(out.Errors, fmt.Sprintf("census %s: %v", censusID, err))
+			out.failed = cmp.Or(out.failed, err)
 			continue
 		}
 		questions, err := a.db.OngoingQuestionsByCensuses([]string{censusID})
 		if err != nil {
 			log.Warnw("could not resolve the questions of a census", "census", censusID, "error", err)
 			out.Errors = append(out.Errors, fmt.Sprintf("census %s: %v", censusID, err))
+			out.failed = cmp.Or(out.failed, err)
 			continue
 		}
 		// a census grown past what its process paid for is not put on chain, which the preflight
@@ -91,11 +97,19 @@ func (a *API) propagateMembersToCensuses(
 				refusal = a.resizePaymentError(pid, census)
 				refused[pid] = refusal
 			}
+			// an ended process signs no one: its election is neither priced nor resized
+			if stderrors.Is(refusal, errProcessTakesNoVotes) {
+				continue
+			}
 			if refusal != nil {
 				// logged too: the async import reports no propagation errors (#628)
 				log.Warnw("census resize refused: process not paid for the size",
 					"question", questions[i].ID.Hex(), "process", pid.Hex(), "error", refusal)
 				out.Errors = append(out.Errors, fmt.Sprintf("question %s: %v", questions[i].ID.Hex(), refusal))
+				// an API error below 500 is a refusal; anything else is a read a retry may clear
+				if !growthOpRefused(refusal) {
+					out.failed = cmp.Or(out.failed, refusal)
+				}
 				continue
 			}
 			targets = append(targets, censusSizeTarget{
@@ -109,6 +123,7 @@ func (a *API) propagateMembersToCensuses(
 		log.Warnw("could not enqueue the census resize after adding members",
 			"org", orgAddress, "questions", len(targets), "error", err)
 		out.Errors = append(out.Errors, err.Error())
+		out.failed = cmp.Or(out.failed, err)
 		return out
 	}
 	if jobID != "" {
@@ -117,13 +132,20 @@ func (a *API) propagateMembersToCensuses(
 	return out
 }
 
+// errProcessTakesNoVotes is resizePaymentError's answer for a process past its end date (plus
+// db.EndGrace): there is nothing to resize.
+var errProcessTakesNoVotes = fmt.Errorf("process no longer takes votes")
+
 // resizePaymentError is censusGrowthPaymentError at census's current size for the process
-// processID: the refusal of a resize pushing that size on chain.
+// processID: the refusal of a resize pushing that size on chain, or errProcessTakesNoVotes.
 func (a *API) resizePaymentError(processID bson.ObjectID, census *db.Census) error {
 	vp, err := a.db.VotingProcess(processID)
 	if err != nil {
 		log.Warnw("could not load the process of an ongoing question", "process", processID.Hex(), "error", err)
 		return err
+	}
+	if !vp.TakesVotes(time.Now()) {
+		return errProcessTakesNoVotes
 	}
 	return a.censusGrowthPaymentError(censusGrowth{vp: vp, census: census})
 }
@@ -147,59 +169,21 @@ func (a *API) preflightCensusGrowth(org *db.Organization, censusIDs []string, co
 	if len(censusIDs) == 0 || count == 0 {
 		return nil
 	}
-	// the processes built on these censuses, and which still take votes, read once for all of them.
-	// Only what the growth reaches on chain is priced: a process with a question accepting votes,
-	// the ones propagation resizes. An ended election never grows, and pricing it would refuse
-	// every member from then on. A draft — paid or not, held by a credit-back — is never priced
-	// here: its publish debit prices the census it publishes, under this same lock, and charges the
-	// difference from what it already paid (debitProcessWallet). Its mined questions, if an earlier
-	// publish got that far, take votes and are priced.
-	processes, err := a.db.VotingProcessesByCensus(censusIDs)
+	bill, err := a.censusGrowthBill(growthScope{org: org, censusIDs: censusIDs, count: count})
 	if err != nil {
-		return fmt.Errorf("could not resolve the processes of the censuses: %w", err)
+		return err
 	}
-	// A publish in flight builds every election it has yet to mine from the census it stored
-	// before releasing this lock, and nothing resizes those once mined: a member added now would be
-	// in the census and the CSP, but not in their maxCensusSize. The worker only drops the claim
-	// once every question is persisted live (SetVotingProcessPublished after the last
-	// SetQuestionPublished), so "claimed" covers the whole window, mined questions included.
-	for i := range processes {
-		if processes[i].PublishInProgress() {
-			return errors.ErrPublishInProgress.Withf(
-				"a publish of process %s is in progress; retry once it completes", processes[i].ID.Hex())
-		}
+	// the refusal is the 402 the census routes answer, naming the process: the organization
+	// buys the headroom with POST /processes/{processId}/census/checkout and retries
+	if err := a.growthBillError(bill); err != nil {
+		return err
 	}
-	ongoing, err := a.db.OngoingQuestionsOfProcesses(processes)
-	if err != nil {
-		return fmt.Errorf("could not resolve the ongoing questions of the censuses: %w", err)
-	}
-	live := make(map[bson.ObjectID]bool, len(ongoing))
-	for _, q := range ongoing {
-		live[q.ProcessID] = true
-	}
-	priced := make(map[bson.ObjectID][]*db.VotingProcess, len(censusIDs))
-	for i := range processes {
-		if live[processes[i].ID] {
-			priced[processes[i].CensusID] = append(priced[processes[i].CensusID], &processes[i])
-		}
-	}
-	for _, censusID := range censusIDs {
-		census, err := a.db.Census(censusID)
-		if stderrors.Is(err, db.ErrNotFound) {
-			// deleted while still linked (a draft reaped under a concurrent read): it cannot grow
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("could not load census %s: %w", censusID, err)
-		}
-		// the refusal is the 402 the census routes answer, naming the process: the organization
-		// buys the headroom with POST /processes/{processId}/census/checkout and retries
-		for _, vp := range priced[census.ID] {
-			if err := a.censusGrowthPaymentError(censusGrowth{vp: vp, census: census, org: org, by: int64(count)}); err != nil {
-				return err
-			}
-		}
-	}
+	return a.signerPreflight(org)
+}
+
+// signerPreflight proves the organization's chain signer can be restored, before a write whose
+// on-chain resize needs it.
+func (a *API) signerPreflight(org *db.Organization) error {
 	if _, err := account.OrganizationSigner(a.secret, org.SignerSeedValue(), org.Nonce); err != nil {
 		return fmt.Errorf("could not restore organization signer: %w", err)
 	}

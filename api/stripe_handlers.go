@@ -21,15 +21,18 @@ const (
 	MaxBodyBytes = int64(maxPublicBodyBytes) //revive:disable:unexported-naming
 )
 
-// StripeHandlers contains the Stripe service and handles HTTP requests
+// StripeHandlers contains the Stripe service and handles HTTP requests. db reads what a top-up
+// pays for, for its session status.
 type StripeHandlers struct {
 	service *stripe.Service
+	db      *db.MongoStorage
 }
 
 // NewStripeHandlers creates new Stripe HTTP handlers
-func NewStripeHandlers(service *stripe.Service) *StripeHandlers {
+func NewStripeHandlers(service *stripe.Service, store *db.MongoStorage) *StripeHandlers {
 	return &StripeHandlers{
 		service: service,
+		db:      store,
 	}
 }
 
@@ -76,6 +79,13 @@ func (h *StripeHandlers) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	apicommon.HTTPWriteOK(w)
 }
 
+// CheckoutSessionResponse is a wallet top-up checkout session, with Operation, the outcome of what
+// it pays for: a census growth written with charge, or census headroom. Absent for any other top-up.
+type CheckoutSessionResponse struct {
+	stripe.CheckoutSessionStatus
+	Operation *apicommon.CheckoutOperation `json:"operation,omitempty"`
+}
+
 // checkoutSessionHandler godoc
 //
 //	@Summary		Get checkout session status
@@ -85,12 +95,15 @@ func (h *StripeHandlers) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 //	@Description	checkout or census headroom) also returns `pricing`: the quote, the wallet balance it was
 //	@Description	measured against, the shortfall and what the session charges (`censusSize` marks census
 //	@Description	headroom). It explains the amount and nothing else; any other session has none.
+//	@Description	A top-up paying for a census growth sent with charge, or for census headroom, also returns
+//	@Description	`operation`: how that write stands (pending until paid, then applied or refused, or dropped
+//	@Description	when the checkout expired), with what it did and debited.
 //	@Tags			payments
 //	@Accept			json
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			sessionId	path		string	true	"Checkout session ID"
-//	@Success		200			{object}	stripe.CheckoutSessionStatus
+//	@Success		200			{object}	CheckoutSessionResponse
 //	@Failure		400			{object}	errors.Error	"Invalid session ID"
 //	@Failure		401			{object}	errors.Error	"Unauthorized"
 //	@Failure		404			{object}	errors.Error	"Checkout session not found"
@@ -137,7 +150,36 @@ func (h *StripeHandlers) GetCheckoutSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	apicommon.HTTPWriteJSON(w, status)
+	operation, err := h.checkoutOperation(orgAddress, sessionID)
+	if err != nil {
+		log.Warnw("cannot read the operation of a checkout session", "session", sessionID, "error", err)
+		errors.ErrGenericInternalServerError.Write(w)
+		return
+	}
+	apicommon.HTTPWriteJSON(w, CheckoutSessionResponse{CheckoutSessionStatus: *status, Operation: operation})
+}
+
+// checkoutOperation is how the write org's top-up sessionID pays for stands: its census growth op,
+// or the headroom its ledger row records. Nil for any other top-up.
+func (h *StripeHandlers) checkoutOperation(org common.Address, sessionID string) (*apicommon.CheckoutOperation, error) {
+	op, err := h.db.CensusGrowthOpBySession(sessionID)
+	if err == nil && op.OrgAddress == org {
+		return apicommon.CheckoutOperationFromGrowthOp(op), nil
+	}
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return nil, err
+	}
+	entry, err := h.db.WalletEntry(org, sessionID)
+	if errors.Is(err, db.ErrNotFound) {
+		return nil, nil // not credited yet, or a plain top-up
+	}
+	if err != nil {
+		return nil, err
+	}
+	if entry.FollowUp == nil {
+		return nil, nil
+	}
+	return apicommon.CheckoutOperationFromFollowUp(entry.FollowUp), nil
 }
 
 // InitializeStripeService initializes the Stripe service with proper configuration
@@ -155,12 +197,14 @@ func (a *API) InitializeStripeService() error {
 	}
 
 	// Create handlers
-	a.stripeHandlers = NewStripeHandlers(service)
+	a.stripeHandlers = NewStripeHandlers(service, a.db)
 	// wire the pay-per-process seam: the same service backs one-time checkout, and a
 	// verified process payment triggers publication server-side
 	a.paymentGW = service
 	service.OnProcessTopUp = a.applyProcessTopUp
 	service.OnProcessCheckoutDropped = a.dropProcessCheckout
+	service.OnGrowthTopUp = a.applyGrowthOp
+	service.OnGrowthCheckoutDropped = a.dropGrowthOp
 
 	log.Infof("Stripe service initialized successfully")
 	return nil

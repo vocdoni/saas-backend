@@ -570,6 +570,108 @@ func (ms *MongoStorage) UpsertOrgMemberAndCensusParticipants(reqCtx context.Cont
 	return preparedMember.ID, created, nil
 }
 
+// NewOrgMember is a member to prepare with PrepareNewOrgMember: Update for Org, hashed with Salt.
+type NewOrgMember struct {
+	Org    *Organization
+	Update *OrgMemberUpdate
+	Salt   string
+}
+
+// PrepareNewOrgMember prepares m.Update as a new member of m.Org for InsertPreparedOrgMember: it assigns
+// a missing ID and hashes the phone, and the password with that ID for ctx (requestHasher), keeping no
+// plaintext. Validation fails with ErrInvalidData, no hashing slot in time with internal.ErrHashingBusy.
+func PrepareNewOrgMember(ctx context.Context, m NewOrgMember) (*OrgMember, error) {
+	org, update, salt := m.Org, m.Update, m.Salt
+	if org == nil || org.Address.Cmp(common.Address{}) == 0 || update == nil {
+		return nil, ErrInvalidData
+	}
+	now := time.Now()
+	member, validationErrors, err := prepareOrgMember(org, update.applyTo(OrgMember{Weight: 1}), salt, now, requestHasher(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if len(validationErrors) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidData, strings.Join(errorsAsStrings(validationErrors), ", "))
+	}
+	member.CreatedAt, member.UpdatedAt = now, time.Time{}
+	member.PlaintextPhone, member.Password = "", ""
+	return member, nil
+}
+
+// InsertPreparedOrgMember writes a member PrepareNewOrgMember prepared for org, and reports whether
+// it created it: a member with its ID already in org is left as it is, so a retried write is a
+// no-op. Its ID in another organization, or a duplicate of a unique field, is ErrInvalidData.
+func (ms *MongoStorage) InsertPreparedOrgMember(org *Organization, member *OrgMember) (bool, error) {
+	if org == nil || member == nil || member.ID.IsZero() || member.OrgAddress != org.Address ||
+		org.Address.Cmp(common.Address{}) == 0 {
+		return false, ErrInvalidData
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	ms.keysLock.Lock()
+	defer ms.keysLock.Unlock()
+
+	var stored struct {
+		OrgAddress common.Address `bson:"orgAddress"`
+	}
+	err := ms.orgMembers.FindOne(ctx, bson.M{"_id": member.ID},
+		options.FindOne().SetProjection(bson.M{"orgAddress": 1})).Decode(&stored)
+	switch {
+	case err == nil && stored.OrgAddress != org.Address:
+		return false, fmt.Errorf("%w: the member id belongs to another organization", ErrInvalidData)
+	case err == nil:
+		return false, nil
+	case !errors.Is(err, mongo.ErrNoDocuments):
+		return false, fmt.Errorf("failed to read stored org member: %w", err)
+	}
+	if _, err := ms.orgMembers.InsertOne(ctx, member); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return false, fmt.Errorf("%w: %v", ErrInvalidData, err)
+		}
+		return false, fmt.Errorf("failed to insert org member: %w", err)
+	}
+	// as UpsertOrgMemberAndCensusParticipants: the auto group exists once a member does
+	if err := ms.EnsureAutoMemberGroup(org.Address); err != nil {
+		log.Warnw("could not ensure auto member group after insert", "error", err)
+	}
+	return true, nil
+}
+
+// ValidateOrgMembers returns ErrInvalidData unless every id names a member of orgAddress. A read
+// error is returned as is, so a caller never takes a database failure for a bad request.
+func (ms *MongoStorage) ValidateOrgMembers(orgAddress common.Address, memberIDs []string) error {
+	if len(memberIDs) == 0 {
+		return fmt.Errorf("%w: no members provided", ErrInvalidData)
+	}
+	owned, err := ms.FilterOrgMemberIDs(orgAddress, memberIDs)
+	if err != nil {
+		return err
+	}
+	ownedSet := make(map[string]bool, len(owned))
+	for _, id := range owned {
+		ownedSet[id] = true
+	}
+	for _, id := range memberIDs {
+		if !ownedSet[id] {
+			return fmt.Errorf("%w: %s is not a member of the organization", ErrInvalidData, id)
+		}
+	}
+	return nil
+}
+
+// OrgMemberIDFree reports whether no member of any organization has id, so a client-chosen id
+// can be refused before anything is charged.
+func (ms *MongoStorage) OrgMemberIDFree(id bson.ObjectID) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	n, err := ms.orgMembers.CountDocuments(ctx, bson.M{"_id": id})
+	if err != nil {
+		return false, fmt.Errorf("failed to look up org member id: %w", err)
+	}
+	return n == 0, nil
+}
+
 // updateCensusParticipantsForMember updates all census participants where participantID == orgMemberID
 func (ms *MongoStorage) updateCensusParticipantsForMember(ctx context.Context, member *OrgMember) error {
 	// Find all census participants for this member
@@ -1009,55 +1111,6 @@ func (ms *MongoStorage) CountOrgMembers(orgAddress common.Address) (int64, error
 
 	// Count total documents
 	return ms.orgMembers.CountDocuments(ctx, filter)
-}
-
-// validateOrgMembers checks if the provided member IDs are valid
-func (ms *MongoStorage) validateOrgMembers(ctx context.Context, orgAddress common.Address, members []string) error {
-	if len(members) == 0 {
-		return fmt.Errorf("no members provided")
-	}
-
-	// Convert string IDs to ObjectIDs
-	var objectIDs []bson.ObjectID
-	for _, id := range members {
-		objID, err := bson.ObjectIDFromHex(id)
-		if err != nil {
-			return fmt.Errorf("invalid ObjectID format: %s", id)
-		}
-		objectIDs = append(objectIDs, objID)
-	}
-
-	cursor, err := ms.orgMembers.Find(ctx, bson.M{
-		"_id":        bson.M{"$in": objectIDs},
-		"orgAddress": orgAddress,
-	})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err := cursor.Close(ctx); err != nil {
-			log.Warnw("error closing cursor", "error", err)
-		}
-	}()
-
-	var found []OrgMember
-	if err := cursor.All(ctx, &found); err != nil {
-		return err
-	}
-
-	// Create a map of found IDs for quick lookup
-	foundMap := make(map[string]bool)
-	for _, member := range found {
-		foundMap[member.ID.Hex()] = true
-	}
-
-	// Check if all requested IDs were found
-	for _, id := range members {
-		if !foundMap[id] {
-			return fmt.Errorf("invalid member ID in add list: %s", id)
-		}
-	}
-	return nil
 }
 
 // FilterOrgMemberIDs returns, in input order, the subset of ids that identify members of

@@ -818,6 +818,17 @@ func (vp *VotingProcess) PublishInProgress() bool {
 	return !vp.Publishing.IsZero() && time.Since(vp.Publishing) < PublishStaleAfter
 }
 
+// EndGrace keeps a process taking votes a little past its stored EndDate. The chain closes later
+// than it: an immediate-start election's duration is computed when its tx is built, so it ends
+// EndDate plus the time that tx took to be mined.
+const EndGrace = time.Minute
+
+// TakesVotes reports whether the process can still take votes at now: it has no end date, or now
+// is before EndDate plus EndGrace. Past that the CSP signs nothing, so its census never grows.
+func (vp *VotingProcess) TakesVotes(now time.Time) bool {
+	return vp.EndDate.IsZero() || now.Before(vp.EndDate.Add(EndGrace))
+}
+
 // ProcessAddOns are the paid per-process options of the pay-per-process pricing model.
 type ProcessAddOns struct {
 	SignedCertificate bool `json:"signedCertificate,omitempty" bson:"signedCertificate,omitempty"`
@@ -1035,8 +1046,86 @@ type WalletLedgerEntry struct {
 	// Pricing is the breakdown behind the amount of a topup opened for a process (a process
 	// checkout or census headroom), as read from its checkout session when it was credited.
 	// Display data only: no amount or decision is ever taken from it.
-	Pricing   *pricing.Breakdown `json:"pricing,omitempty" bson:"pricing,omitempty"`
-	CreatedAt time.Time          `json:"createdAt" bson:"createdAt"`
+	Pricing *pricing.Breakdown `json:"pricing,omitempty" bson:"pricing,omitempty"`
+	// FollowUp is what became of the census headroom a topup paid for, read by session id
+	// (GET /wallet/checkout/{sessionId}), not shown in the history.
+	FollowUp  *TopUpFollowUp `json:"-" bson:"followUp,omitempty"`
+	CreatedAt time.Time      `json:"createdAt" bson:"createdAt"`
+}
+
+// GrowthOpStatus is where a paid census operation stands: a census growth op, or the headroom
+// debit a topup paid for (TopUpFollowUp, which is never applying nor dropped).
+type GrowthOpStatus string
+
+// Statuses of a paid census operation.
+const (
+	GrowthOpPending  GrowthOpStatus = "pending"
+	GrowthOpApplying GrowthOpStatus = "applying"
+	GrowthOpApplied  GrowthOpStatus = "applied"
+	GrowthOpRefused  GrowthOpStatus = "refused"
+	GrowthOpDropped  GrowthOpStatus = "dropped"
+)
+
+// GrowthOpKind is the census write a CensusGrowthOp runs once its checkout is paid.
+type GrowthOpKind string
+
+// Kinds of census growth op.
+const (
+	GrowthOpMemberCreate     GrowthOpKind = "member_create"
+	GrowthOpGroupAdd         GrowthOpKind = "group_add"
+	GrowthOpProcessCensusAdd GrowthOpKind = "process_census_add"
+)
+
+// GrowthOpCharge is one process a growth op pays for: from what it paid to what the grown census
+// costs.
+type GrowthOpCharge struct {
+	ProcessID   bson.ObjectID `json:"processId" bson:"processId"`
+	FromCents   pricing.Cents `json:"fromCents" bson:"fromCents"`
+	TargetCents pricing.Cents `json:"targetCents" bson:"targetCents"`
+	DueCents    pricing.Cents `json:"dueCents" bson:"dueCents"`
+}
+
+// GrowthOpResult is what applying a growth op did: the write's outcome, and the debits it made.
+type GrowthOpResult struct {
+	MemberID string `json:"memberId,omitempty" bson:"memberId,omitempty"`
+	// Added is the number of members the write was sent with, so a retry reports the same count.
+	Added        int              `json:"added,omitempty" bson:"added,omitempty"`
+	CensusJobIDs []string         `json:"censusJobIds,omitempty" bson:"censusJobIds,omitempty"`
+	Errors       []string         `json:"errors,omitempty" bson:"errors,omitempty"`
+	Debited      []GrowthOpCharge `json:"debited,omitempty" bson:"debited,omitempty"`
+}
+
+// CensusGrowthOp is a census write whose growth a card top-up pays for, stored until the webhook
+// runs it as RequestedBy. Member is prepared (hashed, ID assigned), never in plaintext.
+type CensusGrowthOp struct {
+	ID          bson.ObjectID    `bson:"_id"`
+	SessionID   string           `bson:"sessionId,omitempty"`
+	OrgAddress  common.Address   `bson:"orgAddress"`
+	RequestedBy string           `bson:"requestedBy"`
+	Kind        GrowthOpKind     `bson:"kind"`
+	Member      *OrgMember       `bson:"member,omitempty"`
+	GroupID     string           `bson:"groupId,omitempty"`
+	ProcessID   bson.ObjectID    `bson:"processId,omitempty"`
+	MemberIDs   []string         `bson:"memberIds,omitempty"`
+	Bill        []GrowthOpCharge `bson:"bill"`
+	// DueCents is the total agreed: applying never debits more
+	DueCents  pricing.Cents   `bson:"dueCents"`
+	Status    GrowthOpStatus  `bson:"status"`
+	ClaimedAt time.Time       `bson:"claimedAt,omitempty"`
+	Refusal   *TopUpRefusal   `bson:"refusal,omitempty"`
+	LastError string          `bson:"lastError,omitempty"`
+	Result    *GrowthOpResult `bson:"result,omitempty"`
+	ExpiresAt time.Time       `bson:"expiresAt"`
+	CreatedAt time.Time       `bson:"createdAt"`
+}
+
+// TopUpFollowUp is the outcome of the headroom debit a topup paid for. Pending means the last
+// delivery failed with LastError and Stripe redelivers; applied and refused are final.
+type TopUpFollowUp struct {
+	Status       GrowthOpStatus `json:"status" bson:"status"`
+	DebitedCents pricing.Cents  `json:"debitedCents" bson:"debitedCents"`
+	Refusal      *TopUpRefusal  `json:"refusal,omitempty" bson:"refusal,omitempty"`
+	LastError    string         `json:"lastError,omitempty" bson:"lastError,omitempty"`
 }
 
 // ProcessLedgerState is what a process's payer's wallet ledger says about it (ProcessLedgerState):

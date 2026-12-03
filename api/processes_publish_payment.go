@@ -662,45 +662,98 @@ func (a *API) applyProcessTopUp(t stripe.ProcessTopUp) error {
 	return a.publishPaidProcess(t)
 }
 
-// applyHeadroomTopUp debits census headroom a credited top-up paid for: the wallet pays the
-// process's envelope up to t.HeadroomCents, only while the process still paid t.FromCents — the
-// base the checkout was priced from. A replay finds the envelope raised and debits nothing; any
-// refusal leaves the credit in the wallet, where POST /processes/{processId}/census/checkout
-// spends it.
+// applyHeadroomTopUp debits the census headroom a credited top-up paid for and records the outcome on
+// its ledger row. A refusal keeps the credit in the wallet and returns nil; any other failure is
+// recorded pending and returned, so the webhook answers 500 and Stripe redelivers.
 func (a *API) applyHeadroomTopUp(t stripe.ProcessTopUp) error {
+	debited, err := a.debitHeadroomTopUp(t)
+	followUp := db.TopUpFollowUp{Status: db.GrowthOpApplied, DebitedCents: debited}
+	switch {
+	case err == nil:
+		log.Infow("census headroom paid from a top-up", "processId", t.ProcessID.Hex(), "sessionId", t.SessionID,
+			"targetCents", t.HeadroomCents, "debitedCents", debited)
+	case refusedForUser(err) || errors.Is(err, errors.ErrProcessNotFound):
+		log.Infow("headroom top-up not applied, kept in the wallet", "processId", t.ProcessID.Hex(),
+			"sessionId", t.SessionID, "reason", err.Error())
+		refusal := topUpRefusal(err)
+		followUp = db.TopUpFollowUp{Status: db.GrowthOpRefused, Refusal: &refusal}
+		err = nil
+	default:
+		followUp = db.TopUpFollowUp{Status: db.GrowthOpPending, LastError: err.Error()}
+	}
+	recorded, ferr := a.db.SetWalletTopUpFollowUp(t.OrgAddress, t.SessionID, followUp)
+	if ferr != nil {
+		// Stripe redelivers: the envelope is found covered and recorded applied, nothing debited twice
+		return fmt.Errorf("failed to record the headroom top-up outcome: %w", ferr)
+	}
+	if !recorded {
+		log.Debugw("headroom top-up outcome already final, or no credit row", "sessionId", t.SessionID)
+	}
+	return err
+}
+
+// debitHeadroomTopUp has the wallet pay the process's envelope up to t.HeadroomCents, only while the
+// process still paid t.FromCents. An envelope already at or past the target is covered: it reports
+// what this top-up's own earlier delivery debited, 0 when another purchase covered it.
+func (a *API) debitHeadroomTopUp(t stripe.ProcessTopUp) (pricing.Cents, error) {
 	vp, err := a.db.VotingProcess(t.ProcessID)
 	if errors.Is(err, db.ErrNotFound) {
-		log.Infow("headroom top-up credited for a deleted process, kept in the wallet", "processId", t.ProcessID.Hex())
-		return nil
+		return 0, errors.ErrProcessNotFound.Withf("the process was deleted; the credit stays in the wallet")
 	}
 	if err != nil {
-		return fmt.Errorf("failed to get process: %w", err)
+		return 0, fmt.Errorf("failed to get process: %w", err)
 	}
 	org, err := a.db.Organization(vp.OrgAddress)
 	if err != nil {
-		return fmt.Errorf("failed to get organization: %w", err)
+		return 0, fmt.Errorf("failed to get organization: %w", err)
 	}
+	// as the census checkout handler: never under a charged growth's line-by-line debit
+	growthLock, err := a.censusGrowthLocks.lockOrBusy(context.Background(), vp.OrgAddress)
+	if err != nil {
+		return 0, err
+	}
+	defer growthLock.Unlock()
 	// headroom prices in no add-on of its own: it never stamps a new one
 	from := t.FromCents
 	debited, err := a.chargeProcessWallet(processCharge{
 		vp: vp, org: org, quote: pricing.Quote{TotalCents: t.HeadroomCents}, fromCents: &from,
 	})
-	// a busy wallet is not a refusal: Stripe redelivers, and the charge is keyed
-	if errors.Is(err, errors.ErrServerBusy) {
-		return err
+	// the base moved to or past the target (a redelivery after the debit, or bought meanwhile): covered
+	if errors.Is(err, errors.ErrPaymentSessionConflict) {
+		paid, perr := a.processPaidState(vp.ID, walletPayer(org))
+		if perr != nil {
+			return 0, perr // unknown is not a refusal: pending, and Stripe redelivers
+		}
+		if paid.cents() >= t.HeadroomCents {
+			return a.headroomDebitOf(t, db.WalletDebit{
+				OrgAddress: walletPayer(org), ProcessID: vp.ID, Attempt: paid.Attempt, PriceCents: t.HeadroomCents,
+			})
+		}
 	}
-	var refusal errors.Error
-	if errors.As(err, &refusal) {
-		log.Infow("headroom top-up not applied, kept in the wallet", "processId", t.ProcessID.Hex(),
-			"sessionId", t.SessionID, "reason", err.Error())
-		return nil
+	return debited, err
+}
+
+// headroomDebitOf is what t's own earlier delivery debited at its target: the row keyed by d, unless
+// it predates t's credit (bought by another purchase: t's credit stays in the wallet).
+func (a *API) headroomDebitOf(t stripe.ProcessTopUp, d db.WalletDebit) (pricing.Cents, error) {
+	credit, err := a.db.WalletEntry(t.OrgAddress, t.SessionID)
+	if errors.Is(err, db.ErrNotFound) {
+		return 0, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
-	log.Infow("census headroom paid from a top-up", "processId", t.ProcessID.Hex(), "sessionId", t.SessionID,
-		"targetCents", t.HeadroomCents, "debitedCents", debited)
-	return nil
+	debit, err := a.db.ProcessDebit(d)
+	if errors.Is(err, db.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if debit.Kind != db.WalletEntryPayment || debit.CreatedAt.Before(credit.CreatedAt) {
+		return 0, nil
+	}
+	return -debit.AmountCents, nil
 }
 
 // dropProcessCheckout is the webhook's handling of a top-up checkout that expired or whose

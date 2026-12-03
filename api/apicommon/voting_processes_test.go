@@ -7,6 +7,7 @@ import (
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // TestProcessEndedAt verifies that the process-level endedAt is the latest question EndedAt,
@@ -99,4 +100,57 @@ func TestPublicQuestionResponseFromDBEndedAt(t *testing.T) {
 	qNoEnd := &db.VotingProcessQuestion{Title: db.MultiLangString{"default": "Q no end"}}
 	respNoEnd := PublicQuestionResponseFromDB(qNoEnd, nil)
 	c.Assert(respNoEnd.EndedAt, qt.Equals, "")
+}
+
+func TestCheckoutOperation(t *testing.T) {
+	id := bson.NewObjectID()
+	refusal := &db.TopUpRefusal{Code: 40177, Message: "price rose"}
+	for _, tc := range []struct {
+		name string
+		got  *CheckoutOperation
+		want *CheckoutOperation
+	}{
+		{
+			name: "pending op hides its error",
+			got: CheckoutOperationFromGrowthOp(&db.CensusGrowthOp{
+				ID: id, Kind: db.GrowthOpMemberCreate, Status: db.GrowthOpPending, LastError: "boom",
+			}),
+			want: &CheckoutOperation{
+				ID: id.Hex(), Kind: string(db.GrowthOpMemberCreate), Status: string(db.GrowthOpPending),
+				LastError: "the last attempt failed and is being retried",
+			},
+		},
+		{
+			name: "pending op without error",
+			got:  CheckoutOperationFromGrowthOp(&db.CensusGrowthOp{ID: id, Kind: db.GrowthOpMemberCreate, Status: db.GrowthOpPending}),
+			want: &CheckoutOperation{ID: id.Hex(), Kind: string(db.GrowthOpMemberCreate), Status: string(db.GrowthOpPending)},
+		},
+		{
+			name: "applied member op sums its debits",
+			got: CheckoutOperationFromGrowthOp(&db.CensusGrowthOp{
+				ID: id, Kind: db.GrowthOpMemberCreate, Status: db.GrowthOpApplied,
+				Result: &db.GrowthOpResult{MemberID: "m1", Debited: []db.GrowthOpCharge{{DueCents: 30}, {DueCents: 12}}},
+			}),
+			want: &CheckoutOperation{
+				ID: id.Hex(), Kind: string(db.GrowthOpMemberCreate), Status: string(db.GrowthOpApplied),
+				Result: &CheckoutOperationResult{MemberID: "m1", DebitedCents: 42},
+			},
+		},
+		{
+			name: "applied follow-up",
+			got:  CheckoutOperationFromFollowUp(&db.TopUpFollowUp{Status: db.GrowthOpApplied, DebitedCents: 25}),
+			want: &CheckoutOperation{
+				Kind: "headroom", Status: string(db.GrowthOpApplied), Result: &CheckoutOperationResult{DebitedCents: 25},
+			},
+		},
+		{
+			name: "refused follow-up",
+			got:  CheckoutOperationFromFollowUp(&db.TopUpFollowUp{Status: db.GrowthOpRefused, Refusal: refusal}),
+			want: &CheckoutOperation{Kind: "headroom", Status: string(db.GrowthOpRefused), Refusal: refusal},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qt.Assert(t, tc.got, qt.DeepEquals, tc.want)
+		})
+	}
 }

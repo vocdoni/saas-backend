@@ -355,19 +355,19 @@ func TestRemoveProcessCensusContract(t *testing.T) {
 	c.Assert(before.Census.MaxCensusSize, qt.Equals, uint64(2))
 
 	// an empty list is a no-op, and says so rather than omitting the field
-	noop := requestAndParse[apicommon.UpdateProcessCensusResponse](t, http.MethodDelete, token,
+	noop := requestAndParse[apicommon.RemoveProcessCensusResponse](t, http.MethodDelete, token,
 		&apicommon.AddCensusParticipantsRequest{MemberIDs: nil}, "processes", pid, "census")
 	c.Assert(noop.Removed, qt.Equals, uint32(0))
 
 	// an id that names no participant is reported as what it is: nothing removed
-	unknown := requestAndParse[apicommon.UpdateProcessCensusResponse](t, http.MethodDelete, token,
+	unknown := requestAndParse[apicommon.RemoveProcessCensusResponse](t, http.MethodDelete, token,
 		&apicommon.AddCensusParticipantsRequest{MemberIDs: []string{bson.NewObjectID().Hex()}},
 		"processes", pid, "census")
 	c.Assert(unknown.Removed, qt.Equals, uint32(0),
 		qt.Commentf("the count must be the rows deleted, not the ids submitted"))
 
 	// removing a real participant shrinks the stored census...
-	removed := requestAndParse[apicommon.UpdateProcessCensusResponse](t, http.MethodDelete, token,
+	removed := requestAndParse[apicommon.RemoveProcessCensusResponse](t, http.MethodDelete, token,
 		&apicommon.AddCensusParticipantsRequest{MemberIDs: []string{ids[1], ids[1]}},
 		"processes", pid, "census")
 	c.Assert(removed.Removed, qt.Equals, uint32(1), qt.Commentf("the same id twice is one removal"))
@@ -1279,7 +1279,7 @@ func TestRemoveProcessCensusIsOrgScoped(t *testing.T) {
 	attackerMembers := postOrgMembers(t, token, attacker, newOrgMembers(2)...)
 	attackerPID, _ := publishedProcess(t, token, attacker, memberIDs(attackerMembers))
 
-	removed := requestAndParse[apicommon.UpdateProcessCensusResponse](t, http.MethodDelete, token,
+	removed := requestAndParse[apicommon.RemoveProcessCensusResponse](t, http.MethodDelete, token,
 		&apicommon.AddCensusParticipantsRequest{MemberIDs: ids},
 		"processes", attackerPID, "census")
 	c.Assert(removed.Removed, qt.Equals, uint32(0),

@@ -108,17 +108,29 @@ type ValidateProcessCensusRequest struct {
 	Census     CensusSpec        `json:"census"`
 }
 
-// UpdateProcessCensusResponse is the result of PUT and DELETE /processes/{processId}/census: the
-// number of members added to or removed from the census synchronously, plus the async job id that
-// raises each published election's maxCensusSize on-chain (empty when no on-chain update was
-// needed).
+// UpdateProcessCensusResponse is the result of PUT /processes/{processId}/census: the number of
+// members added to the census synchronously, plus the async job id that raises each published
+// election's maxCensusSize on-chain (empty when no on-chain update was needed).
 type UpdateProcessCensusResponse struct {
+	GrowthChargeResponse
 	JobID  string   `json:"jobId,omitempty"`
 	Added  uint32   `json:"added"`
 	Errors []string `json:"errors,omitempty"`
-	// Removed is how many census participants the DELETE actually removed — an id naming nobody
-	// does not count. Always present, like Added, so "none removed" is not indistinguishable from
-	// a field the PUT simply never sets.
+}
+
+// RemoveCensusParticipantsRequest is the body of DELETE /processes/{processId}/census.
+type RemoveCensusParticipantsRequest struct {
+	// MemberIDs are the organization member IDs to remove from the census
+	MemberIDs []string `json:"memberIds"`
+}
+
+// RemoveProcessCensusResponse is the result of DELETE /processes/{processId}/census, with the async
+// job id of the resize the removal needed (see UpdateProcessCensusResponse).
+type RemoveProcessCensusResponse struct {
+	JobID  string   `json:"jobId,omitempty"`
+	Errors []string `json:"errors,omitempty"`
+	// Removed is how many census participants the DELETE actually removed: an id naming nobody
+	// does not count.
 	Removed uint32 `json:"removed"`
 }
 
@@ -228,8 +240,8 @@ type ProcessCheckoutResponse struct {
 
 // ProcessCensusGrowthQuote is the 402 payload of a census that would grow a published
 // process past the price it was paid for: the projected quote at the requested size, what is
-// already covered, the difference the organization has to buy, and how much of it the payer's
-// wallet lacks. Raise the envelope with POST /processes/{processId}/census/checkout, then retry
+// already covered, the difference the organization has to buy, and how much of the whole growth
+// the payer's wallet lacks. Raise the envelope with POST /processes/{processId}/census/checkout, then retry
 // the request that was refused.
 type ProcessCensusGrowthQuote struct {
 	// ProcessID is the process whose envelope is exceeded. A memberbase change can reach the
@@ -243,9 +255,46 @@ type ProcessCensusGrowthQuote struct {
 	// CensusSize is the projected size the quote was computed for.
 	CensusSize int64  `json:"censusSize"`
 	Currency   string `json:"currency"`
-	// BalanceCents is the payer's wallet balance, ShortfallCents what DueCents exceeds it by.
+	// BalanceCents is the payer's wallet balance, ShortfallCents what TotalDueCents exceeds it by.
 	BalanceCents   pricing.Cents `json:"balanceCents"`
 	ShortfallCents pricing.Cents `json:"shortfallCents"`
+	// Processes is every process the growth reaches with something due, ProcessID first, and
+	// TotalDueCents their sum: what paying for the growth debits.
+	Processes     []ProcessGrowthDue `json:"processes"`
+	TotalDueCents pricing.Cents      `json:"totalDueCents"`
+}
+
+// GrowthChargeRequest authorizes charging the payer's wallet for the census growth of the write it is
+// sent with. Only when a growth is due must the caller be an admin, and an API key hold the voting:write
+// scope too. ReturnURL and Locale are for the card top-up a wallet that falls short opens.
+type GrowthChargeRequest struct {
+	ReturnURL string `json:"returnURL,omitempty"`
+	Locale    string `json:"locale,omitempty"`
+}
+
+// GrowthChargeResponse is what a write sent with charge reports about its payment: ChargedCents,
+// what the wallet was debited for the growth (0 when nothing was due). When the wallet fell short,
+// the answer is a 202 with only Payment, the top-up to pay, and OperationID: nothing was written.
+type GrowthChargeResponse struct {
+	ChargedCents *pricing.Cents `json:"chargedCents,omitempty"`
+	Payment      *GrowthPayment `json:"payment,omitempty"`
+	OperationID  string         `json:"operationId,omitempty"`
+}
+
+// GrowthPayment is the top-up checkout a census growth waits on. Once paid, the webhook debits the
+// growth and runs the write; GET /wallet/checkout/{sessionId} reports it under operation.
+type GrowthPayment struct {
+	SessionID    string        `json:"sessionId"`
+	ClientSecret string        `json:"clientSecret"`
+	AmountCents  pricing.Cents `json:"amountCents"`
+	Currency     string        `json:"currency"`
+}
+
+// ProcessGrowthDue is what a census growth leaves due on one process it reaches.
+type ProcessGrowthDue struct {
+	ProcessID  string        `json:"processId"`
+	DueCents   pricing.Cents `json:"dueCents"`
+	CensusSize int64         `json:"censusSize"`
 }
 
 // ProcessPaymentRequired is the 402 (40178) payload of a publish the organization's wallet does
@@ -533,4 +582,66 @@ func processEndedAt(questions []db.VotingProcessQuestion) time.Time {
 		return time.Time{}
 	}
 	return latest
+}
+
+// CheckoutOperation is how the write a top-up pays for stands; Refusal says why it was refused,
+// the credit staying in the wallet.
+type CheckoutOperation struct {
+	// ID is the operationId of a growth kind; headroom has none
+	ID string `json:"id,omitempty"`
+	// Kind is member_create, group_add, process_census_add or headroom
+	Kind string `json:"kind"`
+	// Status is pending, applying, applied, refused or dropped
+	Status    string                   `json:"status"`
+	Refusal   *db.TopUpRefusal         `json:"refusal,omitempty"`
+	Result    *CheckoutOperationResult `json:"result,omitempty"`
+	LastError string                   `json:"lastError,omitempty"`
+}
+
+// CheckoutOperationResult is what an operation did. Added is the members the write was sent with;
+// a refused operation reports only the debits made before the refusal.
+type CheckoutOperationResult struct {
+	MemberID     string        `json:"memberId,omitempty"`
+	Added        int           `json:"added,omitempty"`
+	CensusJobIDs []string      `json:"censusJobIds,omitempty"`
+	Errors       []string      `json:"errors,omitempty"`
+	DebitedCents pricing.Cents `json:"debitedCents"`
+}
+
+// CheckoutOperationFromGrowthOp is the outcome of a census growth op.
+func CheckoutOperationFromGrowthOp(op *db.CensusGrowthOp) *CheckoutOperation {
+	o := &CheckoutOperation{
+		ID: op.ID.Hex(), Kind: string(op.Kind), Status: string(op.Status), Refusal: op.Refusal,
+		LastError: retriedFailure(op.LastError),
+	}
+	if op.Result != nil {
+		o.Result = &CheckoutOperationResult{
+			MemberID: op.Result.MemberID, Added: op.Result.Added,
+			CensusJobIDs: op.Result.CensusJobIDs, Errors: op.Result.Errors,
+		}
+		for _, d := range op.Result.Debited {
+			o.Result.DebitedCents += d.DueCents
+		}
+	}
+	return o
+}
+
+// retriedFailure is the fixed lastError a client sees: the stored one may carry internal detail.
+func retriedFailure(lastError string) string {
+	if lastError == "" {
+		return ""
+	}
+	return "the last attempt failed and is being retried"
+}
+
+// CheckoutOperationFromFollowUp is the outcome of a census headroom top-up, as its ledger row
+// records it.
+func CheckoutOperationFromFollowUp(f *db.TopUpFollowUp) *CheckoutOperation {
+	o := &CheckoutOperation{
+		Kind: "headroom", Status: string(f.Status), Refusal: f.Refusal, LastError: retriedFailure(f.LastError),
+	}
+	if f.Status == db.GrowthOpApplied {
+		o.Result = &CheckoutOperationResult{DebitedCents: f.DebitedCents}
+	}
+	return o
 }

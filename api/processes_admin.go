@@ -20,6 +20,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"github.com/vocdoni/saas-backend/orgtx"
+	"github.com/vocdoni/saas-backend/pricing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/log"
@@ -603,6 +604,19 @@ func (a *API) resolveVoteStatuses(ctx context.Context, rows []db.CSPProcess) (ma
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
+//	@Description	With charge, the census growth is debited from the payer's wallet instead of refused, in one
+//	@Description	step for every process it reaches, and checked before anything is debited: chargedCents is what
+//	@Description	was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+//	@Description	permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+//	@Description	otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+//	@Description	organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+//	@Description	and operationId: once paid, the webhook debits the growth and runs the write, and GET
+//	@Description	/wallet/checkout/{sessionId} reports the outcome under operation.
+//	@Description	One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+//	@Description	With charge, memberIds holds at most 10 000 ids, each a member of the organization (400
+//	@Description	otherwise, nothing written), even when the wallet covers it.
+//	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
+//	@Description	leaves out (reported in errors); the size paid for stays available.
 //	@Tags			processes
 //	@Accept			json
 //	@Produce		json
@@ -610,13 +624,14 @@ func (a *API) resolveVoteStatuses(ctx context.Context, rows []db.CSPProcess) (ma
 //	@Param			processId	path		string													true	"Process ID"
 //	@Param			request		body		apicommon.AddCensusParticipantsRequest					true	"Member IDs to add"
 //	@Success		200			{object}	apicommon.UpdateProcessCensusResponse					"Members added; no on-chain resize needed"
-//	@Success		202			{object}	apicommon.UpdateProcessCensusResponse					"Members added; maxCensusSize update enqueued"
+//	@Success		202			{object}	apicommon.UpdateProcessCensusResponse					"Resize enqueued, or held for a checkout (payment)"
 //	@Failure		400			{object}	errors.Error											"Invalid input data"
-//	@Failure		401			{object}	errors.Error											"Unauthorized"
+//	@Failure		401			{object}	errors.Error											"Unauthorized, or a non-admin charging a growth that is due"
+//	@Failure		403			{object}	errors.Error											"API key without voting:write charging a growth that is due"
 //	@Failure		404			{object}	errors.Error											"Process not found"
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessCensusGrowthQuote}	"Census growth beyond the price paid"
 //	@Failure		422			{object}	errors.Error											"Census size requires a custom quote"
-//	@Failure		409			{object}	errors.Error											"Process is not published"
+//	@Failure		409			{object}	errors.Error											"Process is not published, or a newer charge replaced it (40901)"
 //	@Failure		500			{object}	errors.Error											"Internal server error"
 //	@Failure		503			{object}	errors.Error											"Busy (50302), retry after Retry-After"
 //	@Router			/processes/{processId}/census [put]
@@ -640,23 +655,134 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		errors.ErrMalformedBody.Withf("couldn't decode participant IDs").Write(w)
 		return
 	}
+	var charged *pricing.Cents
+	if req.Charge != nil {
+		charged = new(pricing.Cents(0))
+	}
 	if len(req.MemberIDs) == 0 {
-		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Added: 0})
+		resp := &apicommon.UpdateProcessCensusResponse{Added: 0}
+		resp.ChargedCents = charged
+		apicommon.HTTPWriteJSON(w, resp)
 		return
 	}
-	grown, err := a.addProcessCensusMembers(r.Context(), vp, req.MemberIDs)
+	// The growth check and the write are one step per organization (censusGrowthLocks), the census read
+	// inside it, so parallel requests cannot each pass against the same size; propagation takes it too.
+	growthLock, err := a.censusGrowthLocks.lockOrBusy(r.Context(), vp.OrgAddress)
 	if err != nil {
 		writeAPIError(w, err)
 		return
+	}
+	defer growthLock.Unlock()
+	// pay-per-process: the census grows only as far as the price paid reaches; past that the 402 carries
+	// the growth's cost, sold by POST /processes/{processId}/census/checkout (by card, or from a managed
+	// organization's integrator wallet). An ended process is neither priced nor charged; with charge, a priced growth is paid.
+	if req.Charge == nil {
+		if err := a.censusGrowthRefusal(vp, req.MemberIDs); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	} else {
+		paid, err := a.chargeProcessCensusAdd(r, chargedCensusAdd{vp: vp, req: &req, growthLock: growthLock})
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		if paid.Payment != nil {
+			// nothing was added: no job to poll
+			apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted,
+				&apicommon.UpdateProcessCensusResponse{GrowthChargeResponse: *paid})
+			return
+		}
+		charged = paid.ChargedCents
+	}
+	resp, err := a.growProcessCensus(censusAdd{vp: vp, questions: questions, memberIDs: req.MemberIDs, growthLock: growthLock})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	resp.ChargedCents = charged
+	if resp.JobID == "" {
+		// no whole-census election to resize (subset-only questions): nothing async is pending, so 200.
+		apicommon.HTTPWriteJSON(w, resp)
+		return
+	}
+	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
+}
+
+// chargedCensusAdd is a census addition to the published process vp sent with charge, under the
+// caller's censusGrowthLocks hold growthLock.
+type chargedCensusAdd struct {
+	vp         *db.VotingProcess
+	req        *apicommon.AddCensusParticipantsRequest
+	growthLock *orgTxLock
+}
+
+// chargeProcessCensusAdd pays the census growth of adding c.req's members to the census of c.vp
+// (payGrowth), once every id is checked to be a member. A wallet that falls short opens a checkout
+// (Payment set).
+func (a *API) chargeProcessCensusAdd(r *http.Request, c chargedCensusAdd) (*apicommon.GrowthChargeResponse, error) {
+	vp, req := c.vp, c.req
+	if len(req.MemberIDs) > db.MaxGrowthOpMemberIDs {
+		return nil, errors.ErrInvalidData.Withf("a charged census update adds at most %d members", db.MaxGrowthOpMemberIDs)
+	}
+	if err := a.validateOrgMembers(vp.OrgAddress, req.MemberIDs); err != nil {
+		return nil, err
+	}
+	bill, err := a.censusGrowthBill(growthScope{vp: vp, memberIDs: req.MemberIDs})
+	if err != nil {
+		return nil, err
+	}
+	var user *db.User
+	if len(bill.Lines) > 0 {
+		var ok bool
+		if user, ok = apicommon.UserFromContext(r.Context()); !ok {
+			return nil, errors.ErrUnauthorized
+		}
+		if err := growthChargeAuth(r, user, vp.OrgAddress); err != nil {
+			return nil, err
+		}
+	}
+	charged, err := a.payGrowth(r.Context(), bill)
+	if !errors.Is(err, errGrowthCheckout) {
+		return &apicommon.GrowthChargeResponse{ChargedCents: &charged}, err
+	}
+	org, err := a.db.Organization(vp.OrgAddress)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the organization: %w", err)
+	}
+	return a.openGrowthCheckout(growthCheckout{
+		user: user, org: org, charge: req.Charge, bill: bill, growthLock: c.growthLock,
+		op: &db.CensusGrowthOp{Kind: db.GrowthOpProcessCensusAdd, ProcessID: vp.ID, MemberIDs: req.MemberIDs},
+	})
+}
+
+// censusAdd adds memberIDs to the census of the published process vp, with its questions, under
+// the caller's censusGrowthLocks hold growthLock.
+type censusAdd struct {
+	vp         *db.VotingProcess
+	questions  []db.VotingProcessQuestion
+	memberIDs  []string
+	growthLock *orgTxLock
+}
+
+// growProcessCensus adds c's members, releases c.growthLock and enqueues the on-chain resize, which
+// runs as a background orgtx ledger job. Errors: errors.Error or 500.
+func (a *API) growProcessCensus(c censusAdd) (*apicommon.UpdateProcessCensusResponse, error) {
+	vp, questions := c.vp, c.questions
+	grown, err := a.addProcessCensusMembers(vp, c.memberIDs)
+	c.growthLock.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	census := grown.census
 
 	// only whole-census questions grow when participants are added; one that names an eligibility
 	// subset is unaffected by who else joined the census. A terminal question has no room to take
-	// them, as in census propagation.
+	// them, as in census propagation, and neither has a process past its end date.
+	takesVotes := vp.TakesVotes(time.Now())
 	targets := make([]censusSizeTarget, 0, len(questions))
 	for i := range questions {
-		if isOpenStatus(questions[i].Status) && len(questions[i].EligibleMemberIDs) == 0 {
+		if takesVotes && isOpenStatus(questions[i].Status) && len(questions[i].EligibleMemberIDs) == 0 {
 			targets = append(targets, censusSizeTarget{
 				question: questions[i], census: census, size: uint64(census.Size),
 			})
@@ -664,16 +790,9 @@ func (a *API) updateVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 	}
 	jobID, err := a.enqueueSetProcessCensus(vp.OrgAddress, targets)
 	if err != nil {
-		writeAPIError(w, err)
-		return
+		return nil, err
 	}
-	resp := &apicommon.UpdateProcessCensusResponse{JobID: jobID, Added: uint32(grown.added), Errors: grown.memberErrs}
-	if jobID == "" {
-		// no whole-census election to resize (subset-only questions): nothing async is pending, so 200.
-		apicommon.HTTPWriteJSON(w, resp)
-		return
-	}
-	apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted, resp)
+	return &apicommon.UpdateProcessCensusResponse{JobID: jobID, Added: uint32(grown.added), Errors: grown.memberErrs}, nil
 }
 
 // processCensusGrowth is what addProcessCensusMembers did to a process census.
@@ -684,33 +803,13 @@ type processCensusGrowth struct {
 }
 
 // addProcessCensusMembers adds memberIDs to the census of the published process vp and stores
-// its recounted size. Its errors are errors.Error values (write them with writeAPIError),
-// or plain errors meaning 500.
-//
-// The growth check and the write it allows are one step per organization (censusGrowthLocks),
-// and the census is read inside it: two parallel requests would otherwise each pass against
-// the same size and together grow past the price paid. Memberbase propagation takes the same
-// lock. It is released before the caller enqueues the on-chain resize, which waits on orgTxLocks.
-func (a *API) addProcessCensusMembers(
-	ctx context.Context, vp *db.VotingProcess, memberIDs []string,
-) (*processCensusGrowth, error) {
-	growthLock, err := a.censusGrowthLocks.lockOrBusy(ctx, vp.OrgAddress)
-	if err != nil {
-		return nil, err
-	}
-	defer growthLock.Unlock()
+// its recounted size. The caller holds censusGrowthLocks and passed the growth check. Its errors
+// are errors.Error values, or plain errors meaning 500.
+func (a *API) addProcessCensusMembers(vp *db.VotingProcess, memberIDs []string) (*processCensusGrowth, error) {
 	census, err := a.db.Census(vp.CensusID.Hex())
 	if err != nil {
 		return nil, err
 	}
-	// pay-per-process: the price is a function of the census size, so the census may grow
-	// only as far as the price already paid reaches. Past that the 402 carries what the
-	// growth costs, which POST /processes/{processId}/census/checkout sells — by card, or
-	// from the integrator wallet for a managed organization.
-	if err := a.censusGrowthRefusal(vp, census, memberIDs); err != nil {
-		return nil, err
-	}
-
 	added, memberErrs, err := a.db.AddCensusParticipantsByMemberIDs(census.ID.Hex(), memberIDs)
 	switch {
 	case err == nil:
@@ -997,15 +1096,15 @@ func diffMemberIDs(previous, next []string) (added, removed []string) {
 //	@Accept			json
 //	@Produce		json
 //	@Security		BearerAuth
-//	@Param			processId	path		string									true	"Process ID"
-//	@Param			request		body		apicommon.AddCensusParticipantsRequest	true	"Member IDs to remove"
-//	@Success		200			{object}	apicommon.UpdateProcessCensusResponse	"Members removed"
-//	@Success		202			{object}	apicommon.UpdateProcessCensusResponse	"Members removed; maxCensusSize update enqueued"
-//	@Failure		400			{object}	errors.Error							"Invalid input data"
-//	@Failure		401			{object}	errors.Error							"Unauthorized"
-//	@Failure		404			{object}	errors.Error							"Process not found"
-//	@Failure		409			{object}	errors.Error							"Process is not published, or a member has already been signed for"
-//	@Failure		500			{object}	errors.Error							"Internal server error"
+//	@Param			processId	path		string										true	"Process ID"
+//	@Param			request		body		apicommon.RemoveCensusParticipantsRequest	true	"Member IDs to remove"
+//	@Success		200			{object}	apicommon.RemoveProcessCensusResponse		"Members removed"
+//	@Success		202			{object}	apicommon.RemoveProcessCensusResponse		"Members removed; maxCensusSize update enqueued"
+//	@Failure		400			{object}	errors.Error								"Invalid input data"
+//	@Failure		401			{object}	errors.Error								"Unauthorized"
+//	@Failure		404			{object}	errors.Error								"Process not found"
+//	@Failure		409			{object}	errors.Error								"Process is not published, or a member has already been signed for"
+//	@Failure		500			{object}	errors.Error								"Internal server error"
 //	@Router			/processes/{processId}/census [delete]
 func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Request) {
 	oid, ok := a.votingProcessID(w, r)
@@ -1024,13 +1123,13 @@ func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	var req apicommon.AddCensusParticipantsRequest
+	var req apicommon.RemoveCensusParticipantsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		errors.ErrMalformedBody.Withf("couldn't decode participant IDs").Write(w)
 		return
 	}
 	if len(req.MemberIDs) == 0 {
-		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Removed: 0})
+		apicommon.HTTPWriteJSON(w, &apicommon.RemoveProcessCensusResponse{Removed: 0})
 		return
 	}
 	if len(req.MemberIDs) > maxCensusRemoval {
@@ -1052,7 +1151,7 @@ func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if len(targetIDs) == 0 {
-		apicommon.HTTPWriteJSON(w, &apicommon.UpdateProcessCensusResponse{Removed: 0})
+		apicommon.HTTPWriteJSON(w, &apicommon.RemoveProcessCensusResponse{Removed: 0})
 		return
 	}
 
@@ -1070,7 +1169,7 @@ func (a *API) removeVotingProcessCensusHandler(w http.ResponseWriter, r *http.Re
 
 	// the participant rows actually deleted, not the ids submitted: an id naming nobody, or the
 	// same id twice, must not be reported as a removal
-	resp := &apicommon.UpdateProcessCensusResponse{Removed: uint32(removed)}
+	resp := &apicommon.RemoveProcessCensusResponse{Removed: uint32(removed)}
 	jobID, resizeErrs := a.resizeEmptiedQuestions(vp.OrgAddress, emptied)
 	resp.Errors = resizeErrs
 	if jobID != "" {

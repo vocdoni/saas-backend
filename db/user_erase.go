@@ -322,6 +322,10 @@ func (ms *MongoStorage) EraseUser(userID uint64) (*UserErasureReport, error) {
 	if _, err := ms.DeleteInvitationsByUser(user.ID, user.Email); err != nil {
 		errs = append(errs, fmt.Errorf("deleting invitations: %w", err))
 	}
+	// census growth ops the user opened, in kept organizations too: pending deleted, email removed from the rest
+	if err := ms.ForgetCensusGrowthOpsRequester(user.Email); err != nil {
+		errs = append(errs, fmt.Errorf("removing the user from census growth ops: %w", err))
+	}
 	// verification codes of any type
 	if err := ms.deleteAllVerificationCodes(user.ID); err != nil {
 		errs = append(errs, fmt.Errorf("deleting verification codes: %w", err))
@@ -451,6 +455,9 @@ func (ms *MongoStorage) eraseOrgData(address common.Address) error {
 	// left to resize.
 	if _, _, err := ms.DeleteAllOrgMembers(address); err != nil {
 		errs = append(errs, fmt.Errorf("deleting members: %w", err))
+	}
+	if err := ms.DeleteCensusGrowthOpsOfOrg(address); err != nil {
+		errs = append(errs, fmt.Errorf("deleting census growth ops: %w", err))
 	}
 	if _, err := ms.DeleteJobsByOrg(address); err != nil {
 		errs = append(errs, fmt.Errorf("deleting jobs: %w", err))

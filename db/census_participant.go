@@ -974,3 +974,22 @@ func (ms *MongoStorage) CountNewCensusParticipants(census *Census, memberIDs []s
 	}
 	return growth, nil
 }
+
+// CountListedCensusParticipants reports how many of memberIDs are participants of the census: the rows
+// RevokeMembersFromCensuses would delete there.
+func (ms *MongoStorage) CountListedCensusParticipants(census *Census, memberIDs []string) (int64, error) {
+	if census == nil || census.ID.IsZero() {
+		return 0, ErrInvalidData
+	}
+	if len(memberIDs) == 0 {
+		return 0, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	n, err := ms.censusParticipants.CountDocuments(ctx,
+		bson.M{"censusId": census.ID.Hex(), "participantID": bson.M{"$in": memberIDs}})
+	if err != nil {
+		return 0, fmt.Errorf("failed to count census participants: %w", err)
+	}
+	return n, nil
+}

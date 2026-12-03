@@ -64,6 +64,7 @@ type MongoStorage struct {
 	cspCounters         *mongo.Collection
 	certAuthAssertions  *mongo.Collection
 	certGatewayRequests *mongo.Collection
+	censusGrowthOps     *mongo.Collection
 	jobs                *mongo.Collection
 	orgTxs              *mongo.Collection
 	apiKeys             *mongo.Collection

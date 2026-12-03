@@ -2,9 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/api/apicommon"
@@ -12,6 +14,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/pricing"
 	"github.com/vocdoni/saas-backend/stripe"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/log"
 )
 
@@ -102,20 +105,18 @@ func (a *API) grandfatherProcessPayment(p processCensusProjection) (processPaid,
 	return a.processPaidState(vp.ID, paid.Payer)
 }
 
-// censusGrowthRefusal returns why adding memberIDs to a paid process's census is refused —
-// growing it past the price that was paid for it — or nil. It projects the size the census
-// would actually reach — only the memberIDs that are not participants yet — so re-sending a
-// batch that already landed is not refused as growth it is not. See censusGrowthPaymentError
-// for the check itself; write the result with writeAPIError.
-func (a *API) censusGrowthRefusal(vp *db.VotingProcess, census *db.Census, memberIDs []string) error {
-	growth, err := a.db.CountNewCensusParticipants(census, memberIDs)
+// censusGrowthRefusal returns why adding memberIDs to vp's census is refused (growth past the
+// price paid), or nil. Only ids not participants yet count, so re-sending a landed batch passes.
+// Write the result with writeAPIError.
+func (a *API) censusGrowthRefusal(vp *db.VotingProcess, memberIDs []string) error {
+	bill, err := a.censusGrowthBill(growthScope{vp: vp, memberIDs: memberIDs})
 	if err != nil {
-		return fmt.Errorf("failed to count new census participants: %w", err)
+		return err
 	}
-	return a.censusGrowthPaymentError(censusGrowth{vp: vp, census: census, by: growth})
+	return a.growthBillError(bill)
 }
 
-// censusGrowth is a proposed growth of a process's census, as censusGrowthPaymentError prices it.
+// censusGrowth is a proposed growth of a process's census, as censusGrowthLine prices it.
 type censusGrowth struct {
 	vp     *db.VotingProcess
 	census *db.Census       // vp's census as it stands, before the growth
@@ -126,23 +127,168 @@ type censusGrowth struct {
 	size int64
 }
 
-// censusGrowthPaymentError returns the 402 for growing g.vp's census by g.by members when that
-// would raise the price past what vp was paid, and nil when the growth fits. It is a price
-// check, not a size check: growth fits while the paid amount (raised by headroom purchases)
-// covers it, and a size that is quote-only is refused with ErrQuoteRequired (422) whatever was
-// paid. A payment state it cannot read refuses too: this is the only guard
-// between published elections and free growth, on the census routes and — through
-// preflightCensusGrowth — on the memberbase changes that propagate into censuses.
-//
-// The 402 carries what the growth costs, which POST /processes/{processId}/census/checkout
-// debits from the payer's wallet (after a top-up checkout when it falls short). Nothing is
-// charged here: growth is an upper bound (an id naming no member, or a member already in the
-// census, still counts), and taking money against it would buy headroom nobody uses.
-func (a *API) censusGrowthPaymentError(g censusGrowth) error {
+// growthScope is a census write to bill: the censuses it reaches (censusIDs) or one process (vp).
+// With memberIDs the growth is exact; otherwise count is an upper bound, to refuse but never charge.
+// removedIDs leave the censuses in the same write, so the participants among them offset the growth.
+type growthScope struct {
+	org        *db.Organization
+	censusIDs  []string
+	vp         *db.VotingProcess
+	memberIDs  []string
+	removedIDs []string
+	count      int
+}
+
+// growthBillLine is what one process reached by a growth leaves due: it paid FromCents, and the
+// grown census costs TargetCents.
+type growthBillLine struct {
+	ProcessID   bson.ObjectID
+	FromCents   pricing.Cents
+	TargetCents pricing.Cents
+	DueCents    pricing.Cents
+	// what the 402 reports: the quote at censusSize; and what a charge debits: the process and its
+	// organization
+	quote      pricing.Quote
+	censusSize int64
+	vp         *db.VotingProcess
+	org        *db.Organization
+}
+
+// growthBill is every process a growth reaches with something due, and their sum.
+type growthBill struct {
+	Lines         []growthBillLine
+	TotalDueCents pricing.Cents
+}
+
+// growthTarget is a process a growth reaches, with its census as it stands.
+type growthTarget struct {
+	vp     *db.VotingProcess
+	census *db.Census
+}
+
+// censusGrowthBill prices s in every process it reaches that takes votes and returns the lines due.
+// It refuses what paying cannot clear: a custom-quote size (422) and a publish in flight (409).
+// The caller holds censusGrowthLocks, so the bill holds until its write.
+func (a *API) censusGrowthBill(s growthScope) (growthBill, error) {
+	var bill growthBill
+	// a memberbase or group write adding no one grows nothing
+	if s.vp == nil && len(s.memberIDs) == 0 && s.count == 0 {
+		return bill, nil
+	}
+	targets, err := a.growthTargets(s)
+	if err != nil {
+		return bill, err
+	}
+	for _, t := range targets {
+		by := int64(s.count)
+		if len(s.memberIDs) > 0 {
+			if by, err = a.db.CountNewCensusParticipants(t.census, s.memberIDs); err != nil {
+				return bill, fmt.Errorf("failed to count new census participants: %w", err)
+			}
+		}
+		if len(s.removedIDs) > 0 {
+			gone, err := a.db.CountListedCensusParticipants(t.census, s.removedIDs)
+			if err != nil {
+				return bill, err
+			}
+			by -= gone
+		}
+		line, err := a.censusGrowthLine(censusGrowth{vp: t.vp, census: t.census, org: s.org, by: by})
+		if err != nil {
+			return bill, err
+		}
+		if line.DueCents > 0 {
+			bill.Lines = append(bill.Lines, line)
+			bill.TotalDueCents += line.DueCents
+		}
+	}
+	return bill, nil
+}
+
+// growthTargets resolves the processes s reaches that take votes, each with its census.
+func (a *API) growthTargets(s growthScope) ([]growthTarget, error) {
+	if s.vp != nil {
+		return a.processGrowthTarget(s.vp)
+	}
+	// Only processes that take votes are priced: an ended election never grows (pricing it would refuse
+	// every member), and a draft is priced by its own publish debit under this lock. Questions an earlier
+	// publish mined take votes and are priced.
+	processes, err := a.db.VotingProcessesByCensus(s.censusIDs)
+	if err != nil {
+		return nil, fmt.Errorf("could not resolve the processes of the censuses: %w", err)
+	}
+	// A publish in flight builds its unmined elections from the census it stored, and nothing resizes
+	// them once mined; its claim holds until every question is live, so refuse while it is claimed.
+	for i := range processes {
+		if processes[i].PublishInProgress() {
+			return nil, errors.ErrPublishInProgress.Withf(
+				"a publish of process %s is in progress; retry once it completes", processes[i].ID.Hex())
+		}
+	}
+	ongoing, err := a.db.OngoingQuestionsOfProcesses(processes)
+	if err != nil {
+		return nil, fmt.Errorf("could not resolve the ongoing questions of the censuses: %w", err)
+	}
+	live := make(map[bson.ObjectID]bool, len(ongoing))
+	for _, q := range ongoing {
+		live[q.ProcessID] = true
+	}
+	// a stored-ongoing question of a process past its end date (plus db.EndGrace) is not live: the
+	// CSP signs no one there, and statussync only marks it ended when something reads it. A question
+	// restricted to named members counts: the price follows the whole census.
+	now := time.Now()
+	priced := make(map[bson.ObjectID][]*db.VotingProcess, len(s.censusIDs))
+	for i := range processes {
+		if live[processes[i].ID] && processes[i].TakesVotes(now) {
+			priced[processes[i].CensusID] = append(priced[processes[i].CensusID], &processes[i])
+		}
+	}
+	var targets []growthTarget
+	for _, censusID := range s.censusIDs {
+		census, err := a.db.Census(censusID)
+		if stderrors.Is(err, db.ErrNotFound) {
+			// deleted while still linked (a draft reaped under a concurrent read): it cannot grow
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("could not load census %s: %w", censusID, err)
+		}
+		for _, vp := range priced[census.ID] {
+			targets = append(targets, growthTarget{vp: vp, census: census})
+		}
+	}
+	return targets, nil
+}
+
+// processGrowthTarget is the published process vp as a growth target, or none when it does not
+// take votes: its census then grows for free and nothing is resized.
+func (a *API) processGrowthTarget(vp *db.VotingProcess) ([]growthTarget, error) {
+	if !vp.TakesVotes(time.Now()) {
+		return nil, nil
+	}
+	ongoing, err := a.db.OngoingQuestionsOfProcesses([]db.VotingProcess{*vp})
+	if err != nil {
+		return nil, fmt.Errorf("could not resolve the ongoing questions of the process: %w", err)
+	}
+	if len(ongoing) == 0 {
+		return nil, nil
+	}
+	census, err := a.db.Census(vp.CensusID.Hex())
+	if err != nil {
+		return nil, err
+	}
+	return []growthTarget{{vp: vp, census: census}}, nil
+}
+
+// censusGrowthLine prices growing g.vp's census by g.by members: what is due over what vp paid.
+// A quote-only size is refused with ErrQuoteRequired whatever was paid, and so is an unreadable
+// payment state: this is the only guard between published elections and free growth.
+func (a *API) censusGrowthLine(g censusGrowth) (growthBillLine, error) {
 	vp, census := g.vp, g.census
+	line := growthBillLine{ProcessID: vp.ID}
 	p, projected, err := a.paidProcessProjection(vp, census, g.org)
 	if err != nil || !projected {
-		return err
+		return line, err
 	}
 	// no early exit at zero growth: the census may already have outgrown its price (grown by a
 	// path this check does not guard), and the resizes that call this with zero growth push the
@@ -153,47 +299,78 @@ func (a *API) censusGrowthPaymentError(g censusGrowth) error {
 	}
 	quote, err := quoteProcessAtCensusSize(p, size)
 	if err != nil {
-		return err
+		return line, err
 	}
 	// quote-only has no price: its zero total is never "within what was paid"
 	if quote.QuoteRequired {
-		return errors.ErrQuoteRequired.Withf("the census of process %s would need a custom quote", vp.ID.Hex())
+		return line, errors.ErrQuoteRequired.Withf("the census of process %s would need a custom quote", vp.ID.Hex())
 	}
-	paidCents := p.paid.cents()
-	if quote.TotalCents <= paidCents {
+	line.FromCents, line.TargetCents = p.paid.cents(), quote.TotalCents
+	line.quote, line.censusSize, line.vp, line.org = quote, size, vp, p.org
+	if quote.TotalCents > line.FromCents {
+		line.DueCents = quote.TotalCents - line.FromCents
+	}
+	return line, nil
+}
+
+// censusGrowthPaymentError is the refusal of growing g.vp's census by g.by members past what vp
+// was paid (growthBillError), and nil when the growth fits (censusGrowthLine).
+func (a *API) censusGrowthPaymentError(g censusGrowth) error {
+	// as growthTargets: a process past its end date never grows, so it is never priced
+	if !g.vp.TakesVotes(time.Now()) {
 		return nil
 	}
-	// carry the projection so the client sees what the growth costs and what the wallet lacks
-	wallet, err := a.db.Wallet(walletPayer(p.org))
+	line, err := a.censusGrowthLine(g)
+	if err != nil || line.DueCents == 0 {
+		return err
+	}
+	return a.growthBillError(growthBill{Lines: []growthBillLine{line}, TotalDueCents: line.DueCents})
+}
+
+// growthBillError returns the 402 of a bill with something due (nil when empty), naming its first
+// process. A managed organization has no checkout: past its spend cap it gets 40183, and when its
+// integrator's wallet falls short of the whole bill, 40175.
+func (a *API) growthBillError(bill growthBill) error {
+	if len(bill.Lines) == 0 {
+		return nil
+	}
+	first := bill.Lines[0]
+	org := first.org
+	wallet, err := a.db.Wallet(walletPayer(org))
 	if err != nil {
 		return errors.ErrGenericInternalServerError.WithErr(err)
 	}
-	dueCents := quote.TotalCents - paidCents
-	// census/checkout debits as a publish does, refusing a managed organization's spend cap before
-	// its integrator's balance, and so does this
-	if p.org.ManagedBy != (common.Address{}) {
-		if err := spendCapError(wallet.ManagedOrgSpend(p.org.Address), dueCents); err != nil {
+	if org.ManagedBy != (common.Address{}) {
+		if err := spendCapError(wallet.ManagedOrgSpend(org.Address), bill.TotalDueCents); err != nil {
 			return err
 		}
+		if wallet.BalanceCents < bill.TotalDueCents {
+			return walletShortError(walletShort{
+				org: org, quote: first.quote, dueCents: bill.TotalDueCents, balanceCents: wallet.BalanceCents,
+			})
+		}
 	}
-	// a managed organization has no checkout: census/checkout debits its integrator's wallet, and
-	// when that falls short refuses with 40175, so the refusal here is that same 40175
-	if p.org.ManagedBy != (common.Address{}) && wallet.BalanceCents < dueCents {
-		return walletShortError(walletShort{org: p.org, quote: quote, dueCents: dueCents, balanceCents: wallet.BalanceCents})
+	processes := make([]apicommon.ProcessGrowthDue, len(bill.Lines))
+	for i, line := range bill.Lines {
+		processes[i] = apicommon.ProcessGrowthDue{
+			ProcessID: line.ProcessID.Hex(), DueCents: line.DueCents, CensusSize: line.censusSize,
+		}
 	}
 	return errors.ErrPaymentRequired.
 		Withf("the census of process %s cannot grow beyond the size it was paid for; "+
-			"buy the difference with POST /processes/{processId}/census/checkout", vp.ID.Hex()).
+			"buy the difference with POST /processes/{processId}/census/checkout", first.ProcessID.Hex()).
 		WithData(apicommon.ProcessCensusGrowthQuote{
-			ProcessID:      vp.ID.Hex(),
-			Lines:          quote.Lines,
-			TotalCents:     quote.TotalCents,
-			PaidCents:      paidCents,
-			DueCents:       dueCents,
-			CensusSize:     size,
+			ProcessID:      first.ProcessID.Hex(),
+			Lines:          first.quote.Lines,
+			TotalCents:     first.TargetCents,
+			PaidCents:      first.FromCents,
+			DueCents:       first.DueCents,
+			CensusSize:     first.censusSize,
 			Currency:       "eur",
 			BalanceCents:   wallet.BalanceCents,
-			ShortfallCents: max(dueCents-wallet.BalanceCents, 0),
+			ShortfallCents: max(bill.TotalDueCents-wallet.BalanceCents, 0),
+			Processes:      processes,
+			TotalDueCents:  bill.TotalDueCents,
 		})
 }
 
@@ -211,13 +388,10 @@ func (a *API) censusGrowthPaymentError(g censusGrowth) error {
 //	@Description	debited once that payment is verified by webhook — never before, so a published process's
 //	@Description	census stays refused until then; if the process changed meanwhile the credit stays in the
 //	@Description	wallet.
-//	@Description	There is no status of its own for that checkout: poll GET /processes/{processId}/checkout,
-//	@Description	whose amountCents reaches the new price once the headroom is debited, and the wallet
-//	@Description	history (GET /organizations/{orgAddress}/wallet), which shows the topup credit and then a
-//	@Description	payment row for the process. A topup with no payment row after it means the debit was
-//	@Description	refused: for a published process, retry the growth and, on its 402 (shortfallCents 0),
-//	@Description	call this endpoint again to debit the wallet; for a draft, publish it again: the publish
-//	@Description	debits the difference from the wallet.
+//	@Description	GET /wallet/checkout/{sessionId} reports that debit under operation (kind headroom):
+//	@Description	applied with debitedCents, refused with the reason (the credit stays in the wallet), or
+//	@Description	pending while a failed delivery is retried. After a refusal on a published process, retry
+//	@Description	the growth; for a draft, publish it again: the publish debits the difference.
 //	@Description	400 when the process has no completed payment, or when the target does not cost more
 //	@Description	than was already paid. Requires Admin role.
 //	@Description	Also callable with a scoped API key (scope: `voting:write`).
@@ -268,6 +442,14 @@ func (a *API) createProcessCensusCheckoutHandler(w http.ResponseWriter, r *http.
 		writeAPIError(w, err)
 		return
 	}
+	// a charged growth bills each process from what it paid and debits line by line under this lock:
+	// moving a paid price under it would stop that charge halfway
+	growthLock, err := a.censusGrowthLocks.lockOrBusy(r.Context(), vp.OrgAddress)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	defer growthLock.Unlock()
 	census, err := a.db.Census(vp.CensusID.Hex())
 	if err != nil {
 		errors.ErrGenericInternalServerError.WithErr(err).Write(w)
@@ -311,6 +493,7 @@ func (a *API) createProcessCensusCheckoutHandler(w http.ResponseWriter, r *http.
 	// priced from what the process paid as read above and applies only while that still holds, and
 	// prices in no add-on of its own, so it never stamps a new one.
 	debited, err := a.chargeProcessWallet(processCharge{vp: vp, org: p.org, quote: quote, fromCents: &paidCents})
+	growthLock.Unlock() // not held through Stripe
 	if err == nil {
 		log.Infow("census headroom debited from the wallet", "processId", oid.Hex(),
 			"censusSize", req.CensusSize, "paidCents", paidCents, "targetCents", quote.TotalCents,

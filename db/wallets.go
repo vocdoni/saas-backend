@@ -637,6 +637,36 @@ func (ms *MongoStorage) WalletEntry(orgAddress common.Address, idempotencyKey st
 	return entry, nil
 }
 
+// ProcessDebit returns the debit row keyed by d's ProcessID, Attempt and PriceCents in d.OrgAddress's
+// wallet, or ErrNotFound.
+func (ms *MongoStorage) ProcessDebit(d WalletDebit) (*WalletLedgerEntry, error) {
+	return ms.WalletEntry(d.OrgAddress, walletDebitKey(d.ProcessID, d.Attempt, d.PriceCents))
+}
+
+// SetWalletTopUpFollowUp records f on orgAddress's topup row of sessionID. An applied or refused
+// outcome is final, so a redelivery never overwrites it; reports whether the row took f.
+func (ms *MongoStorage) SetWalletTopUpFollowUp(orgAddress common.Address, sessionID string, f TopUpFollowUp) (bool, error) {
+	if (orgAddress.Cmp(common.Address{}) == 0) || sessionID == "" {
+		return false, ErrInvalidData
+	}
+	// the credit may still be in Unposted, with no row to update yet
+	if err := ms.drainWallet(orgAddress); err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	res, err := ms.walletLedger.UpdateOne(ctx, bson.M{
+		"orgAddress":      orgAddress,
+		"idempotencyKey":  sessionID,
+		"kind":            WalletEntryTopUp,
+		"followUp.status": bson.M{"$nin": bson.A{GrowthOpApplied, GrowthOpRefused}},
+	}, bson.M{"$set": bson.M{"followUp": f}})
+	if err != nil {
+		return false, fmt.Errorf("failed to record top-up follow-up: %w", err)
+	}
+	return res.MatchedCount > 0, nil
+}
+
 // WalletLedgerEntryByID returns orgAddress's ledger entry with id, or ErrNotFound when the wallet
 // has none with it: an id from another wallet is not found either, so a caller never learns it
 // exists elsewhere. It drains the wallet first, so a movement not posted yet is found.

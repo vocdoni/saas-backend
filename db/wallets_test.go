@@ -565,3 +565,64 @@ func TestStoredWalletBalance(t *testing.T) {
 	c.Assert(wallet.BalanceCents, qt.Equals, balance)
 	assertWalletConsistent(c, testOrgAddress)
 }
+
+// TestWalletTopUpFollowUp: the outcome of a topup's headroom debit is recorded on the topup's row,
+// a pending one is overwritten by the next delivery, and a final one is never overwritten.
+func TestWalletTopUpFollowUp(t *testing.T) {
+	c := qt.New(t)
+	c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
+
+	// no topup row for the session: nothing to record on
+	ok, err := testDB.SetWalletTopUpFollowUp(testOrgAddress, "cs_followup", TopUpFollowUp{Status: GrowthOpPending})
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsFalse)
+
+	c.Assert(topUpTestWallet(1_000, "cs_followup"), qt.IsNil)
+	ok, err = testDB.SetWalletTopUpFollowUp(testOrgAddress, "cs_followup",
+		TopUpFollowUp{Status: GrowthOpPending, LastError: "busy"})
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+	entry, err := testDB.WalletEntry(testOrgAddress, "cs_followup")
+	c.Assert(err, qt.IsNil)
+	c.Assert(entry.FollowUp, qt.DeepEquals, &TopUpFollowUp{Status: GrowthOpPending, LastError: "busy"})
+
+	applied := TopUpFollowUp{Status: GrowthOpApplied, DebitedCents: 660}
+	ok, err = testDB.SetWalletTopUpFollowUp(testOrgAddress, "cs_followup", applied)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+
+	// a replay finds it final: the zero debit of the redelivery is not recorded over it
+	ok, err = testDB.SetWalletTopUpFollowUp(testOrgAddress, "cs_followup", TopUpFollowUp{Status: GrowthOpApplied})
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsFalse)
+	entry, err = testDB.WalletEntry(testOrgAddress, "cs_followup")
+	c.Assert(err, qt.IsNil)
+	c.Assert(entry.FollowUp, qt.DeepEquals, &applied)
+
+	_, err = testDB.SetWalletTopUpFollowUp(testOrgAddress, "", applied)
+	c.Assert(err, qt.ErrorIs, ErrInvalidData)
+}
+
+// TestWalletProcessDebit: a process debit is found by its process, attempt and price, and only by them.
+func TestWalletProcessDebit(t *testing.T) {
+	c := qt.New(t)
+	c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
+	c.Assert(topUpTestWallet(10_000, "cs_processdebit"), qt.IsNil)
+	processID := bson.NewObjectID()
+	c.Assert(testDB.DebitWalletForProcess(WalletDebit{
+		OrgAddress: testOrgAddress, ProcessID: processID, AmountCents: 1_500, PriceCents: 4_000, Attempt: 1,
+	}), qt.IsNil)
+
+	key := WalletDebit{OrgAddress: testOrgAddress, ProcessID: processID, PriceCents: 4_000, Attempt: 1}
+	got, err := testDB.ProcessDebit(key)
+	c.Assert(err, qt.IsNil)
+	c.Assert(got.AmountCents, qt.Equals, pricing.Cents(-1_500))
+	c.Assert(got.Kind, qt.Equals, WalletEntryPayment)
+
+	otherPrice, otherAttempt := key, key
+	otherPrice.PriceCents, otherAttempt.Attempt = 4_001, 0
+	for _, d := range []WalletDebit{otherPrice, otherAttempt} {
+		_, err = testDB.ProcessDebit(d)
+		c.Assert(err, qt.ErrorIs, ErrNotFound, qt.Commentf("debit %+v", d))
+	}
+}

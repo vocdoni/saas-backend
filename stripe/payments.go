@@ -38,6 +38,9 @@ const (
 	// applied only while the process still paid exactly that, so a stale session never buys
 	// headroom from a base it did not price.
 	MetadataKeyProcessTopUpFromCents = "process_topup_from_cents"
+	// MetadataKeyGrowthOpID marks a top-up as paying a census growth op (value: the op id hex):
+	// once credited, the wallet pays the op's growth and its census write runs.
+	MetadataKeyGrowthOpID = "growth_op_id"
 	// MetadataKeyRequestedBy carries the email of the user who started the checkout.
 	MetadataKeyRequestedBy = "requested_by"
 	// MetadataKeyWalletTopUpSource is set on every top-up invoice and names what issued it:
@@ -285,7 +288,20 @@ func (s *Service) handleCheckoutSessionFailed(event *stripeapi.Event) error {
 	if err != nil {
 		return err
 	}
-	if session.Metadata[MetadataKeyWalletTopUpOrg] == "" || session.Metadata[MetadataKeyProcessID] == "" {
+	if session.Metadata[MetadataKeyWalletTopUpOrg] == "" {
+		return nil
+	}
+	if session.Metadata[MetadataKeyGrowthOpID] != "" {
+		opID, err := sessionGrowthOpID(session)
+		if err != nil || s.OnGrowthCheckoutDropped == nil {
+			return err
+		}
+		if err := s.OnGrowthCheckoutDropped(opID, session.ID); err != nil {
+			return fmt.Errorf("failed to drop census growth op %s: %w", opID.Hex(), err)
+		}
+		return nil
+	}
+	if session.Metadata[MetadataKeyProcessID] == "" {
 		return nil
 	}
 	processID, err := sessionProcessID(session)
@@ -312,6 +328,25 @@ func sessionProcessID(session *stripeapi.CheckoutSession) (bson.ObjectID, error)
 	return processID, nil
 }
 
+// sessionGrowthOpID parses the census growth op a top-up session pays for.
+func sessionGrowthOpID(session *stripeapi.CheckoutSession) (bson.ObjectID, error) {
+	raw := session.Metadata[MetadataKeyGrowthOpID]
+	opID, err := bson.ObjectIDFromHex(raw)
+	if err != nil {
+		return bson.NilObjectID, fmt.Errorf("invalid census growth op id %q in session %s metadata (%v): %w",
+			raw, session.ID, err, errPermanentEvent)
+	}
+	return opID, nil
+}
+
+// GrowthTopUp is a credited top-up opened for a census growth op: the wallet OrgAddress was
+// credited, and now pays the op's growth.
+type GrowthTopUp struct {
+	OpID       bson.ObjectID
+	SessionID  string
+	OrgAddress common.Address
+}
+
 // netPaidCents is what a session's items were paid for, VAT excluded: the subtotal, which
 // Stripe reports before discounts, less any discount.
 func netPaidCents(session *stripeapi.CheckoutSession) pricing.Cents {
@@ -323,18 +358,18 @@ func netPaidCents(session *stripeapi.CheckoutSession) pricing.Cents {
 
 // ProcessTopUp is a credited top-up that was opened for a process: the wallet now pays its
 // publish (HeadroomCents zero) or raises its census envelope from FromCents to HeadroomCents.
+// OrgAddress is the wallet it credited.
 type ProcessTopUp struct {
 	ProcessID     bson.ObjectID
 	SessionID     string
+	OrgAddress    common.Address
 	HeadroomCents pricing.Cents
 	FromCents     pricing.Cents
 }
 
-// creditWalletTopUp credits a verified top-up to the wallet named in the session, then hands a
-// top-up opened for a process to OnProcessTopUp. The net (pre-tax, after any discount) amount is
-// what was paid for; VAT goes to the tax authority, not the balance. The session id is the
-// idempotency key, so replays cannot double-credit; the follow-up runs on every delivery and is
-// idempotent on its own.
+// creditWalletTopUp credits a verified top-up's net amount (pre-tax, after discounts: VAT is not
+// balance) to the session's wallet, keyed by session id so replays cannot double-credit. Then, on every
+// delivery, a growth op's top-up goes to OnGrowthTopUp and a process's to OnProcessTopUp, both idempotent.
 func (s *Service) creditWalletTopUp(session *stripeapi.CheckoutSession) error {
 	if session.PaymentStatus != stripeapi.CheckoutSessionPaymentStatusPaid {
 		// delayed payment method still clearing: credit nothing until it does
@@ -342,6 +377,19 @@ func (s *Service) creditWalletTopUp(session *stripeapi.CheckoutSession) error {
 	}
 	if err := s.creditTopUpSession(session); err != nil {
 		return err
+	}
+	if session.Metadata[MetadataKeyGrowthOpID] != "" {
+		// parsed after the credit, as below
+		opID, err := sessionGrowthOpID(session)
+		if err != nil || s.OnGrowthTopUp == nil {
+			return err
+		}
+		if err := s.OnGrowthTopUp(GrowthTopUp{
+			OpID: opID, SessionID: session.ID, OrgAddress: common.HexToAddress(session.Metadata[MetadataKeyWalletTopUpOrg]),
+		}); err != nil {
+			return fmt.Errorf("failed to apply census growth op %s: %w", opID.Hex(), err)
+		}
+		return nil
 	}
 	if session.Metadata[MetadataKeyProcessID] == "" || s.OnProcessTopUp == nil {
 		return nil
@@ -442,7 +490,11 @@ func sessionProcessTopUp(session *stripeapi.CheckoutSession) (*ProcessTopUp, err
 	if err != nil {
 		return nil, err
 	}
-	topUp := &ProcessTopUp{ProcessID: processID, SessionID: session.ID}
+	// the wallet address was validated by the credit, which runs first
+	topUp := &ProcessTopUp{
+		ProcessID: processID, SessionID: session.ID,
+		OrgAddress: common.HexToAddress(session.Metadata[MetadataKeyWalletTopUpOrg]),
+	}
 	if raw := session.Metadata[MetadataKeyProcessTopUpCents]; raw != "" {
 		target, terr := strconv.ParseInt(raw, 10, 64)
 		from, ferr := strconv.ParseInt(session.Metadata[MetadataKeyProcessTopUpFromCents], 10, 64)

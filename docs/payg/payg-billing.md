@@ -704,6 +704,18 @@ and reported in the response's `errors`, never put on chain unpaid (and logged: 
 
 The checkout alone only debits; it resizes nothing.
 
+A process past its `endDate` plus one minute is no longer priced or resized by any of this. A member
+upsert, a group update or `PUT /processes/{id}/census` sent with `charge` (`{returnURL, locale}`;
+an admin of the organization, plus the `voting:write` scope for an API key, and only when a growth
+is due) debits the wallet within the request and reports `chargedCents`. When the wallet falls short
+for a user session of a self-paying organization, nothing is written and the answer is a 202 with
+`payment` (the top-up checkout) and `operationId`: once it is paid, the webhook applies the stored
+operation, and `GET /wallet/checkout/{sessionId}` reports it under `operation`. An API key or a
+managed organization never gets that checkout: its short wallet answers 402. A group update is
+billed for its net growth: the members it removes from a census offset those it adds. A newer
+checkout of the same kind replaces the requester's earlier pending one, unless that one completed
+with its payment still clearing: it stays and is applied once paid.
+
 A member upsert (`PUT /organizations/{org}/members`) whose edit turned into a creation, because
 the member was deleted concurrently, is guarded like a create: when that growth is refused (409,
 402, 422 or a busy lock) the member is still written, the answer is a 200 with its `id` and an
@@ -713,8 +725,10 @@ the upsert does not add it, since it now exists: add it with `PUT /processes/{id
 `PUT /processes/{id}`.
 
 Growth past that price answers **402** (40178) with a `ProcessCensusGrowthQuote`
-(`{lines, totalCents, paidCents, dueCents, censusSize, currency, balanceCents, shortfallCents}`:
-`shortfallCents` is what the payer's wallet lacks of `dueCents`) rather than a flat refusal, and
+(`{lines, totalCents, paidCents, dueCents, censusSize, currency, balanceCents, shortfallCents,
+processes, totalDueCents}`:
+`shortfallCents` is what the payer's wallet lacks of `totalDueCents`, the sum due over every
+process the growth reaches) rather than a flat refusal, and
 `POST /processes/{processId}/census/checkout {censusSize, returnURL, locale}` sells exactly that
 difference, for every payer, from the wallet:
 
@@ -732,11 +746,12 @@ difference, for every payer, from the wallet:
   process still paid exactly `process_topup_from_cents`; a replay finds the envelope raised and
   debits nothing, and any refusal (the process deleted or refunded, the envelope moved — a failed
   publish credited back meanwhile) leaves the credit in the
-  wallet, where a new `census/checkout` spends it. This checkout has no status of its own: poll
-  `GET /processes/{id}/checkout`, whose `amountCents` reaches the new price once the headroom is
-  debited, and the wallet history (`GET /organizations/{orgAddress}/wallet`), which shows the
-  `topup` credit and then a `payment` row for the process. A `topup` with no `payment` after it
-  means the debit was refused: for a published process, retry the growth, and on its 402
+  wallet, where a new `census/checkout` spends it. Once credited, `GET /wallet/checkout/{sessionId}`
+  reports that debit under `operation` (kind `headroom`): `pending` while it is retried (`lastError`),
+  then `applied` with `result.debitedCents`, or `refused` with the `refusal` reason. The process's
+  `GET /processes/{id}/checkout` (`amountCents` reaches the new price) and the wallet history
+  (`GET /organizations/{orgAddress}/wallet`, a `topup` credit then a `payment` row) show the same
+  debit. After a refusal: for a published process, retry the growth, and on its 402
   (`shortfallCents: 0`) call `census/checkout` again to debit the wallet; for a draft, publish it
   again, and the publish debits the difference from the wallet. Until then a published process's
   census stays refused; a draft's only refusal is its publish (402).

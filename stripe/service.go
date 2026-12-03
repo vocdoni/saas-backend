@@ -24,6 +24,12 @@ type Service struct {
 	// OnProcessCheckoutDropped, when set, is invoked when a process's top-up checkout expires or
 	// its delayed payment fails, to drop the process's pending payment and its add-on claims.
 	OnProcessCheckoutDropped func(processID bson.ObjectID, sessionID string) error
+	// OnGrowthTopUp, when set, is invoked after a top-up opened for a census growth op is credited,
+	// on every delivery, like OnProcessTopUp: it pays the op's growth and runs its write.
+	OnGrowthTopUp func(GrowthTopUp) error
+	// OnGrowthCheckoutDropped, when set, is invoked when a census growth op's top-up checkout
+	// expires or its delayed payment fails, to drop the op.
+	OnGrowthCheckoutDropped func(opID bson.ObjectID, sessionID string) error
 }
 
 // NewService creates a new Stripe service

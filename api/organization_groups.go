@@ -10,6 +10,7 @@ import (
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
+	"github.com/vocdoni/saas-backend/pricing"
 	"go.vocdoni.io/dvote/log"
 )
 
@@ -264,6 +265,20 @@ func (a *API) createOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 //	@Description	integrator's wallet falls short (data: requiredCents, availableCents), or 40183 past the
 //	@Description	spend cap its integrator set (data: capCents, spentCents, requiredCents).
 //	@Description	422 when the grown census needs a custom quote.
+//	@Description	With charge, the census growth is debited from the payer's wallet instead of refused, in one
+//	@Description	step for every process it reaches, and checked before anything is debited: chargedCents is what
+//	@Description	was debited (0 when nothing was due). Only a growth that is due needs more than the write's own
+//	@Description	permission: an admin (401 otherwise) and, for an API key, the `voting:write` scope too (403
+//	@Description	otherwise). A wallet that falls short gets the 402 above for an API key or a managed
+//	@Description	organization; otherwise the write is held and a 202 carries payment (a wallet top-up checkout)
+//	@Description	and operationId: once paid, the webhook debits the growth and runs the write, and GET
+//	@Description	/wallet/checkout/{sessionId} reports the outcome under operation.
+//	@Description	One pending checkout per user and kind: a newer one replaces it, and its operation then reads dropped.
+//	@Description	With charge, at most 10 000 of addMembers may be new to the group (400 otherwise), even if the wallet covers it.
+//	@Description	chargedCents covers every member sent that is not in the census yet, including one the census
+//	@Description	leaves out (reported in errors); the size paid for stays available.
+//	@Description	A group update held for a checkout may only add members: with removeMembers, title or
+//	@Description	description it is refused with 400.
 //	@Description	409 (40903) while a process built on a census the change grows holds its publish claim:
 //	@Description	nothing is written; retry once the claim is released: when its publish job ends, or up to 15
 //	@Description	minutes after a service restart (PublishStaleAfter), as for POST /processes/{processId}/publish.
@@ -276,11 +291,12 @@ func (a *API) createOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 //	@Param			groupId		path		string													true	"Group ID"
 //	@Param			group		body		apicommon.UpdateOrganizationMemberGroupsRequest			true	"Group info to update"
 //	@Success		200			{object}	apicommon.UpdateOrganizationMemberGroupResponse			"Census resize jobs and errors; bare OK if neither"
+//	@Success		202			{object}	apicommon.UpdateOrganizationMemberGroupResponse			"Held for a checkout (payment)"
 //	@Failure		400			{object}	errors.Error											"Invalid input data, or organization/group not found"
-//	@Failure		401			{object}	errors.Error											"Unauthorized"
-//	@Failure		403			{object}	errors.Error											"Auto-generated group membership cannot be modified"
+//	@Failure		401			{object}	errors.Error											"Unauthorized, or a non-admin charging a growth that is due"
+//	@Failure		403			{object}	errors.Error											"Auto-generated group, or an API key without voting:write for a due growth"
 //	@Failure		402			{object}	errors.Error{data=apicommon.ProcessCensusGrowthQuote}	"Census growth beyond the price paid"
-//	@Failure		409			{object}	errors.Error											"A process on the census is being published (40903)"
+//	@Failure		409			{object}	errors.Error											"Census process being published (40903), or a newer charge replaced it (40901)"
 //	@Failure		422			{object}	errors.Error											"Census size requires a custom quote"
 //	@Failure		500			{object}	errors.Error											"Internal server error"
 //	@Failure		503			{object}	errors.Error											"Busy (50302), retry after Retry-After"
@@ -372,50 +388,141 @@ func (a *API) updateOrganizationMemberGroupHandler(w http.ResponseWriter, r *htt
 		return
 	}
 	defer growthLock.Unlock()
-	if err := a.preflightCensusGrowth(org, group.CensusIDs, len(addedMembers)); err != nil {
+	var charged *pricing.Cents
+	if toUpdate.Charge == nil {
+		if err := a.preflightCensusGrowth(org, group.CensusIDs, len(addedMembers)); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+	} else {
+		paid, err := a.chargeGroupUpdate(r, chargedGroupUpdate{
+			user: user, org: org, group: group, req: &toUpdate, added: addedMembers, removed: removedInGroup,
+			growthLock: growthLock,
+		})
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		if paid.Payment != nil {
+			apicommon.HTTPWriteJSONStatus(w, http.StatusAccepted,
+				apicommon.UpdateOrganizationMemberGroupResponse{GrowthChargeResponse: *paid})
+			return
+		}
+		charged = paid.ChargedCents
+	}
+
+	resp, err := a.applyGroupUpdate(org, group, groupUpdate{
+		title: toUpdate.Title, description: toUpdate.Description,
+		add: toUpdate.AddMembers, remove: toUpdate.RemoveMembers, propagate: addedMembers,
+	})
+	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
+	resp.ChargedCents = charged
+	// nothing to report: keep the bare OK existing clients expect
+	if charged == nil && len(resp.CensusJobIDs) == 0 && len(resp.Errors) == 0 {
+		apicommon.HTTPWriteOK(w)
+		return
+	}
+	apicommon.HTTPWriteJSON(w, resp)
+}
 
-	emptied, err := a.db.UpdateOrganizationMemberGroup(
-		groupID,
-		org.Address,
-		toUpdate.Title,
-		toUpdate.Description,
-		toUpdate.AddMembers,
-		toUpdate.RemoveMembers,
-	)
+// chargedGroupUpdate is a group update sent with charge, under censusGrowthLocks: added and removed
+// are the members it adds that the group does not hold yet and removes that it holds.
+type chargedGroupUpdate struct {
+	user       *db.User
+	org        *db.Organization
+	group      *db.OrganizationMemberGroup
+	req        *apicommon.UpdateOrganizationMemberGroupsRequest
+	added      []string
+	removed    []string
+	growthLock *orgTxLock
+}
+
+// chargeGroupUpdate pays the growth of a charged group update (payGrowth): the added members not in
+// each census yet, less the removed ones it holds, after every check that can refuse the update. A short wallet opens a checkout
+// for the addition alone (Payment set), so the update may then not also remove members or edit it.
+func (a *API) chargeGroupUpdate(r *http.Request, c chargedGroupUpdate) (*apicommon.GrowthChargeResponse, error) {
+	if c.group.IsAutoGroup && (len(c.req.AddMembers) > 0 || len(c.req.RemoveMembers) > 0) {
+		return nil, errors.ErrAutoGroupMembersCannotBeModified
+	}
+	if len(c.added) > db.MaxGrowthOpMemberIDs {
+		return nil, errors.ErrInvalidData.Withf("a charged group update adds at most %d members", db.MaxGrowthOpMemberIDs)
+	}
+	if len(c.req.AddMembers) > 0 {
+		if err := a.validateOrgMembers(c.org.Address, c.req.AddMembers); err != nil {
+			return nil, err
+		}
+	}
+	bill, err := a.censusGrowthBill(growthScope{
+		org: c.org, censusIDs: c.group.CensusIDs, memberIDs: c.added, removedIDs: c.removed,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(bill.Lines) > 0 {
+		if err := growthChargeAuth(r, c.user, c.org.Address); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.added) > 0 && len(c.group.CensusIDs) > 0 {
+		if err := a.signerPreflight(c.org); err != nil {
+			return nil, err
+		}
+	}
+	charged, err := a.payGrowth(r.Context(), bill)
+	if !errors.Is(err, errGrowthCheckout) {
+		return &apicommon.GrowthChargeResponse{ChargedCents: &charged}, err
+	}
+	if len(c.req.RemoveMembers) > 0 || c.req.Title != "" || c.req.Description != "" {
+		return nil, errors.ErrInvalidData.Withf("an update paid by checkout may only add members: " +
+			"send removeMembers, title and description on their own")
+	}
+	return a.openGrowthCheckout(growthCheckout{
+		user: c.user, org: c.org, charge: c.req.Charge, bill: bill, growthLock: c.growthLock,
+		op: &db.CensusGrowthOp{Kind: db.GrowthOpGroupAdd, GroupID: c.group.ID.Hex(), MemberIDs: c.added},
+	})
+}
+
+// groupUpdate is a group write: its info, the members it adds and removes, and propagate, the
+// added members that join its censuses (net of the group's members, see the update handler).
+type groupUpdate struct {
+	title, description string
+	add, remove        []string
+	propagate          []string
+}
+
+// applyGroupUpdate applies u to group, resizes the questions its removals opened to the whole census
+// and propagates u.propagate to its censuses, drafts included. The caller holds censusGrowthLocks;
+// errors are errors.Error values.
+func (a *API) applyGroupUpdate(
+	org *db.Organization, group *db.OrganizationMemberGroup, u groupUpdate,
+) (*apicommon.UpdateOrganizationMemberGroupResponse, error) {
+	groupID := group.ID.Hex()
+	emptied, err := a.db.UpdateOrganizationMemberGroup(groupID, org.Address, u.title, u.description, u.add, u.remove)
 	if err != nil {
 		switch err {
 		case db.ErrNotFound, db.ErrInvalidData:
-			errors.ErrInvalidData.Withf("group not found").Write(w)
+			return nil, errors.ErrInvalidData.Withf("group not found")
 		case db.ErrAutoGroupMembersCannotBeModified:
-			errors.ErrAutoGroupMembersCannotBeModified.Write(w)
+			return nil, errors.ErrAutoGroupMembersCannotBeModified
 		default:
-			errors.ErrGenericInternalServerError.Withf("could not update organization member group: %v", err).Write(w)
+			return nil, errors.ErrGenericInternalServerError.Withf("could not update organization member group: %v", err)
 		}
-		return
 	}
-	resp := apicommon.UpdateOrganizationMemberGroupResponse{}
+	resp := &apicommon.UpdateOrganizationMemberGroupResponse{}
 	jobID, resizeErrs := a.resizeEmptiedQuestions(org.Address, emptied)
 	if jobID != "" {
 		resp.CensusJobIDs = append(resp.CensusJobIDs, jobID)
 	}
 	resp.Errors = append(resp.Errors, resizeErrs...)
-	// members joining the group join its censuses too, drafts included: the census tracks the
-	// memberbase regardless, and it is only the on-chain resize that needs a published question.
-	// Only the genuinely-new members are propagated — see addedMembers above.
-	if len(addedMembers) > 0 {
-		propagated := a.propagateMembersToCensuses(org.Address, group.CensusIDs, addedMembers)
+	if len(u.propagate) > 0 {
+		propagated := a.propagateMembersToCensuses(org.Address, group.CensusIDs, u.propagate)
 		resp.CensusJobIDs = append(resp.CensusJobIDs, propagated.JobIDs...)
 		resp.Errors = append(resp.Errors, propagated.Errors...)
 	}
-	// the endpoint answered a bare OK before; it still does when there is nothing to report
-	if len(resp.CensusJobIDs) == 0 && len(resp.Errors) == 0 {
-		apicommon.HTTPWriteOK(w)
-		return
-	}
-	apicommon.HTTPWriteJSON(w, &resp)
+	return resp, nil
 }
 
 // deleteOrganizationMemberGroupHandler godoc
