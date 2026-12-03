@@ -127,6 +127,12 @@ jobs:
               fi
               sleep 3
             done
+            # A fork's merge commit would run go test with the deploy key installed, so fork PRs
+            # are refused before the test job checks anything out.
+            head_repo="$(jq -r '.head.repo.full_name // empty' "$pr_json")"
+            if [ "$head_repo" != "$REPO" ]; then
+              fail "PR #$PR comes from ${head_repo:-a deleted fork}, not $REPO; /integration runs only on its branches"
+            fi
             merge_sha="$(jq -r '.merge_commit_sha // empty' "$pr_json")"
             mergeable="$(jq -r '.mergeable' "$pr_json")"
             if [ -z "$merge_sha" ] || [ "$mergeable" != true ]; then
