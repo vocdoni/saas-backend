@@ -537,12 +537,16 @@ func (a *API) initRouter() http.Handler {
 		r.Post(pattern, h)
 	}
 
-	// the health check stays outside the throttle, so a saturated instance still answers it
+	// the health check and the metrics scrape stay outside the throttle, so a saturated instance
+	// still answers them; /metrics rejects requests without its bearer token before doing any work
 	handle(r, http.MethodGet, "/ping", func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := w.Write([]byte(".")); err != nil {
 			log.Warnw("failed to write ping response", "error", err)
 		}
 	})
+	if a.metricsToken != "" {
+		handle(r, http.MethodGet, metricsEndpoint, requireBearer(a.metricsToken, promhttp.Handler()).ServeHTTP)
+	}
 
 	// every route group takes its slots from this one throttle (see api/throttle.go)
 	throttle := newRequestThrottle()
@@ -658,9 +662,6 @@ func (a *API) initRouter() http.Handler {
 			// exempt: it writes nothing (signature check and metrics only) and Twilio does not
 			// retry it, so refusing it would just drop the canary's delivery statuses.
 			handleExempt(r, SMSStatusCallbackRoute, a.smsStatus)
-		}
-		if a.metricsToken != "" {
-			handle(r, http.MethodGet, metricsEndpoint, requireBearer(a.metricsToken, promhttp.Handler()).ServeHTTP)
 		}
 
 		handleExempt(r, authLoginEndpoint, a.authLoginHandler)

@@ -7,7 +7,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 )
 
-// Request admission. Every route but the /ping health check takes one of maxInFlightRequests slots
+// Request admission. Every route but /ping and /metrics takes one of maxInFlightRequests slots
 // for as long as its handler runs. A request that finds them all taken waits in a backlog for up to
 // requestBacklogTimeout instead of getting a 429 at once, so a short burst costs milliseconds of
 // latency, not errors.
