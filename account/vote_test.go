@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	qt "github.com/frankban/quicktest"
 	"go.vocdoni.io/dvote/api"
@@ -35,6 +36,21 @@ func TestTransientSendErr(t *testing.T) {
 			c := qt.New(t)
 			c.Assert(transientSendErr(fmt.Errorf("%s", tc.err)), qt.Equals, tc.transient)
 		})
+	}
+}
+
+func TestJitter(t *testing.T) {
+	c := qt.New(t)
+	for _, d := range []time.Duration{0, 1, voteRetryBase, voteRetryCap} {
+		seen := map[time.Duration]bool{}
+		for range 100 {
+			got := jitter(d)
+			c.Assert(got >= d/2 && got <= d, qt.IsTrue, qt.Commentf("jitter(%v) = %v", d, got))
+			seen[got] = true
+		}
+		if d >= voteRetryBase {
+			c.Assert(len(seen) > 1, qt.IsTrue, qt.Commentf("jitter(%v) never varied", d))
+		}
 	}
 }
 

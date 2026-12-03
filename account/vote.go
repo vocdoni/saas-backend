@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -15,7 +16,7 @@ import (
 // Retry knobs of SubmitVote. Package vars rather than constants so tests can shorten them.
 var (
 	// voteRetryBase is the first backoff between two sends of the same vote tx; it doubles
-	// after every transient failure, up to voteRetryCap.
+	// after every transient failure, up to voteRetryCap. Each sleep is jittered (see jitter).
 	voteRetryBase = 500 * time.Millisecond
 	voteRetryCap  = 4 * time.Second
 	// voteRetryBudget is the wall-clock deadline for starting a new send. It is checked
@@ -68,6 +69,12 @@ func transientSendErr(err error) bool {
 	default:
 		return false
 	}
+}
+
+// jitter returns a random duration in [d/2, d]: relays throttled by the same election-open
+// burst would otherwise retry in lockstep and hit the throttle again together.
+func jitter(d time.Duration) time.Duration {
+	return d/2 + rand.N(d/2+1)
 }
 
 // sendNeverLeft reports whether a SendTx error proves the tx never reached the node: the
@@ -126,7 +133,8 @@ func (a *Account) SubmitVote(ctx context.Context, stx, nullifier []byte) ([]byte
 		if !sendNeverLeft(sendErr) && sendTxStatus(sendErr) != 429 {
 			maybeAccepted = true
 		}
-		if !time.Now().Add(backoff).Before(deadline) || !sleepCtx(ctx, backoff) {
+		wait := jitter(backoff)
+		if !time.Now().Add(wait).Before(deadline) || !sleepCtx(ctx, wait) {
 			break
 		}
 		backoff = min(backoff*2, voteRetryCap)
