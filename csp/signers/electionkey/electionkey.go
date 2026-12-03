@@ -248,12 +248,15 @@ func CompressedPubKey(key *ecdsa.PrivateKey) []byte {
 }
 
 // NormalizeWeight turns a CSP-authorized weight as carried in a CA bundle (minimal big-endian
-// bytes) into the integer the keys and certificates use. A missing or empty weight is 1, the
-// Vochain's default when a bundle has no voteWeight. Zero and weights wider than 32 bytes are
-// rejected, as the Vochain rejects them.
+// bytes) into the integer the keys and certificates use. A nil weight is 1, the Vochain's default
+// when a bundle has no voteWeight; empty, zero and wider-than-32-byte weights are rejected, as the
+// sequencer's BundleWeight rejects them.
 func NormalizeWeight(weight []byte) (*big.Int, error) {
-	if len(weight) == 0 {
+	if weight == nil {
 		return big.NewInt(1), nil
+	}
+	if len(weight) == 0 {
+		return nil, fmt.Errorf("weight is empty")
 	}
 	if len(weight) > WeightSize {
 		return nil, fmt.Errorf("weight is %d bytes, at most %d allowed", len(weight), WeightSize)

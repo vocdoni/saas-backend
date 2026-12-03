@@ -122,7 +122,7 @@ func TestNormalizeWeight(t *testing.T) {
 		err  string
 	}{
 		{in: nil, want: 1},
-		{in: []byte{}, want: 1},
+		{in: []byte{}, err: "weight is empty"},
 		{in: []byte{0x2a}, want: 42},
 		{in: []byte{0x00, 0x01}, want: 1},
 		{in: []byte{0x00}, err: "weight is zero"},
