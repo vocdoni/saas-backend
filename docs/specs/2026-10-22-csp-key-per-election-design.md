@@ -51,7 +51,7 @@ The chain never derives a key. New elections must have a valid 33-byte census ro
 
 Legacy origins (`OFF_CHAIN_CA`, `OFF_CHAIN_CA_V2`):
 - Votes on legacy elections keep verifying as today, until they end.
-- A certificate on a legacy origin is rejected.
+- A certificate on a legacy origin is ignored (their verification never reads it), so replayed past votes keep verifying.
 - New legacy processes are rejected only by a separate contract step, after saas-backend publishes V3.
 
 There is no fork height. vochain-sequencer is a single node and never re-executes past blocks, so

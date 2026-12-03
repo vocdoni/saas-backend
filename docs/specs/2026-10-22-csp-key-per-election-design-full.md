@@ -190,7 +190,8 @@ For a vote on an `OFF_CHAIN_CA_V3_*` election, after the existing bundle address
 
 `NewProcessTxCheck`: `V3_ECDSA` and `V3_BLIND` processes need a valid 33-byte compressed census
 root. `VerifyProof` keeps verifying votes on `OFF_CHAIN_CA`/`V2` processes exactly as today. A
-`ProofCA` carrying a `weightCertificate` is rejected on those legacy origins.
+`weightCertificate` on those legacy origins is ignored, so the process verifier's replay of past
+votes keeps verifying.
 
 Contract step, a separate commit and deploy made after saas-backend publishes V3: new
 `OFF_CHAIN_CA` and `OFF_CHAIN_CA_V2` processes are rejected with `census origin %s retired for new
