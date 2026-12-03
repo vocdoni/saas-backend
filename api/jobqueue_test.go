@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	qt "github.com/frankban/quicktest"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -129,8 +130,9 @@ func TestPublishWorkerKeepsMinedUnpersisted(t *testing.T) {
 	// a question id that does not exist yet: SetQuestionPublished fails like a DB outage would
 	q := db.VotingProcessQuestion{ID: bson.NewObjectID(), ProcessID: oid}
 	pw := &publishWorker{
-		a:                &API{db: testDB},
+		a:                &API{db: testDB, csp: testCSP},
 		vp:               &db.VotingProcess{ID: oid, OrgAddress: orgAddress, InitialStatus: db.QuestionStatusReady},
+		census:           &db.Census{},
 		questions:        []db.VotingProcessQuestion{q},
 		minedUnpersisted: make(map[bson.ObjectID]internal.HexBytes),
 	}
@@ -152,6 +154,11 @@ func TestPublishWorkerKeepsMinedUnpersisted(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 	c.Assert(got.UpstreamID.String(), qt.Equals, upstream.String())
 	c.Assert(pw.questions[0].UpstreamID.String(), qt.Equals, upstream.String())
+	// the census is derived again for the write: the stored question signs with its own key
+	_, wantRoot, err := testCSP.ElectionCensus(q.ID, false)
+	c.Assert(err, qt.IsNil)
+	c.Assert(got.CensusOrigin, qt.Equals, electionkey.OriginECDSAName)
+	c.Assert(got.CensusRoot, qt.DeepEquals, wantRoot)
 
 	// the process was flagged before the election id was stored
 	vp, err := testDB.VotingProcess(oid)

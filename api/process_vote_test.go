@@ -10,6 +10,7 @@ import (
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/csp/handlers"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -173,13 +174,13 @@ func TestRelayVote(t *testing.T) {
 	proof := f.proofFor(t, processID)
 
 	// relay the vote and assert the chain counted it
-	votesBefore, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesBefore, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 
-	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte("[\"1\"]"), nil)
+	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil)
 	c.Assert(nullifier, qt.Not(qt.HasLen), 0)
 
-	votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesAfter, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(votesAfter, qt.Equals, votesBefore+1, qt.Commentf("expected 1 more vote, got %d", votesAfter))
 
@@ -237,14 +238,14 @@ func TestRelayVotesBatch(t *testing.T) {
 	f := setupRelayVoting(t, questions)
 
 	req := &apicommon.RelayVotesRequest{Votes: make([]apicommon.RelayVoteRequest, questions)}
-	votesBefore := make([]uint32, questions)
+	votesBefore := make([]uint64, questions)
 	for i, processID := range f.processIDs {
 		var err error
-		votesBefore[i], err = f.client.ElectionVoteCount(processID.Bytes())
+		votesBefore[i], err = electionVoteCount(f.client, processID)
 		c.Assert(err, qt.IsNil)
 		proof := f.proofFor(t, processID)
 		req.Votes[i] = apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 
@@ -278,7 +279,7 @@ func TestRelayVotesBatch(t *testing.T) {
 
 	// every question got its vote, and every relayed envelope was metered
 	for i, processID := range f.processIDs {
-		votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+		votesAfter, err := electionVoteCount(f.client, processID)
 		c.Assert(err, qt.IsNil)
 		c.Assert(votesAfter, qt.Equals, votesBefore[i]+1, qt.Commentf("process %d was not voted", i))
 	}
@@ -318,7 +319,7 @@ func TestRelayVotesRejectsBatch(t *testing.T) {
 	c.Assert(voter.Generate(), qt.IsNil)
 	voteFor := func(processID internal.HexBytes) apicommon.RelayVoteRequest {
 		return apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, voter, processID, nil, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, voter, processID, nil, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 	// a well-formed SignedTx that is not a vote
@@ -381,26 +382,65 @@ func TestRelayVotesRejectsBatch(t *testing.T) {
 	}
 }
 
+// TestRelayVoteRefusesProofType relays votes with a legacy proof type for per-election ECDSA
+// questions: both relay endpoints refuse them with 40803 before creating any job, and the same
+// vote with an ECDSA proof is relayed as before.
+func TestRelayVoteRefusesProofType(t *testing.T) {
+	c := qt.New(t)
+	f := setupRelayVoting(t, 2)
+	for _, pid := range f.processIDs {
+		question, err := testDB.QuestionByUpstreamID(pid)
+		c.Assert(err, qt.IsNil)
+		c.Assert(question.CensusOrigin, qt.Equals, electionkey.OriginECDSAName)
+	}
+	votePackage := []byte(`{"votes":[1]}`)
+	proof := f.proofFor(t, f.processIDs[0])
+	legacy, ok := proto.Clone(proof).(*models.Proof)
+	c.Assert(ok, qt.IsTrue)
+	legacy.GetCa().Type = models.ProofCA_ECDSA_PIDSALTED
+
+	requestAndAssertError(errors.ErrCSPProofTypeUnsupported, t, http.MethodPost, "", &apicommon.RelayVoteRequest{
+		TxPayload: testSignVoteTx(t, f.voter, f.processIDs[0], legacy, votePackage, nil),
+	}, "vote")
+	// one wrong envelope refuses the whole batch, the valid one included
+	requestAndAssertError(errors.ErrCSPProofTypeUnsupported, t, http.MethodPost, "", &apicommon.RelayVotesRequest{
+		Votes: []apicommon.RelayVoteRequest{
+			{TxPayload: testSignVoteTx(t, f.voter, f.processIDs[1], f.proofFor(t, f.processIDs[1]), votePackage, nil)},
+			{TxPayload: testSignVoteTx(t, f.voter, f.processIDs[0], legacy, votePackage, nil)},
+		},
+	}, "votes")
+	for _, jobType := range []db.JobType{db.JobTypeRelayVote, db.JobTypeRelayVotes} {
+		total, _, err := testDB.Jobs(f.orgAddress, 1, 10, &jobType)
+		c.Assert(err, qt.IsNil)
+		c.Assert(total, qt.Equals, int64(0), qt.Commentf("%s jobs", jobType))
+	}
+
+	testRelayVoteRequest(t, f.voter, f.processIDs[0], proof, votePackage, nil)
+	count, err := electionVoteCount(f.client, f.processIDs[0])
+	c.Assert(err, qt.IsNil)
+	c.Assert(count, qt.Equals, uint64(1))
+}
+
 // TestRelayVoteReRelay relays the same signed envelope twice: the second relay must not fail
 // (the vote is already on chain under its nullifier) and must not be metered again.
 func TestRelayVoteReRelay(t *testing.T) {
 	c := qt.New(t)
 	f := setupRelayVoting(t, 1)
 	processID := f.processIDs[0]
-	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte("[\"1\"]"), nil)
+	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte(`{"votes":[1]}`), nil)
 	relay := func() apicommon.JobResponse {
 		return enqueueAndPollJob(t, http.MethodPost, "", &apicommon.RelayVoteRequest{TxPayload: stx}, "vote")
 	}
 
 	first := relay()
 	c.Assert(first.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("error: %s", first.Errors))
-	votes, err := f.client.ElectionVoteCount(processID.Bytes())
+	votes, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 
 	again := relay()
 	c.Assert(again.Status, qt.Equals, db.JobStatusCompleted, qt.Commentf("error: %s", again.Errors))
 	c.Assert(again.Result.VoteID, qt.DeepEquals, first.Result.VoteID)
-	votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
+	votesAfter, err := electionVoteCount(f.client, processID)
 	c.Assert(err, qt.IsNil)
 	c.Assert(votesAfter, qt.Equals, votes)
 

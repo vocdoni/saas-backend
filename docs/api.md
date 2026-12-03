@@ -84,6 +84,8 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 40199 | 403 Forbidden | requests must go through the public endpoint | `ErrOriginNotAllowed` |
 | 40801 | 401 Unauthorized | voter weight cannot be zero | `ErrZeroWeightVoter` |
 | 40802 | 401 Unauthorized | invalid authentication data | `ErrCSPAuthFailed` |
+| 40803 | 400 Bad Request | the voting client cannot build this election's proof; upgrade it | `ErrCSPProofTypeUnsupported` |
+| 40804 | 422 Unprocessable Entity | voter weight cannot be signed for this election | `ErrCSPInvalidWeight` |
 | 40901 | 409 Conflict | resource already exists | `ErrDuplicateConflict` |
 | 40902 | 409 Conflict | update would create duplicates | `ErrUpdateWouldCreateDuplicates` |
 | 40903 | 409 Conflict | process publish already in progress | `ErrPublishInProgress` |
@@ -97,6 +99,7 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 50006 | 500 Internal Server Error | server error: storage operation failed | `ErrInternalStorageError` |
 | 50007 | 500 Internal Server Error | server error: OAuth server connection failed | `ErrOAuthServerConnectionFailed` |
 | 50008 | 500 Internal Server Error | server error: stripe webhook failed | `ErrStripeWebhookError` |
+| 50009 | 500 Internal Server Error | server error: this election cannot be signed; do not retry, contact the organizer | `ErrCSPElectionMisconfigured` |
 | 50301 | 503 Service Unavailable | transaction queue is full, retry later | `ErrTxQueueFull` |
 | 50302 | 503 Service Unavailable | server is busy, retry later | `ErrServerBusy` |
 | 50303 | 503 Service Unavailable | another transaction for this organization is in progress, retry later | `ErrOrgTxBusy` |

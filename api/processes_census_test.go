@@ -130,7 +130,7 @@ func TestUpdateProcessCensus(t *testing.T) {
 	})
 	sign := requestAndParse[handlers.AuthResponse](t, http.MethodPost, "",
 		&handlers.SignRequest{
-			AuthToken: tok, ProcessID: openElection, Payload: hex.EncodeToString(voter.Address().Bytes()),
+			ProofTypes: testProofTypes, AuthToken: tok, ProcessID: openElection, Payload: hex.EncodeToString(voter.Address().Bytes()),
 		}, "processes", pid, "sign")
 	c.Assert(sign.Signature, qt.Not(qt.HasLen), 0)
 }

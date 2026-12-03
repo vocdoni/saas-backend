@@ -212,8 +212,9 @@ const (
 	// Authorization is all or nothing — a rejected batch signs nothing — but the signing that
 	// follows reports per ballot: one entry can fail while its siblings succeed.
 	processesSignBatchEndpoint = "/processes/{processId}/sign-batch"
-	// blind CSP (anonymous, OFF_CHAIN_CA_V2) two-round signing for a voting process (public):
-	// blind-point issues the round-1 blind points, blind-sign returns the round-2 blind signatures.
+	// blind CSP (anonymous: OFF_CHAIN_CA_V3_BLIND, or OFF_CHAIN_CA_V2 on legacy questions) two-round
+	// signing for a voting process (public): blind-point issues the round-1 blind points, blind-sign
+	// returns the round-2 blind signatures.
 	processesBlindPointEndpoint = "/processes/{processId}/blind-point"
 	processesBlindSignEndpoint  = "/processes/{processId}/blind-sign"
 	processesWeightEndpoint     = "/processes/{processId}/weight"

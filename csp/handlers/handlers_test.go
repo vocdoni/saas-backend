@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/csp"
 	"github.com/vocdoni/saas-backend/csp/notifications"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -38,6 +39,8 @@ func TestSignOutcome(t *testing.T) {
 		{csp.ErrInvalidAuthToken, signCodeAuthInvalid},
 		{csp.ErrAuthTokenNotVerified, signCodeAuthInvalid},
 		{csp.ErrAddressMismatch, signCodeAddressMismatch},
+		{stderrors.Join(csp.ErrInvalidWeight, fmt.Errorf("weight is zero, blip")), signCodeInvalidWeight},
+		{fmt.Errorf("%w: origin blip", csp.ErrElectionMisconfigured), signCodeElectionMisconfigured},
 		{fmt.Errorf("wrapping: %w", csp.ErrProcessAlreadyConsumed), signCodeAlreadyConsumed},
 		{csp.ErrSign, signCodeFailed},
 		// the shape csp.Sign returns for a storage failure: joined, NOT an auth verdict, so a
@@ -50,6 +53,68 @@ func TestSignOutcome(t *testing.T) {
 		c.Assert(message, qt.Not(qt.Equals), "")
 		// the sanitized message must not echo the raw error text
 		c.Assert(message, qt.Not(qt.Contains), "blip")
+	}
+}
+
+func TestSignAndRespondInvalidWeight(t *testing.T) {
+	c := qt.New(t)
+	h := New(&csp.CSP{Storage: testDB}, testDB, nil)
+	w := httptest.NewRecorder()
+	// the weight is checked before the token or the key, so a bare CSP reaches the refusal
+	h.signAndRespond(w, &csp.BallotRequest{
+		Token: internal.RandomBytes(32), Address: make(internal.HexBytes, common.AddressLength), Weight: internal.HexBytes{0},
+		Election: csp.Election{
+			ID: internal.RandomBytes(32), QuestionID: bson.NewObjectID(), CensusOrigin: electionkey.OriginECDSAName,
+		},
+	})
+	c.Assert(w.Code, qt.Equals, http.StatusUnprocessableEntity)
+	var body errors.Error
+	c.Assert(json.Unmarshal(w.Body.Bytes(), &body), qt.IsNil)
+	c.Assert(body.Code, qt.Equals, errors.ErrCSPInvalidWeight.Code)
+}
+
+func TestSignAndRespondElectionMisconfigured(t *testing.T) {
+	c := qt.New(t)
+	h := New(&csp.CSP{Storage: testDB}, testDB, nil)
+	for _, election := range []csp.Election{
+		{ID: internal.RandomBytes(32), CensusOrigin: electionkey.OriginECDSAName},
+		{ID: internal.RandomBytes(32), QuestionID: bson.NewObjectID(), CensusOrigin: "OFF_CHAIN_CA_V9"},
+	} {
+		w := httptest.NewRecorder()
+		h.signAndRespond(w, &csp.BallotRequest{
+			Token: internal.RandomBytes(32), Address: make(internal.HexBytes, common.AddressLength),
+			Weight: internal.HexBytes{1}, Election: election,
+		})
+		c.Assert(w.Code, qt.Equals, http.StatusInternalServerError)
+		var body errors.Error
+		c.Assert(json.Unmarshal(w.Body.Bytes(), &body), qt.IsNil)
+		c.Assert(body.Code, qt.Equals, errors.ErrCSPElectionMisconfigured.Code)
+	}
+}
+
+func TestUnsupportedProofType(t *testing.T) {
+	c := qt.New(t)
+	all := []string{"ECDSA", "ECDSA_PIDSALTED", "ECDSA_BLIND", "ECDSA_BLIND_PIDSALTED"}
+	legacy := []string{"ECDSA_PIDSALTED", "ECDSA_BLIND_PIDSALTED"}
+	for _, tc := range []struct {
+		origin     string
+		proofTypes []string
+		want       string
+	}{
+		{"", nil, ""},
+		{"", legacy, ""},
+		{electionkey.OriginECDSAName, nil, "ECDSA"},
+		{electionkey.OriginECDSAName, legacy, "ECDSA"},
+		{electionkey.OriginECDSAName, []string{"ECDSA_BLIND"}, "ECDSA"},
+		{electionkey.OriginECDSAName, []string{"ECDSA"}, ""},
+		{electionkey.OriginECDSAName, all, ""},
+		{electionkey.OriginBlindName, nil, "ECDSA_BLIND"},
+		{electionkey.OriginBlindName, []string{"ECDSA", "ECDSA_BLIND_PIDSALTED"}, "ECDSA_BLIND"},
+		{electionkey.OriginBlindName, []string{"ECDSA_BLIND"}, ""},
+		{electionkey.OriginBlindName, append([]string{"FUTURE_TYPE"}, all...), ""},
+	} {
+		got := unsupportedProofType(tc.proofTypes, csp.Election{CensusOrigin: tc.origin})
+		c.Assert(got, qt.Equals, tc.want, qt.Commentf("origin %q, proofTypes %v", tc.origin, tc.proofTypes))
 	}
 }
 
@@ -297,15 +362,15 @@ func TestAuthorizeLoadedQuestionMatchesReason(t *testing.T) {
 	for _, tc := range ballotCases(now) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := qt.New(t)
-			upstreamID, reason, err := authorizeLoadedQuestion(tc.sc, tc.q, now)
+			election, reason, err := authorizeLoadedQuestion(tc.sc, tc.q, now)
 			c.Assert(reason, qt.Equals, tc.reason)
 			ok := err == (*errors.Error)(nil)
 			c.Assert(ok, qt.Equals, reason == "")
 			if ok {
-				c.Assert(upstreamID, qt.DeepEquals, tc.q.UpstreamID)
+				c.Assert(election, qt.DeepEquals, csp.ElectionOf(tc.q))
 				return
 			}
-			c.Assert(upstreamID, qt.IsNil)
+			c.Assert(election, qt.DeepEquals, csp.Election{})
 			c.Assert(err.Error(), qt.Contains, tc.msg)
 		})
 	}
@@ -430,22 +495,22 @@ func TestAuthorizeQuestion(t *testing.T) {
 	sc := &signContext{process: &db.VotingProcess{ID: oid}, memberID: "member"}
 	now := time.Now()
 
-	id, reason, sErr := h.authorizeQuestion(sc, nil, now)
-	c.Assert(id, qt.IsNil)
+	election, reason, sErr := h.authorizeQuestion(sc, nil, now)
+	c.Assert(election, qt.DeepEquals, csp.Election{})
 	c.Assert(reason, qt.Equals, VoteReason(""))
 	c.Assert(sErr.Code, qt.Equals, errors.ErrMalformedBody.Code)
 	c.Assert(sErr.Error(), qt.Contains, "missing election id")
 
-	id, reason, sErr = h.authorizeQuestion(sc, internal.RandomBytes(32), now)
-	c.Assert(id, qt.IsNil)
+	election, reason, sErr = h.authorizeQuestion(sc, internal.RandomBytes(32), now)
+	c.Assert(election, qt.DeepEquals, csp.Election{})
 	c.Assert(reason, qt.Equals, VoteReasonUnknownElection)
 	c.Assert(sErr.Code, qt.Equals, errors.ErrUnauthorized.Code)
 	c.Assert(sErr.Error(), qt.Contains, "election not found in process")
 
-	id, reason, sErr = h.authorizeQuestion(sc, ready, now)
+	election, reason, sErr = h.authorizeQuestion(sc, ready, now)
 	c.Assert(sErr == (*errors.Error)(nil), qt.IsTrue)
 	c.Assert(reason, qt.Equals, VoteReason(""))
-	c.Assert(id, qt.DeepEquals, ready)
+	c.Assert(election.ID, qt.DeepEquals, ready)
 }
 
 func TestBallotPass(t *testing.T) {
@@ -541,7 +606,11 @@ func TestBallotPass(t *testing.T) {
 			got, err := pass.authorize(tc.ids)
 			if tc.code == 0 {
 				c.Assert(err == (*errors.Error)(nil), qt.IsTrue)
-				c.Assert(got, qt.DeepEquals, tc.ids)
+				ids := make([]internal.HexBytes, len(got))
+				for i := range got {
+					ids[i] = got[i].ID
+				}
+				c.Assert(ids, qt.DeepEquals, tc.ids)
 				return
 			}
 			c.Assert(got, qt.IsNil)

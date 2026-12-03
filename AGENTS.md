@@ -13,7 +13,7 @@ authenticates voters and signs their ballots.
 ## Commands
 
 ```bash
-make test        # go test -v ./...  (spins up MongoDB + Voconed via testcontainers — needs Docker)
+make test        # go test -v ./...  (MongoDB + Postgres via testcontainers, voconed built from vocdoni-sequencer)
 make lint        # golangci-lint run
 make swagger     # regenerate docs/swagger.yaml from swag annotations (run after changing API handlers/types)
 
@@ -33,8 +33,11 @@ docker compose up
 #   --profile local-smtp   fake SMTP capture server
 ```
 
-- **Tests require Docker.** `TestMain` starts ephemeral MongoDB (`mongo:7`) and Voconed
-  containers via `testcontainers-go`, each test run using a random database name (`test.RandomDatabaseName()`).
+- **Tests require Docker and read access to the private `github.com/vocdoni/vocdoni-sequencer`.**
+  `TestMain` starts ephemeral MongoDB (`mongo:7`) and Postgres containers via `testcontainers-go`, and
+  builds voconed from the vocdoni-sequencer pinned by the nested module `test/sequencer`, so Go must
+  fetch it: `GOPRIVATE=github.com/vocdoni/vocdoni-sequencer` plus an ssh key, as `main.yml` sets up.
+  Each test run uses a random database name (`test.RandomDatabaseName()`).
   There are no unit-test-only mocks for the DB — integration tests hit a real containerized Mongo.
 - After editing any API handler, route, or `apicommon` request/response type, run `make swagger`
   so `docs/swagger.yaml` stays in sync (it is generated from `//` swag annotations on `api/api.go` and handlers).
@@ -285,13 +288,14 @@ branch, so these changes take effect after merge. See the README's "Testing agai
 ### When to post `/integration`
 
 It checks compatibility, not vocdoni-node itself: that saas-backend still builds against that commit
-(dvote Go API drift) and that the `api` suite still passes on its vocone (tx format, errors, status or
-price rules). Neither repo's CI covers this otherwise.
+(dvote Go API drift) and that the suite still passes with that commit's client code (apiclient, tx
+building, proto). The chain under test is always the vocdoni-sequencer voconed pinned by
+`test/sequencer`, which the pin does not touch, so chain-side changes are not tested here.
 
 Post the comment (as the first line, from an account with write access) on a saas-backend PR when:
 
-- the PR needs a vocdoni-node change that is not merged or tagged yet (a new tx type or endpoint, a
-  vocone fix, a dvote API change). Pin the vocdoni-node PR with `/integration vocdoni-node=<N>`
+- the PR needs a vocdoni-node change that is not merged or tagged yet (a new tx type, a dvote API
+  change). Pin the vocdoni-node PR with `/integration vocdoni-node=<N>`
   (bare number; `#<N>` also works, but GitHub autolinks it to this repo) instead of committing a `replace` or a pseudo-version of an unmerged branch;
 - a vocdoni-node PR touches packages this repo imports (`api`, `apiclient`, `vochain`, `vocone`,
   `crypto`...) and you want to know whether it breaks saas-backend before it merges;

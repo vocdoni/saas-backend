@@ -84,7 +84,9 @@ func TestVotingProcessMultichoiceTally(t *testing.T) {
 	c.Assert(voter.Generate(), qt.IsNil)
 	voterAddr := internal.HexBytes(voter.Address().Bytes())
 	sign := requestAndParse[handlers.AuthResponse](t, http.MethodPost, "",
-		&handlers.SignRequest{AuthToken: authToken, ProcessID: election, Payload: hex.EncodeToString(voterAddr)},
+		&handlers.SignRequest{
+			ProofTypes: testProofTypes, AuthToken: authToken, ProcessID: election, Payload: hex.EncodeToString(voterAddr),
+		},
 		"processes", pid, "sign")
 	c.Assert(sign.Signature, qt.Not(qt.HasLen), 0)
 

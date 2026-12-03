@@ -161,7 +161,8 @@ func TestProcessSignRefusalReasons(t *testing.T) {
 		c.Assert(consumed, qt.HasLen, 0)
 
 		signed := requestAndParse[handlers.SignBatchResponse](t, http.MethodPost, "",
-			&handlers.SignBatchRequest{AuthToken: v.authToken, Ballots: v.ballots(1)}, "processes", v.pid, "sign-batch")
+			&handlers.SignBatchRequest{ProofTypes: testProofTypes, AuthToken: v.authToken, Ballots: v.ballots(1)},
+			"processes", v.pid, "sign-batch")
 		c.Assert(signed.Signatures, qt.HasLen, 1)
 		c.Assert(signed.Signatures[0].Code, qt.Equals, "")
 		c.Assert(signed.Signatures[0].Signature, qt.Not(qt.HasLen), 0)

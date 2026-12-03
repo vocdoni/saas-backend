@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/internal"
 	"go.vocdoni.io/dvote/api"
@@ -86,13 +87,15 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 type NewProcessParams struct {
 	OrgAddress common.Address // organization (entity) that owns the election
 	Params     *db.ElectionParams
-	CensusRoot []byte // census root: the CSP ECDSA public key, or its blind public key when Anonymous
+	// CensusRoot is the census root of the election: the public key its CSP proofs are checked
+	// against.
+	CensusRoot []byte
 	CensusURI  string // census endpoint (SaaS CSP base URL)
-	// Anonymous selects blind CSP: the election is published with census origin OFF_CHAIN_CA_V2
-	// (the CSP blind-signs ballots so it cannot link a signature to the voter). CensusRoot must then
-	// be the CSP blind public key. Zk-SNARK anonymous voting (EnvelopeType.Anonymous) is never used.
-	Anonymous   bool
-	MetadataURL string // public https URL of the stored ElectionMetadata JSON
+	// CensusOrigin is the CSP census origin: V3_ECDSA or V3_BLIND (electionkey.OriginECDSA/OriginBlind)
+	// with a per-election key as CensusRoot, or legacy OFF_CHAIN_CA/OFF_CHAIN_CA_V2. Zk-SNARK
+	// anonymous voting (EnvelopeType.Anonymous) is never used.
+	CensusOrigin models.CensusOrigin
+	MetadataURL  string // public https URL of the stored ElectionMetadata JSON
 	// InitialStatus is the on-chain status the election is created with. Only READY (the
 	// default when unset / PROCESS_UNKNOWN) and PAUSED are accepted, matching the vochain
 	// whitelist for NewProcess. PAUSED→READY has no interruptible requirement on the
@@ -185,6 +188,17 @@ func electionStartDuration(startDate, endDate time.Time) (startTime, duration ui
 	return 0, uint32(d.Seconds()), nil
 }
 
+// isCSPCensusOrigin reports whether origin is a census origin whose proofs a CSP signs.
+func isCSPCensusOrigin(origin models.CensusOrigin) bool {
+	switch origin {
+	case models.CensusOrigin_OFF_CHAIN_CA, models.CensusOrigin_OFF_CHAIN_CA_V2,
+		electionkey.OriginECDSA, electionkey.OriginBlind:
+		return true
+	default:
+		return false
+	}
+}
+
 // BuildNewProcessTx constructs an unsigned Tx_NewProcess from high-level election
 // params. It maps ElectionParams into the on-chain models.Process using a CSP census, and
 // always sets EnvelopeType and VoteOptions (the funder needs them to price the tx). The org tx
@@ -206,11 +220,8 @@ func (*Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 		return nil, err
 	}
 
-	// blind CSP publishes under the V2 origin (weight-binding salt); the plain ECDSA CSP stays on
-	// the legacy origin. Both are verified on-chain by the CSP verifier.
-	censusOrigin := models.CensusOrigin_OFF_CHAIN_CA
-	if p.Anonymous {
-		censusOrigin = models.CensusOrigin_OFF_CHAIN_CA_V2
+	if !isCSPCensusOrigin(p.CensusOrigin) {
+		return nil, fmt.Errorf("census origin %d is not a CSP census origin", p.CensusOrigin)
 	}
 
 	metadataURL := p.MetadataURL
@@ -219,7 +230,7 @@ func (*Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 		Status:        initialStatus,
 		StartTime:     startTime,
 		Duration:      duration,
-		CensusOrigin:  censusOrigin,
+		CensusOrigin:  p.CensusOrigin,
 		CensusRoot:    p.CensusRoot,
 		MaxCensusSize: ep.MaxCensusSize,
 		Metadata:      &metadataURL,

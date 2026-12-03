@@ -52,6 +52,9 @@ type AuthResponse struct {
 	// lowercase hex of an HMAC-SHA256, keyed from the service secret, of
 	// "vocdoni-voter-ref:" + process id + ":" + member id. Step 0 only.
 	VoterRef string `json:"voterRef,omitempty"`
+	// ProofType is the ProofCA.Type name of the proof to build with Signature (ECDSA or
+	// ECDSA_PIDSALTED). Set with Signature.
+	ProofType string `json:"proofType,omitempty" example:"ECDSA"`
 }
 
 // AuthRequest defines the payload for finishing the authentication process.
@@ -70,6 +73,10 @@ type SignRequest struct {
 	AuthToken internal.HexBytes `json:"authToken" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Payload   string            `json:"payload,omitempty"`
 	ProcessID internal.HexBytes `json:"electionId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
+	// ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+	// origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+	// OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+	ProofTypes []string `json:"proofTypes,omitempty" enums:"ECDSA,ECDSA_PIDSALTED,ECDSA_BLIND,ECDSA_BLIND_PIDSALTED"`
 }
 
 // SignBatchRequest is the batch form of SignRequest: one auth token and one ballot per
@@ -78,6 +85,10 @@ type SignRequest struct {
 type SignBatchRequest struct {
 	AuthToken internal.HexBytes `json:"authToken" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Ballots   []SignBatchBallot `json:"ballots"`
+	// ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+	// origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+	// OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+	ProofTypes []string `json:"proofTypes,omitempty" enums:"ECDSA,ECDSA_PIDSALTED,ECDSA_BLIND,ECDSA_BLIND_PIDSALTED"`
 }
 
 // SignBatchBallot is one ballot of a SignBatchRequest: the question's on-chain election id
@@ -101,8 +112,16 @@ type SignBatchResult struct {
 	UpstreamID internal.HexBytes `json:"upstreamId" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Signature  internal.HexBytes `json:"signature,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Weight     internal.HexBytes `json:"weight,omitempty" swaggertype:"string" format:"hex" example:"2a"`
-	Code       string            `json:"code,omitempty"`
-	Error      string            `json:"error,omitempty"`
+	// ProofType is the ProofCA.Type name of the proof to build with Signature: ECDSA,
+	// ECDSA_PIDSALTED, ECDSA_BLIND or ECDSA_BLIND_PIDSALTED. Set with Signature.
+	ProofType string `json:"proofType,omitempty" example:"ECDSA_BLIND"`
+	// WeightKey and WeightCertificate are set on a blind signature of an OFF_CHAIN_CA_V3_BLIND
+	// election: the compressed public key that blind-signed the ballot, and the 65-byte certificate
+	// of that key for this election and weight. The client puts both in ProofCA.weightCertificate.
+	WeightKey         internal.HexBytes `json:"weightKey,omitempty" swaggertype:"string" format:"hex" example:"02a1b2"`
+	WeightCertificate internal.HexBytes `json:"weightCertificate,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
+	Code              string            `json:"code,omitempty"`
+	Error             string            `json:"error,omitempty"`
 }
 
 // BlindPointRequest is round 1 of the blind (anonymous) signing flow of a voting process: for each
@@ -111,6 +130,10 @@ type SignBatchResult struct {
 type BlindPointRequest struct {
 	AuthToken internal.HexBytes   `json:"authToken" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Elections []internal.HexBytes `json:"electionIds" swaggertype:"array,string" format:"hex" example:"deadbeef"`
+	// ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+	// origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+	// OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+	ProofTypes []string `json:"proofTypes,omitempty" enums:"ECDSA,ECDSA_PIDSALTED,ECDSA_BLIND,ECDSA_BLIND_PIDSALTED"`
 }
 
 // BlindPointResponse holds one blind point per requested election, in request order.
@@ -136,6 +159,10 @@ type BlindPointResult struct {
 type BlindSignRequest struct {
 	AuthToken internal.HexBytes `json:"authToken" swaggertype:"string" format:"hex" example:"deadbeef"`
 	Ballots   []BlindSignBallot `json:"ballots"`
+	// ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+	// origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+	// OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+	ProofTypes []string `json:"proofTypes,omitempty" enums:"ECDSA,ECDSA_PIDSALTED,ECDSA_BLIND,ECDSA_BLIND_PIDSALTED"`
 }
 
 // BlindSignBallot is one ballot of a BlindSignRequest: the on-chain election id and the blinded

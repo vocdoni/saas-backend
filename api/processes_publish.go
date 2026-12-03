@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -502,17 +503,10 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 	if err != nil {
 		return afterDebit(errors.ErrGenericInternalServerError.Withf("could not restore organization signer: %v", err))
 	}
-	// root = CSP public key; the on-chain census authorization is delegated to the CSP for every
-	// question. A blind (anonymous) census publishes the CSP blind public key instead, so the
-	// Vochain verifies each ballot's blind ECDSA proof against it under census origin OFF_CHAIN_CA_V2.
-	cspPubKey, err := a.csp.PubKey()
-	if census.Anonymous {
-		cspPubKey, err = a.csp.BlindPubKey()
-	}
-	if err != nil {
-		return afterDebit(errors.ErrGenericInternalServerError.Withf("could not get csp public key: %v", err))
-	}
-	census.Published = db.PublishedCensus{Root: cspPubKey, URI: a.serverURL, CreatedAt: time.Now()}
+	// the on-chain census authorization is delegated to the CSP for every question. Each question's
+	// election has its own census root, a per-election CSP key (see assignCensus), so the census
+	// records only where the CSP is served and leaves Root empty.
+	census.Published = db.PublishedCensus{URI: a.serverURL, CreatedAt: time.Now()}
 	if _, err := a.db.SetCensus(census); err != nil {
 		return afterDebit(fmt.Errorf("failed to publish census: %w", err))
 	}
@@ -537,7 +531,7 @@ func (a *API) startProcessPublish(ctx context.Context, t publishTarget) (string,
 
 	worker := &publishWorker{
 		a: a, vp: vp, questions: questions, census: census, org: org, user: user,
-		orgSigner: orgSigner, cspPubKey: cspPubKey, jobID: jobID, owner: owner,
+		orgSigner: orgSigner, jobID: jobID, owner: owner,
 		minedUnpersisted: make(map[bson.ObjectID]internal.HexBytes),
 		staleAfter:       db.PublishStaleAfter,
 	}
@@ -634,7 +628,6 @@ type publishWorker struct {
 	org       *db.Organization
 	user      *db.User
 	orgSigner *ethereum.SignKeys
-	cspPubKey []byte
 	jobID     string
 	// attempt counts the retries already scheduled (0 on the first attempt)
 	attempt int
@@ -769,6 +762,15 @@ func (pw *publishWorker) renewClaim(stop <-chan struct{}) {
 // retry the write instead of resubmitting the (already existing) election.
 func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamID internal.HexBytes) bool {
 	pw.minedUnpersisted[q.ID] = upstreamID
+	// every election this worker sees mine was built by it, on its question's per-election key;
+	// a reload drops the in-memory assignment, and deriving it again gives the same key
+	if q.CensusOrigin == "" {
+		if _, err := pw.assignCensus(q); err != nil {
+			log.Warnw("could not persist published question, will retry without resubmitting",
+				"questionId", q.ID.Hex(), "error", err)
+			return false
+		}
+	}
 	initialStatus := publishedQuestionStatus(pw.vp)
 	metadataURL := questionMetadataURL(q)
 	var err error
@@ -783,7 +785,10 @@ func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamI
 		if err = pw.a.db.MarkVotingProcessMined(pw.vp.ID); err != nil {
 			continue
 		}
-		if err = pw.a.db.SetQuestionPublished(q.ID, upstreamID, metadataURL, initialStatus); err == nil {
+		if err = pw.a.db.SetQuestionPublished(db.QuestionPublishedParams{
+			ID: q.ID, UpstreamID: upstreamID, MetadataURL: metadataURL, Status: initialStatus,
+			CensusOrigin: q.CensusOrigin, CensusRoot: q.CensusRoot,
+		}); err == nil {
 			q.UpstreamID = upstreamID
 			delete(pw.minedUnpersisted, q.ID)
 			return true
@@ -1132,8 +1137,8 @@ func (pw *publishWorker) adoptPublishTxs(q *db.VotingProcessQuestion) (db.OrgTx,
 }
 
 // publishRecords builds each question's record of the tx about to be sent for it: its newest hash
-// (sha256 of the signed bytes, as the node computes it), its nonce, its metadata URL and the chain
-// height it is sent at.
+// (sha256 of the signed bytes, as the node computes it), its nonce, its metadata URL and census, and
+// the chain height it is sent at.
 func publishRecords(pending []*db.VotingProcessQuestion, recs []db.OrgTx) []db.PublishTx {
 	records := make([]db.PublishTx, len(recs))
 	now := time.Now()
@@ -1144,6 +1149,8 @@ func publishRecords(pending []*db.VotingProcessQuestion, recs []db.OrgTx) []db.P
 			MetadataURL:     pending[i].MetadataURL,
 			SubmittedAt:     now,
 			SubmittedHeight: rec.SubmittedHeight,
+			CensusOrigin:    pending[i].CensusOrigin,
+			CensusRoot:      pending[i].CensusRoot,
 		}
 	}
 	return records
@@ -1308,6 +1315,18 @@ func anyMined(questions []db.VotingProcessQuestion) bool {
 	return false
 }
 
+// assignCensus sets the census origin and root of q's election, as the CSP derives them from the
+// question id and the census mode, and returns the origin.
+func (pw *publishWorker) assignCensus(q *db.VotingProcessQuestion) (models.CensusOrigin, error) {
+	origin, root, err := pw.a.csp.ElectionCensus(q.ID, pw.census.Anonymous)
+	if err != nil {
+		return 0, fmt.Errorf("could not derive the census of question %s: %w", q.ID.Hex(), err)
+	}
+	q.CensusOrigin = electionkey.OriginName(origin)
+	q.CensusRoot = root
+	return origin, nil
+}
+
 // buildBatch builds, funds and permission-checks a NEW_PROCESS tx per pending question, unsigned:
 // the ledger hands out the nonces as it signs them. A question that is not permitted fails the
 // whole attempt with an error (nothing is partially submitted).
@@ -1332,12 +1351,16 @@ func (pw *publishWorker) buildBatch(pending []*db.VotingProcessQuestion) (funded
 			return nil, err
 		}
 		q.MetadataURL = a.objectStorage.LocalURL(objectName)
+		origin, err := pw.assignCensus(q)
+		if err != nil {
+			return nil, err
+		}
 		tx, err := a.account.BuildNewProcessTx(&account.NewProcessParams{
 			OrgAddress:    pw.vp.OrgAddress,
 			Params:        ep,
-			CensusRoot:    pw.cspPubKey,
+			CensusRoot:    q.CensusRoot,
 			CensusURI:     a.serverURL,
-			Anonymous:     pw.census.Anonymous,
+			CensusOrigin:  origin,
 			MetadataURL:   q.MetadataURL,
 			InitialStatus: initialStatus,
 		})

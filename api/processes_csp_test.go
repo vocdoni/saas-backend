@@ -166,9 +166,10 @@ func TestProcessCSP(t *testing.T) {
 	// an unverified token cannot sign
 	requestAndAssertCode(http.StatusUnauthorized, t, http.MethodPost, "",
 		&handlers.SignRequest{
-			AuthToken: step0.AuthToken,
-			ProcessID: openElection,
-			Payload:   hex.EncodeToString(voter.Address().Bytes()),
+			ProofTypes: testProofTypes,
+			AuthToken:  step0.AuthToken,
+			ProcessID:  openElection,
+			Payload:    hex.EncodeToString(voter.Address().Bytes()),
 		}, "processes", pid, "sign")
 	// nor read the member's weight and voted status
 	requestAndAssertCode(http.StatusUnauthorized, t, http.MethodPost, "",
@@ -217,21 +218,22 @@ func TestProcessCSP(t *testing.T) {
 	// sign a ballot for the open election
 	sign0 := requestAndParse[handlers.AuthResponse](t, http.MethodPost, "",
 		&handlers.SignRequest{
-			AuthToken: tok0,
-			ProcessID: openElection,
-			Payload:   hex.EncodeToString(voter.Address().Bytes()),
+			ProofTypes: testProofTypes,
+			AuthToken:  tok0,
+			ProcessID:  openElection,
+			Payload:    hex.EncodeToString(voter.Address().Bytes()),
 		}, "processes", pid, "sign")
 	c.Assert(sign0.Signature, qt.Not(qt.HasLen), 0)
 
 	// a sign request naming no election is a client error, not an internal one
 	requestAndAssertCode(http.StatusBadRequest, t, http.MethodPost, "",
-		&handlers.SignRequest{AuthToken: tok0, Payload: hex.EncodeToString(voter.Address().Bytes())},
+		&handlers.SignRequest{ProofTypes: testProofTypes, AuthToken: tok0, Payload: hex.EncodeToString(voter.Address().Bytes())},
 		"processes", pid, "sign")
 
 	// the blind endpoints reject a non-anonymous census (mirror of the anonymous-census guard on
 	// the plain sign endpoints, exercised in TestProcessBlindCSP)
 	requestAndAssertCode(http.StatusBadRequest, t, http.MethodPost, "",
-		&handlers.BlindPointRequest{AuthToken: tok0, Elections: []internal.HexBytes{openElection}},
+		&handlers.BlindPointRequest{ProofTypes: testProofTypes, AuthToken: tok0, Elections: []internal.HexBytes{openElection}},
 		"processes", pid, "blind-point")
 
 	// sign-info: member 0's consumed address + nullifier for the open election are now available
@@ -280,7 +282,7 @@ func TestProcessCSP(t *testing.T) {
 
 	// once the vote is mined, hasVoted flips to true (and stays, now from the cached flag)
 	testCastVote(t, testNewVocdoniClient(t), &voter, openElection,
-		testGenerateVoteProof(openElection, voter.Address().Bytes(), sign0.Signature, 1), []byte("[\"1\"]"))
+		testGenerateVoteProof(openElection, voter.Address().Bytes(), sign0.Signature, 1), []byte(`{"votes":[1]}`))
 	assertParticipant(true, true)
 	// the found vote is cached on the row: a chain that cannot be asked no longer matters
 	failVoteLookup(signInfo.Consumed[0].Nullifier)
@@ -312,9 +314,10 @@ func TestProcessCSP(t *testing.T) {
 	// signing the restricted election with an ineligible member is rejected
 	requestAndAssertCode(http.StatusUnauthorized, t, http.MethodPost, "",
 		&handlers.SignRequest{
-			AuthToken: tok1,
-			ProcessID: restrictedElection,
-			Payload:   hex.EncodeToString(voter.Address().Bytes()),
+			ProofTypes: testProofTypes,
+			AuthToken:  tok1,
+			ProcessID:  restrictedElection,
+			Payload:    hex.EncodeToString(voter.Address().Bytes()),
 		}, "processes", pid, "sign")
 
 	// a verified token anchored to a different process is rejected on this one
@@ -369,7 +372,7 @@ func TestProcessCSPSignBatch(t *testing.T) {
 		for i, e := range elections {
 			ballots[i] = handlers.SignBatchBallot{UpstreamID: e, Address: address}
 		}
-		return &handlers.SignBatchRequest{AuthToken: authToken, Ballots: ballots}
+		return &handlers.SignBatchRequest{ProofTypes: testProofTypes, AuthToken: authToken, Ballots: ballots}
 	}
 	consumed := func(authToken internal.HexBytes) []handlers.QuestionConsumedAddress {
 		return requestAndParse[handlers.ProcessSignInfoResponse](t, http.MethodPost, "",
@@ -400,37 +403,42 @@ func TestProcessCSPSignBatch(t *testing.T) {
 		batch(tok1), "processes", pid, "sign-batch")
 	requestAndAssertError(errors.ErrVoteBatchTooLarge, t, http.MethodPost, "",
 		&handlers.SignBatchRequest{
-			AuthToken: tok1,
-			Ballots:   make([]handlers.SignBatchBallot, db.MaxBallotsPerBatch+1),
+			ProofTypes: testProofTypes,
+			AuthToken:  tok1,
+			Ballots:    make([]handlers.SignBatchBallot, db.MaxBallotsPerBatch+1),
 		},
 		"processes", pid, "sign-batch")
 	// a ballot without an address is rejected, and takes the batch with it
 	requestAndAssertCode(http.StatusBadRequest, t, http.MethodPost, "",
 		&handlers.SignBatchRequest{
-			AuthToken: tok1,
-			Ballots:   []handlers.SignBatchBallot{{UpstreamID: openElection}},
+			ProofTypes: testProofTypes,
+			AuthToken:  tok1,
+			Ballots:    []handlers.SignBatchBallot{{UpstreamID: openElection}},
 		}, "processes", pid, "sign-batch")
 	// ...and so is one without an election: an empty upstreamId is a client error, not the 500
 	// that db.QuestionByUpstreamID's ErrInvalidData would otherwise become
 	requestAndAssertCode(http.StatusBadRequest, t, http.MethodPost, "",
 		&handlers.SignBatchRequest{
-			AuthToken: tok1,
-			Ballots:   []handlers.SignBatchBallot{{Address: address}},
+			ProofTypes: testProofTypes,
+			AuthToken:  tok1,
+			Ballots:    []handlers.SignBatchBallot{{Address: address}},
 		}, "processes", pid, "sign-batch")
 	// a wrong-length address is rejected before it can be pinned as the election's consumer
 	shortAddr := internal.HexBytes(bytes.Repeat([]byte{1}, common.AddressLength-1))
 	requestAndAssertCode(http.StatusBadRequest, t, http.MethodPost, "",
 		&handlers.SignBatchRequest{
-			AuthToken: tok1,
-			Ballots:   []handlers.SignBatchBallot{{UpstreamID: openElection, Address: shortAddr}},
+			ProofTypes: testProofTypes,
+			AuthToken:  tok1,
+			Ballots:    []handlers.SignBatchBallot{{UpstreamID: openElection, Address: shortAddr}},
 		},
 		"processes", pid, "sign-batch")
 	// an oversized body is refused before it is buffered (413, not 400)
 	huge := internal.HexBytes(bytes.Repeat([]byte{0}, 30000)) // hex ~60KB > the ~54KB cap
 	requestAndAssertError(errors.ErrRequestBodyTooLarge, t, http.MethodPost, "",
 		&handlers.SignBatchRequest{
-			AuthToken: tok1,
-			Ballots:   []handlers.SignBatchBallot{{UpstreamID: openElection, Address: huge}},
+			ProofTypes: testProofTypes,
+			AuthToken:  tok1,
+			Ballots:    []handlers.SignBatchBallot{{UpstreamID: openElection, Address: huge}},
 		},
 		"processes", pid, "sign-batch")
 	c.Assert(consumed(tok1), qt.HasLen, 0)
@@ -457,7 +465,8 @@ func TestProcessCSPSignBatch(t *testing.T) {
 	c.Assert(otherVoter.Generate(), qt.IsNil)
 	mismatch := requestAndParse[handlers.SignBatchResponse](t, http.MethodPost, "",
 		&handlers.SignBatchRequest{
-			AuthToken: tok0,
+			ProofTypes: testProofTypes,
+			AuthToken:  tok0,
 			Ballots: []handlers.SignBatchBallot{
 				{UpstreamID: openElection, Address: internal.HexBytes(otherVoter.Address().Bytes())},
 			},
@@ -470,7 +479,7 @@ func TestProcessCSPSignBatch(t *testing.T) {
 	// election's signatures (it is at 1 after the batch above) and re-run the same batch ---
 	for i := 0; i < db.MaxCSPSignaturesPerElection-1; i++ {
 		requestAndParse[handlers.AuthResponse](t, http.MethodPost, "",
-			&handlers.SignRequest{AuthToken: tok0, ProcessID: openElection, Payload: address.String()},
+			&handlers.SignRequest{ProofTypes: testProofTypes, AuthToken: tok0, ProcessID: openElection, Payload: address.String()},
 			"processes", pid, "sign")
 	}
 	again := requestAndParse[handlers.SignBatchResponse](t, http.MethodPost, "",
@@ -508,9 +517,10 @@ func TestProcessCSPSignRefusedAfterEnd(t *testing.T) {
 	c.Assert(err, qt.IsNil)
 
 	apiErr := requestAndExpectError(t, http.MethodPost, "", &handlers.SignRequest{
-		AuthToken: f.authToken,
-		ProcessID: f.processIDs[0],
-		Payload:   hex.EncodeToString(f.voter.Address().Bytes()),
+		ProofTypes: testProofTypes,
+		AuthToken:  f.authToken,
+		ProcessID:  f.processIDs[0],
+		Payload:    hex.EncodeToString(f.voter.Address().Bytes()),
 	}, "processes", f.pid, "sign")
 	c.Assert(apiErr.Code, qt.Equals, errors.ErrUnauthorized.Code)
 	c.Assert(apiErr.Error(), qt.Contains, "process has ended")
@@ -629,7 +639,7 @@ func TestProcessCSPCheckVotableNow(t *testing.T) {
 		assertVotable(c, got[e0], "", true)
 		assertVotable(c, got[e1], handlers.VoteReasonPaused, true)
 		signed := requestAndParse[handlers.SignBatchResponse](t, http.MethodPost, "",
-			&handlers.SignBatchRequest{AuthToken: f.authToken, Ballots: []handlers.SignBatchBallot{
+			&handlers.SignBatchRequest{ProofTypes: testProofTypes, AuthToken: f.authToken, Ballots: []handlers.SignBatchBallot{
 				{UpstreamID: f.processIDs[0], Address: f.voter.Address().Bytes()},
 			}}, "processes", f.pid, "sign-batch")
 		c.Assert(signed.Signatures, qt.HasLen, 1)
@@ -730,7 +740,7 @@ func TestProcessCSPCheckVotableNow(t *testing.T) {
 		c := qt.New(t)
 		f := setupRelayVoting(t, 2)
 		voted := f.processIDs[0]
-		testRelayVoteRequest(t, f.voter, voted, f.proofFor(t, voted), []byte("[\"1\"]"), nil)
+		testRelayVoteRequest(t, f.voter, voted, f.proofFor(t, voted), []byte(`{"votes":[1]}`), nil)
 		// clients read canVote as "this question is for you": a cast vote must not turn it off (#787)
 		got := checkVotable(t, f.pid, f.authToken)
 		c.Assert(got, qt.HasLen, 2)

@@ -29,8 +29,33 @@ jobs:
 
   test:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    env:
+      # The integration tests build voconed from the private vocdoni-sequencer (test/sequencer),
+      # fetched over ssh with a read-only deploy key. Scoped to the job, nothing global on the runner.
+      GOPRIVATE: github.com/vocdoni/vocdoni-sequencer
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: url.git@github.com:vocdoni/vocdoni-sequencer.insteadOf
+      GIT_CONFIG_VALUE_0: https://github.com/vocdoni/vocdoni-sequencer
+      GIT_SSH_COMMAND: >-
+        ssh -i "$RUNNER_TEMP/vocdoni-sequencer-key" -o IdentitiesOnly=yes
+        -o UserKnownHostsFile="$RUNNER_TEMP/github-known-hosts" -o StrictHostKeyChecking=yes
     steps:
       - uses: actions/checkout@v7
+      - name: Install vocdoni-sequencer deploy key
+        env:
+          DEPLOY_KEY: ${{ secrets.VOCDONI_SEQUENCER_DEPLOY_KEY }}
+        run: |
+          # a run without the secret (a fork PR, or Dependabot without its own copy) stops here with a
+          # clear message instead of an ssh error inside go build
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::error::secret VOCDONI_SEQUENCER_DEPLOY_KEY is not available to this run (Dependabot or fork PR?)." \
+              "The tests need it to fetch the private vocdoni-sequencer; run them from a branch of this repository."
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/vocdoni-sequencer-key"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/vocdoni-sequencer-key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
+            > "$RUNNER_TEMP/github-known-hosts"
       - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
@@ -51,6 +76,13 @@ jobs:
         if: github.ref == 'refs/heads/stage' ||  startsWith(github.ref, 'refs/heads/release')
         run: go test -vet=off -failfast -timeout=60m -race ./...
                 -cover -coverpkg=./... -covermode=atomic -coverprofile=gocoverage.txt
+      - name: Run legacy CSP verifier tests # a nested module, outside the root ./... pattern
+        working-directory: test/sequencer/legacycsp
+        run: go test -v -failfast -timeout=15m ./...
+
+      - name: Remove vocdoni-sequencer deploy key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/vocdoni-sequencer-key"
 
       - name: Store code coverage artifact
         # fixed name: pushes to main become the baseline PRs are compared against
