@@ -148,6 +148,9 @@ var (
 	// participant and when a participant was found but the contact data does not match, so a
 	// caller cannot probe who belongs to a census or which contact a participant registered.
 	ErrCSPAuthFailed = Error{Code: 40802, HTTPstatus: http.StatusUnauthorized, Err: fmt.Errorf("invalid authentication data"), LogLevel: "info"}
+	// ErrCSPProofTypeUnsupported refuses to sign a ballot whose proof type the request's proofTypes
+	// does not list: the client would build a proof the chain rejects after the signature is spent.
+	ErrCSPProofTypeUnsupported = Error{Code: 40803, HTTPstatus: http.StatusBadRequest, Err: fmt.Errorf("the voting client cannot build this election's proof; upgrade it"), LogLevel: "info"}
 	// ErrCSPInvalidWeight: the voter's weight is zero or wider than 32 bytes, which a per-election
 	// signature cannot carry.
 	ErrCSPInvalidWeight = Error{Code: 40804, HTTPstatus: http.StatusUnprocessableEntity, Err: fmt.Errorf("voter weight cannot be signed for this election")}

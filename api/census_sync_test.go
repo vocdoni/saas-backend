@@ -54,7 +54,7 @@ func signAs(t *testing.T, pid string, member apicommon.OrgMember, election inter
 		Name: member.Name, Surname: member.Surname, Email: member.Email,
 	})
 	_, code := testRequest(t, http.MethodPost, "", &handlers.SignRequest{
-		AuthToken: tok, ProcessID: election, Payload: hex.EncodeToString(voter.Address().Bytes()),
+		ProofTypes: testProofTypes, AuthToken: tok, ProcessID: election, Payload: hex.EncodeToString(voter.Address().Bytes()),
 	}, "processes", pid, "sign")
 	return code
 }
@@ -452,7 +452,7 @@ func TestProcessCSPRevocation(t *testing.T) {
 	_, _, err = testDB.RevokeMembersFromCensuses([]string{vp.CensusID.Hex()}, []string{ids[0]})
 	c.Assert(err, qt.IsNil)
 	_, code = testRequest(t, http.MethodPost, "", &handlers.SignRequest{
-		AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(voter.Address().Bytes()),
+		ProofTypes: testProofTypes, AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(voter.Address().Bytes()),
 	}, "processes", pid, "sign")
 	c.Assert(code, qt.Equals, http.StatusUnauthorized,
 		qt.Commentf("a token minted before removal must not keep signing"))
@@ -491,7 +491,7 @@ func TestReAddedMemberCannotSignForASecondAddress(t *testing.T) {
 		Name: members[1].Name, Surname: members[1].Surname, Email: members[1].Email,
 	})
 	_, code := testRequest(t, http.MethodPost, "", &handlers.SignRequest{
-		AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(addressA.Address().Bytes()),
+		ProofTypes: testProofTypes, AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(addressA.Address().Bytes()),
 	}, "processes", pid, "sign")
 	c.Assert(code, qt.Equals, http.StatusOK)
 
@@ -513,14 +513,14 @@ func TestReAddedMemberCannotSignForASecondAddress(t *testing.T) {
 	addressB := ethereum.SignKeys{}
 	c.Assert(addressB.Generate(), qt.IsNil)
 	_, code = testRequest(t, http.MethodPost, "", &handlers.SignRequest{
-		AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(addressB.Address().Bytes()),
+		ProofTypes: testProofTypes, AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(addressB.Address().Bytes()),
 	}, "processes", pid, "sign")
 	c.Assert(code, qt.Equals, http.StatusUnauthorized,
 		qt.Commentf("a re-added member must not be signed for a second address"))
 
 	// the original address is still signable: that is the vote-overwrite budget, not a new vote
 	_, code = testRequest(t, http.MethodPost, "", &handlers.SignRequest{
-		AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(addressA.Address().Bytes()),
+		ProofTypes: testProofTypes, AuthToken: tok, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(addressA.Address().Bytes()),
 	}, "processes", pid, "sign")
 	c.Assert(code, qt.Equals, http.StatusOK)
 }
@@ -1300,6 +1300,7 @@ func TestRemoveProcessCensusIsOrgScoped(t *testing.T) {
 	c.Assert(voter.Generate(), qt.IsNil)
 	_, code := testRequest(t, http.MethodPost, "", &handlers.SignRequest{
 		AuthToken: victimToken, ProcessID: open.UpstreamID, Payload: hex.EncodeToString(voter.Address().Bytes()),
+		ProofTypes: testProofTypes,
 	}, "processes", victimPID, "sign")
 	c.Assert(code, qt.Equals, http.StatusOK,
 		qt.Commentf("another organization deleted this voter's CSP auth session"))

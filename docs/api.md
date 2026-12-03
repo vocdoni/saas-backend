@@ -84,6 +84,7 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 40199 | 403 Forbidden | requests must go through the public endpoint | `ErrOriginNotAllowed` |
 | 40801 | 401 Unauthorized | voter weight cannot be zero | `ErrZeroWeightVoter` |
 | 40802 | 401 Unauthorized | invalid authentication data | `ErrCSPAuthFailed` |
+| 40803 | 400 Bad Request | the voting client cannot build this election's proof; upgrade it | `ErrCSPProofTypeUnsupported` |
 | 40804 | 422 Unprocessable Entity | voter weight cannot be signed for this election | `ErrCSPInvalidWeight` |
 | 40901 | 409 Conflict | resource already exists | `ErrDuplicateConflict` |
 | 40902 | 409 Conflict | update would create duplicates | `ErrUpdateWouldCreateDuplicates` |

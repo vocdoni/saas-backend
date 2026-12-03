@@ -2569,6 +2569,19 @@ definitions:
           format: hex
           type: string
         type: array
+      proofTypes:
+        description: |-
+          ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+          origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+          OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+        items:
+          enum:
+          - ECDSA
+          - ECDSA_PIDSALTED
+          - ECDSA_BLIND
+          - ECDSA_BLIND_PIDSALTED
+          type: string
+        type: array
     type: object
   handlers.BlindPointResponse:
     properties:
@@ -2616,6 +2629,19 @@ definitions:
       ballots:
         items:
           $ref: '#/definitions/handlers.BlindSignBallot'
+        type: array
+      proofTypes:
+        description: |-
+          ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+          origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+          OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+        items:
+          enum:
+          - ECDSA
+          - ECDSA_PIDSALTED
+          - ECDSA_BLIND
+          - ECDSA_BLIND_PIDSALTED
+          type: string
         type: array
     type: object
   handlers.BlindSignResponse:
@@ -2779,6 +2805,19 @@ definitions:
         items:
           $ref: '#/definitions/handlers.SignBatchBallot'
         type: array
+      proofTypes:
+        description: |-
+          ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+          origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+          OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+        items:
+          enum:
+          - ECDSA
+          - ECDSA_PIDSALTED
+          - ECDSA_BLIND
+          - ECDSA_BLIND_PIDSALTED
+          type: string
+        type: array
     type: object
   handlers.SignBatchResponse:
     properties:
@@ -2856,6 +2895,19 @@ definitions:
         type: string
       payload:
         type: string
+      proofTypes:
+        description: |-
+          ProofTypes lists the ProofCA types the client can build. A question on a per-election census
+          origin is signed only when its type is listed: ECDSA for OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for
+          OFF_CHAIN_CA_V3_BLIND. Legacy questions need none.
+        items:
+          enum:
+          - ECDSA
+          - ECDSA_PIDSALTED
+          - ECDSA_BLIND
+          - ECDSA_BLIND_PIDSALTED
+          type: string
+        type: array
       tokenR:
         example: deadbeef
         format: hex
@@ -3041,6 +3093,7 @@ info:
     | 40199 | 403 Forbidden | requests must go through the public endpoint | `ErrOriginNotAllowed` |
     | 40801 | 401 Unauthorized | voter weight cannot be zero | `ErrZeroWeightVoter` |
     | 40802 | 401 Unauthorized | invalid authentication data | `ErrCSPAuthFailed` |
+    | 40803 | 400 Bad Request | the voting client cannot build this election's proof; upgrade it | `ErrCSPProofTypeUnsupported` |
     | 40804 | 422 Unprocessable Entity | voter weight cannot be signed for this election | `ErrCSPInvalidWeight` |
     | 40901 | 409 Conflict | resource already exists | `ErrDuplicateConflict` |
     | 40902 | 409 Conflict | update would create duplicates | `ErrUpdateWouldCreateDuplicates` |
@@ -6038,7 +6091,9 @@ paths:
         uses to blind its CA bundle before calling blind-sign, plus the CSP-authorized weight the
         client must carry in that bundle. The batch is authorized as a unit (each election must
         belong to the process and the member be eligible, else 401); per-election issuance
-        failures are reported inline with a code.
+        failures are reported inline with a code. An OFF_CHAIN_CA_V3_BLIND election gets a point
+        only when proofTypes lists ECDSA_BLIND; otherwise its entry carries proof_type_unsupported
+        and no nonce is armed. Legacy (OFF_CHAIN_CA_V2) questions need no proofTypes.
         Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
         non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
         temporarily unavailable") while the service has anonymous voting off.
@@ -6114,7 +6169,9 @@ paths:
         batch is authorized as a unit (same rules as sign-batch) and then each ballot is signed,
         consuming that election's slot; the response is always 200 with one entry per item, in
         order, carrying the raw blind-signature scalar or a stable code (blind_request_missing if
-        no round-1 point was issued; the other signing codes as usual). Public endpoint. Rejected
+        no round-1 point was issued; proof_type_unsupported, without consuming anything, for an
+        OFF_CHAIN_CA_V3_BLIND election when proofTypes does not list ECDSA_BLIND; the other
+        signing codes as usual). Public endpoint. Rejected
         (400) for a non-anonymous process — use the sign endpoints there. Refused (400, "anonymous
         voting is temporarily unavailable") while the service has anonymous voting off.
         The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
@@ -7274,8 +7331,11 @@ paths:
         Sign a voter's ballot for one question's on-chain election. Requires a verified token
         bound to the process; authorizes the member against the question's eligibility subset
         and consumes the per-election signing slot (a question cannot be signed twice).
-        Body: authToken, electionId (the question's on-chain election id) and payload (the voter
-        address). tokenR is unused. A weight the election cannot carry is refused with 422 (code 40804).
+        Body: authToken, electionId (the question's on-chain election id), payload (the voter
+        address) and proofTypes (the ProofCA types the client builds). tokenR is unused.
+        A question on OFF_CHAIN_CA_V3_ECDSA is signed only when proofTypes lists ECDSA; otherwise
+        the request is refused (400, code 40803) before anything is consumed. Legacy questions
+        need no proofTypes. A weight the election cannot carry is refused with 422 (code 40804).
         The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
         data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
         or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
@@ -7355,7 +7415,9 @@ paths:
         it; retry), auth_invalid (the token was invalidated mid-batch and every remaining
         entry is stamped with it; authenticate again), address_mismatch (that election was
         already signed for a different address; re-send with the address sign-info
-        reports), invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
+        reports), proof_type_unsupported (the election needs a proof type proofTypes does not
+        list, ECDSA on OFF_CHAIN_CA_V3_ECDSA; nothing was consumed; upgrade the client),
+        invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
         (internal failure; retry). Retry ONLY the entries that
         carry a retryable code: re-sending the whole batch re-signs the ballots that
         already succeeded, and every signature, re-signs included, counts toward the election's

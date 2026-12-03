@@ -182,10 +182,10 @@ func TestProcessBlindCSPSwitchStopsBlindSigning(t *testing.T) {
 	again := requestAndParse[apicommon.CreateVotingProcessResponse](t, http.MethodPost, token, nil, "processes", pid, "publish")
 	c.Assert(again.ProcessID, qt.Equals, pid)
 	assertAnonymousVotingUnavailable(t, http.MethodPost, "",
-		&handlers.BlindPointRequest{AuthToken: tok, Elections: []internal.HexBytes{election}},
+		&handlers.BlindPointRequest{ProofTypes: testProofTypes, AuthToken: tok, Elections: []internal.HexBytes{election}},
 		"processes", pid, "blind-point")
 	assertAnonymousVotingUnavailable(t, http.MethodPost, "",
-		&handlers.BlindSignRequest{AuthToken: tok, Ballots: []handlers.BlindSignBallot{
+		&handlers.BlindSignRequest{ProofTypes: testProofTypes, AuthToken: tok, Ballots: []handlers.BlindSignBallot{
 			{UpstreamID: election, BlindedMessage: internal.HexBytes{0x01}},
 		}}, "processes", pid, "blind-sign")
 	// the plain sign endpoint keeps its own answer for an anonymous census

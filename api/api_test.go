@@ -617,12 +617,18 @@ func fetchCSPUserWeight(t *testing.T, pid string, authToken internal.HexBytes) i
 	return weightResp.Weight
 }
 
+// testProofTypes declares every CSP proof type in sign requests, as an up-to-date client does.
+var testProofTypes = []string{
+	models.ProofCA_ECDSA.String(), models.ProofCA_ECDSA_PIDSALTED.String(),
+	models.ProofCA_ECDSA_BLIND.String(), models.ProofCA_ECDSA_BLIND_PIDSALTED.String(),
+}
+
 // testCSPSign signs a payload with the CSP for the OFF_CHAIN_CA_V3_ECDSA question election
 // processID of the voting process pid, using the given auth token. It returns the signature.
 func testCSPSign(t *testing.T, pid string, authToken, processID, payload internal.HexBytes) internal.HexBytes {
 	t.Helper()
 	return testCSPSignProof(t, pid, &handlers.SignRequest{
-		AuthToken: authToken, ProcessID: processID, Payload: hex.EncodeToString(payload),
+		ProofTypes: testProofTypes, AuthToken: authToken, ProcessID: processID, Payload: hex.EncodeToString(payload),
 	}, models.ProofCA_ECDSA)
 }
 

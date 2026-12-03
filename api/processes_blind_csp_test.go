@@ -26,7 +26,7 @@ import (
 func requestBlindPoint(t *testing.T, pid string, tok, election internal.HexBytes) handlers.BlindPointResult {
 	t.Helper()
 	point := requestAndParse[handlers.BlindPointResponse](t, http.MethodPost, "",
-		&handlers.BlindPointRequest{AuthToken: tok, Elections: []internal.HexBytes{election}},
+		&handlers.BlindPointRequest{ProofTypes: testProofTypes, AuthToken: tok, Elections: []internal.HexBytes{election}},
 		"processes", pid, "blind-point")
 	qt.Assert(t, point.Points, qt.HasLen, 1)
 	return point.Points[0]
@@ -56,7 +56,8 @@ func testBlindSignBallot(t *testing.T, pid string, tok, election, voterAddr inte
 
 // testBlindSignProof drives the two-round blind CSP flow for one election, asserts the CSP names
 // wantType as the proof type (with a weight certificate exactly when it is ECDSA_BLIND), and returns
-// the on-chain proof the voter casts. It retries the ~1/256 case where the client's blinded message is not a
+// the on-chain proof the voter casts. It declares proofTypes only for ECDSA_BLIND, so a legacy flow
+// shows it needs no declaration. It retries the ~1/256 case where the client's blinded message is not a
 // valid blind-signature input (the CSP returns invalid_blinded_message without consuming the nonce,
 // and blind-point is idempotent, so the same R is reused). The voter blinds hash(CAbundle) exactly
 // as the Vochain verifier re-derives it (blind.Verify over HashRaw(marshal(bundle))).
@@ -64,9 +65,13 @@ func testBlindSignProof(t *testing.T, pid string, tok, election, voterAddr inter
 ) *models.Proof {
 	t.Helper()
 	c := qt.New(t)
+	var proofTypes []string
+	if wantType == models.ProofCA_ECDSA_BLIND {
+		proofTypes = testProofTypes
+	}
 	for range 40 {
 		point := requestAndParse[handlers.BlindPointResponse](t, http.MethodPost, "",
-			&handlers.BlindPointRequest{AuthToken: tok, Elections: []internal.HexBytes{election}},
+			&handlers.BlindPointRequest{ProofTypes: proofTypes, AuthToken: tok, Elections: []internal.HexBytes{election}},
 			"processes", pid, "blind-point")
 		c.Assert(point.Points, qt.HasLen, 1)
 		pt := point.Points[0]
@@ -83,7 +88,7 @@ func testBlindSignProof(t *testing.T, pid string, tok, election, voterAddr inter
 		c.Assert(err, qt.IsNil)
 
 		sign := requestAndParse[handlers.BlindSignResponse](t, http.MethodPost, "",
-			&handlers.BlindSignRequest{AuthToken: tok, Ballots: []handlers.BlindSignBallot{
+			&handlers.BlindSignRequest{ProofTypes: proofTypes, AuthToken: tok, Ballots: []handlers.BlindSignBallot{
 				{UpstreamID: election, BlindedMessage: msgBlinded.Bytes()},
 			}}, "processes", pid, "blind-sign")
 		c.Assert(sign.Signatures, qt.HasLen, 1)
@@ -177,7 +182,7 @@ func TestProcessBlindCSP(t *testing.T) {
 		&handlers.SignRequest{AuthToken: tok, ProcessID: election, Payload: hex.EncodeToString(voter.Address().Bytes())},
 		"processes", pid, "sign")
 	requestAndAssertCode(http.StatusBadRequest, t, http.MethodPost, "",
-		&handlers.SignBatchRequest{AuthToken: tok, Ballots: []handlers.SignBatchBallot{
+		&handlers.SignBatchRequest{ProofTypes: testProofTypes, AuthToken: tok, Ballots: []handlers.SignBatchBallot{
 			{UpstreamID: election, Address: voter.Address().Bytes()},
 		}}, "processes", pid, "sign-batch")
 
@@ -208,7 +213,7 @@ func TestProcessBlindCSP(t *testing.T) {
 
 	// single-use: the election is consumed, so a fresh blind-point is refused
 	point := requestAndParse[handlers.BlindPointResponse](t, http.MethodPost, "",
-		&handlers.BlindPointRequest{AuthToken: tok, Elections: []internal.HexBytes{election}},
+		&handlers.BlindPointRequest{ProofTypes: testProofTypes, AuthToken: tok, Elections: []internal.HexBytes{election}},
 		"processes", pid, "blind-point")
 	c.Assert(point.Points, qt.HasLen, 1)
 	c.Assert(point.Points[0].Code, qt.Equals, "already_consumed")

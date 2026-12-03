@@ -95,7 +95,7 @@ func TestCSPKeyPerElectionPublish(t *testing.T) {
 	c.Assert(voter.Generate(), qt.IsNil)
 	address := internal.HexBytes(voter.Address().Bytes())
 	batch := requestAndParse[handlers.SignBatchResponse](t, http.MethodPost, "", &handlers.SignBatchRequest{
-		AuthToken: tok, Ballots: []handlers.SignBatchBallot{
+		ProofTypes: testProofTypes, AuthToken: tok, Ballots: []handlers.SignBatchBallot{
 			{UpstreamID: elections[0], Address: address},
 			{UpstreamID: elections[1], Address: address},
 		},
@@ -209,9 +209,9 @@ func markLegacyPublished(c *qt.C, pid string, election internal.HexBytes) {
 }
 
 // TestCSPLegacyQuestionsSign covers the questions published on a legacy CSP origin, stored with an
-// empty census origin: an ECDSA question signs with the OFF_CHAIN_CA salted proof type and a blind
-// one with the OFF_CHAIN_CA_V2 one. test/sequencer/legacycsp checks that these signatures verify
-// with the vocdoni-sequencer verifiers of those origins.
+// empty census origin: without declaring proofTypes, an ECDSA question signs with the OFF_CHAIN_CA
+// salted proof type and a blind one with the OFF_CHAIN_CA_V2 one. test/sequencer/legacycsp checks
+// that these signatures verify with the vocdoni-sequencer verifiers of those origins.
 func TestCSPLegacyQuestionsSign(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "adminpassword123")

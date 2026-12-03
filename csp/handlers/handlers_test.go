@@ -72,6 +72,32 @@ func TestSignAndRespondInvalidWeight(t *testing.T) {
 	c.Assert(body.Code, qt.Equals, errors.ErrCSPInvalidWeight.Code)
 }
 
+func TestUnsupportedProofType(t *testing.T) {
+	c := qt.New(t)
+	all := []string{"ECDSA", "ECDSA_PIDSALTED", "ECDSA_BLIND", "ECDSA_BLIND_PIDSALTED"}
+	legacy := []string{"ECDSA_PIDSALTED", "ECDSA_BLIND_PIDSALTED"}
+	for _, tc := range []struct {
+		origin     string
+		proofTypes []string
+		want       string
+	}{
+		{"", nil, ""},
+		{"", legacy, ""},
+		{electionkey.OriginECDSAName, nil, "ECDSA"},
+		{electionkey.OriginECDSAName, legacy, "ECDSA"},
+		{electionkey.OriginECDSAName, []string{"ECDSA_BLIND"}, "ECDSA"},
+		{electionkey.OriginECDSAName, []string{"ECDSA"}, ""},
+		{electionkey.OriginECDSAName, all, ""},
+		{electionkey.OriginBlindName, nil, "ECDSA_BLIND"},
+		{electionkey.OriginBlindName, []string{"ECDSA", "ECDSA_BLIND_PIDSALTED"}, "ECDSA_BLIND"},
+		{electionkey.OriginBlindName, []string{"ECDSA_BLIND"}, ""},
+		{electionkey.OriginBlindName, append([]string{"FUTURE_TYPE"}, all...), ""},
+	} {
+		got := unsupportedProofType(tc.proofTypes, csp.Election{CensusOrigin: tc.origin})
+		c.Assert(got, qt.Equals, tc.want, qt.Commentf("origin %q, proofTypes %v", tc.origin, tc.proofTypes))
+	}
+}
+
 func TestValidateVoterAddress(t *testing.T) {
 	c := qt.New(t)
 	// qt.IsNil rejects a typed-nil *errors.Error (it implements error), so compare the pointer.

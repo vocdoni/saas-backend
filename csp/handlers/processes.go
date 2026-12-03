@@ -379,8 +379,11 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 //	@Description	Sign a voter's ballot for one question's on-chain election. Requires a verified token
 //	@Description	bound to the process; authorizes the member against the question's eligibility subset
 //	@Description	and consumes the per-election signing slot (a question cannot be signed twice).
-//	@Description	Body: authToken, electionId (the question's on-chain election id) and payload (the voter
-//	@Description	address). tokenR is unused. A weight the election cannot carry is refused with 422 (code 40804).
+//	@Description	Body: authToken, electionId (the question's on-chain election id), payload (the voter
+//	@Description	address) and proofTypes (the ProofCA types the client builds). tokenR is unused.
+//	@Description	A question on OFF_CHAIN_CA_V3_ECDSA is signed only when proofTypes lists ECDSA; otherwise
+//	@Description	the request is refused (400, code 40803) before anything is consumed. Legacy questions
+//	@Description	need no proofTypes. A weight the election cannot carry is refused with 422 (code 40804).
 //	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
 //	@Description	or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
@@ -420,6 +423,10 @@ func (c *CSPHandlers) ProcessSignHandler(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		sErr.Write(w)
+		return
+	}
+	if required := unsupportedProofType(req.ProofTypes, election); required != "" {
+		errors.ErrCSPProofTypeUnsupported.With(proofTypeMessage(required)).Write(w)
 		return
 	}
 	address, ok := parseAddress(w, req.Payload)
@@ -656,7 +663,9 @@ type authorizedBallot struct {
 //	@Description	it; retry), auth_invalid (the token was invalidated mid-batch and every remaining
 //	@Description	entry is stamped with it; authenticate again), address_mismatch (that election was
 //	@Description	already signed for a different address; re-send with the address sign-info
-//	@Description	reports), invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
+//	@Description	reports), proof_type_unsupported (the election needs a proof type proofTypes does not
+//	@Description	list, ECDSA on OFF_CHAIN_CA_V3_ECDSA; nothing was consumed; upgrade the client),
+//	@Description	invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
 //	@Description	(internal failure; retry). Retry ONLY the entries that
 //	@Description	carry a retryable code: re-sending the whole batch re-signs the ballots that
 //	@Description	already succeeded, and every signature, re-signs included, counts toward the election's
@@ -749,6 +758,10 @@ func (c *CSPHandlers) ProcessSignBatchHandler(w http.ResponseWriter, r *http.Req
 	for i, b := range ballots {
 		res := &resp.Signatures[i]
 		res.UpstreamID = b.election.ID
+		if required := unsupportedProofType(req.ProofTypes, b.election); required != "" {
+			res.Code, res.Error = signCodeProofTypeUnsupported, proofTypeMessage(required)
+			continue
+		}
 		signed, err := c.csp.SignBallot(&csp.BallotRequest{
 			Token: req.AuthToken, Address: b.address, Weight: sc.weight, Election: b.election,
 		})
@@ -791,7 +804,9 @@ type blindBallotAuth struct {
 //	@Description	uses to blind its CA bundle before calling blind-sign, plus the CSP-authorized weight the
 //	@Description	client must carry in that bundle. The batch is authorized as a unit (each election must
 //	@Description	belong to the process and the member be eligible, else 401); per-election issuance
-//	@Description	failures are reported inline with a code.
+//	@Description	failures are reported inline with a code. An OFF_CHAIN_CA_V3_BLIND election gets a point
+//	@Description	only when proofTypes lists ECDSA_BLIND; otherwise its entry carries proof_type_unsupported
+//	@Description	and no nonce is armed. Legacy (OFF_CHAIN_CA_V2) questions need no proofTypes.
 //	@Description	Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
 //	@Description	non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
 //	@Description	temporarily unavailable") while the service has anonymous voting off.
@@ -863,6 +878,10 @@ func (c *CSPHandlers) ProcessBlindPointHandler(w http.ResponseWriter, r *http.Re
 	for i, election := range elections {
 		res := &resp.Points[i]
 		res.UpstreamID = election.ID
+		if required := unsupportedProofType(req.ProofTypes, election); required != "" {
+			res.Code, res.Error = signCodeProofTypeUnsupported, proofTypeMessage(required)
+			continue
+		}
 		tokenR, pinnedWeight, err := c.csp.NewBlindBallotRequest(req.AuthToken, election, sc.weight)
 		if err != nil {
 			res.Code, res.Error = signOutcome(err)
@@ -893,7 +912,9 @@ func (c *CSPHandlers) ProcessBlindPointHandler(w http.ResponseWriter, r *http.Re
 //	@Description	batch is authorized as a unit (same rules as sign-batch) and then each ballot is signed,
 //	@Description	consuming that election's slot; the response is always 200 with one entry per item, in
 //	@Description	order, carrying the raw blind-signature scalar or a stable code (blind_request_missing if
-//	@Description	no round-1 point was issued; the other signing codes as usual). Public endpoint. Rejected
+//	@Description	no round-1 point was issued; proof_type_unsupported, without consuming anything, for an
+//	@Description	OFF_CHAIN_CA_V3_BLIND election when proofTypes does not list ECDSA_BLIND; the other
+//	@Description	signing codes as usual). Public endpoint. Rejected
 //	@Description	(400) for a non-anonymous process — use the sign endpoints there. Refused (400, "anonymous
 //	@Description	voting is temporarily unavailable") while the service has anonymous voting off.
 //	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
@@ -977,6 +998,10 @@ func (c *CSPHandlers) ProcessBlindSignHandler(w http.ResponseWriter, r *http.Req
 	for i, b := range ballots {
 		res := &resp.Signatures[i]
 		res.UpstreamID = b.election.ID
+		if required := unsupportedProofType(req.ProofTypes, b.election); required != "" {
+			res.Code, res.Error = signCodeProofTypeUnsupported, proofTypeMessage(required)
+			continue
+		}
 		signed, err := c.csp.BlindSignBallot(req.AuthToken, b.election, b.blindedMessage)
 		if err != nil {
 			res.Code, res.Error = signOutcome(err)
@@ -1056,6 +1081,9 @@ const (
 	// signCodeBlindRequestMissing: no round-1 blind point was issued for this election (or it was
 	// already consumed); the client must call blind-point again before blind-sign.
 	signCodeBlindRequestMissing = "blind_request_missing"
+	// signCodeProofTypeUnsupported: the request's proofTypes does not list the proof type of the
+	// election's census origin (requiredProofType); nothing was consumed, the client must upgrade.
+	signCodeProofTypeUnsupported = "proof_type_unsupported"
 	// signCodeInvalidWeight: the voter's weight is zero or wider than 32 bytes, which a
 	// per-election signature cannot carry; retrying cannot succeed.
 	signCodeInvalidWeight = "invalid_weight"

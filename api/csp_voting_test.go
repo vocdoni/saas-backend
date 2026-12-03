@@ -666,9 +666,10 @@ func TestCSPVoting(t *testing.T) {
 
 			// Try to sign again with the same token
 			signReq := &handlers.SignRequest{
-				AuthToken: authToken,
-				ProcessID: processID,
-				Payload:   hex.EncodeToString(user3Addr),
+				ProofTypes: testProofTypes,
+				AuthToken:  authToken,
+				ProcessID:  processID,
+				Payload:    hex.EncodeToString(user3Addr),
 			}
 			resp, code := testRequest(t, http.MethodPost, "", signReq, "processes", pid, "sign")
 			c.Assert(code, qt.Equals, http.StatusUnauthorized,
