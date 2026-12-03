@@ -105,35 +105,34 @@ services:
       vocone-pg:
         condition: service_healthy
     environment:
-      VOCONED_DSN: postgres://voconed:voconed@vocone-pg:5432/voconed?sslmode=disable
+      # Each flag reads VOCONED_ plus its name upper-cased, dots as underscores (--pg.dsn is
+      # VOCONED_PG_DSN); voconed logs an ERROR for any VOCONED_ variable no flag reads and ignores it.
+      VOCONED_PG_DSN: postgres://voconed:voconed@vocone-pg:5432/voconed?sslmode=disable
       # block signing key; the Postgres backend generates none. A public throwaway key for the local chain.
       VOCONED_KEYMANAGER: ${VOCONE_KEYMANAGER:-1111111111111111111111111111111111111111111111111111111111111111}
       # single node, no standby to wait for
-      VOCONED_REPLICAWAIT: "off"
-      VOCONED_HOLDER: local
+      VOCONED_PG_REPLICAWAIT: "off"
+      VOCONED_HA_HOLDER: local
       # voconed binds 127.0.0.1 by default; the backend and the published port reach it from outside.
-      VOCONED_LISTEN: 0.0.0.0
-      VOCONED_DIR: /app/run
-      VOCONED_PORT: 9090
+      VOCONED_LISTENHOST: 0.0.0.0
+      VOCONED_LISTENPORT: 9090
       VOCONED_URLPATH: /v2
-      VOCONED_BLOCKPERIOD: 5
-      VOCONED_BLOCKSIZE: 2000
+      VOCONED_CHAIN_BLOCKPERIOD: 5
+      VOCONED_CHAIN_BLOCKSIZE: 2000
       VOCONED_LOGLEVEL: debug
       # address:balance list funded at genesis (only when the chain is created); set it in
       # .env to the address of VOCDONI_PRIVATEKEY so the backend can fund orgs.
-      VOCONED_FUNDEDACCOUNTS: ${VOCONE_FUNDEDACCOUNTS:-}
-      VOCONED_CHAINID: dev
-      VOCONED_TXCOSTS: 2
-      VOCONED_SETTXCOSTS: true
-    volumes:
-      - vocone_run:/app/run
+      VOCONED_CHAIN_FUNDEDACCOUNTS: ${VOCONE_FUNDEDACCOUNTS:-}
+      VOCONED_CHAIN_ID: dev
+      VOCONED_CHAIN_TXCOSTS: 2
+      VOCONED_CHAIN_SETTXCOSTS: true
     ports:
       - 9090:9090
     sysctls:
       net.core.somaxconn: 8128
     restart: ${RESTART:-unless-stopped}
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:${VOCONED_PORT:-9090}/${VOCONED_URLPATH:-v2}/chain/info"]
+      test: ["CMD", "curl", "-sf", "http://localhost:9090/v2/chain/info"]
       interval: 3s
       retries: 10
       start_period: 15s
@@ -141,4 +140,3 @@ services:
 volumes:
   mongodb: {}
   vocone_pg: {}
-  vocone_run: {}

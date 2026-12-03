@@ -152,7 +152,7 @@ cast wallet address --private-key 0x<VOCDONI_PRIVATEKEY>   # or any tool that de
 echo 'VOCONE_FUNDEDACCOUNTS=0x<address>:100000000' >> .env
 ```
 
-Genesis funding applies only when the chain is created, so reset the chain after changing it by removing the `vocone_run` volume (e.g. `docker volume rm saas-backend_vocone_run` with the vocone container stopped).
+Genesis funding applies only when the chain is created, so reset the chain after changing it by removing the `vocone_pg` volume, which holds the whole chain (e.g. `docker volume rm saas-backend_vocone_pg` with the vocone and vocone-pg containers stopped).
 
 ### Running with multiple profiles
 
@@ -178,7 +178,7 @@ docker compose up
 | Mongo Express        | `http://localhost:8081`                         | MongoDB admin UI                                 |
 | UI (with-ui)         | `http://localhost:${UI_PORT:-3000}`             | Vocdoni App dev server (Vite)                    |
 | Fake SMTP (local-smtp) | `smtp://localhost:${VOCDONI_SMTPPORT:-1025}`   | Local fake SMTP server for email testing         |
-| Vocone (with-vocone) | `http://localhost:9090/v2`                      | Standalone Vocdoni chain (gateway + faucet)      |
+| Vocone (with-vocone) | `http://localhost:9090/v2`                      | Standalone Vocdoni chain                         |
 
 ### Useful commands
 
