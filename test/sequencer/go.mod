@@ -65,9 +65,9 @@ require (
 	github.com/spf13/pflag v1.0.6 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
 	github.com/valyala/histogram v1.2.0 // indirect
-	github.com/vocdoni/vocdoni-sequencer v0.0.0-20261202104806-67cd2153dee3 // indirect
+	github.com/vocdoni/vocdoni-sequencer v0.0.0-20261203132122-66d77d069daf // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	go.vocdoni.io/proto v1.19.1-0.20261202104650-46f6eca7d04f // indirect
+	go.vocdoni.io/proto v1.20.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/crypto v0.55.0 // indirect
 	golang.org/x/exp v0.0.0-20260718201538-764159d718ef // indirect

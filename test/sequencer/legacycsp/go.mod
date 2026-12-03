@@ -13,8 +13,8 @@ require (
 	github.com/testcontainers/testcontainers-go/modules/mongodb v0.44.0
 	github.com/vocdoni/go-blindsecp256k1 v0.2.0
 	github.com/vocdoni/saas-backend v0.0.0
-	github.com/vocdoni/vocdoni-sequencer v0.0.0-20261202104806-67cd2153dee3
-	go.vocdoni.io/proto v1.19.1-0.20261202104650-46f6eca7d04f
+	github.com/vocdoni/vocdoni-sequencer v0.0.0-20261203132122-66d77d069daf
+	go.vocdoni.io/proto v1.20.0
 	google.golang.org/protobuf v1.36.12
 )
 
