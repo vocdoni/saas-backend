@@ -12,12 +12,10 @@ import (
 // requestBacklogTimeout instead of getting a 429 at once, so a short burst costs milliseconds of
 // latency, not errors.
 //
-// The public routes that may wait on the chain (process, question and results reads, vote
-// verification and the CSP check, which reads the chain for hasVoted) first take one of
-// maxInFlightChainRequests slots, and only then a general one. A slow chain therefore queues those
-// requests in their own backlog, where they hold no general slot, and can never take more than
-// maxInFlightChainRequests of the general slots: CSP auth and signing, vote relay and job polling,
-// which never read the chain, keep the rest.
+// Public routes that may wait on the chain take a slot of their own pool before a general one, so a
+// slow chain queues them where they hold no general slot: process reads (processes, questions,
+// results) and vote lookups (votes/verify and the CSP check, which reads hasVoted) each have one.
+// The other public routes never read the chain; some admin routes do, from the general pool.
 const (
 	// maxInFlightRequests bounds the requests running handlers at once. Raising it does not add
 	// capacity: cheap handlers saturate the CPU long before this many are in flight, and slow
@@ -28,14 +26,18 @@ const (
 	// requestBacklogTimeout is how long a request waits for a general slot before a 429.
 	requestBacklogTimeout = 5 * time.Second
 
-	// maxInFlightChainRequests bounds the chain-bound routes running at once. It stays above
-	// maxConcurrentElectionReads so cached reads keep being served while every chain read slot
-	// is busy, and well below maxInFlightRequests so those routes cannot starve the others.
-	maxInFlightChainRequests = 50
-	// chainRequestBacklog bounds the chain-bound requests waiting for a slot. With a chain answering
-	// in 1 s, the slots drain about this many in chainRequestBacklogTimeout; a deeper backlog would
+	// maxInFlightProcessReads bounds the process reads running at once. It stays above
+	// maxConcurrentElectionReads, so cache hits still find a slot while every chain read slot is
+	// busy.
+	maxInFlightProcessReads = 40
+	// maxInFlightVoteLookups bounds the vote verifications and CSP checks running at once. Their
+	// own pool keeps SDK check() polling on a slow chain from filling the process-read slots; it
+	// stays at or below verifyLookupSem's size, beyond which they would only wait in the handler.
+	maxInFlightVoteLookups = 20
+	// chainRequestBacklogPerSlot sizes each chain-bound backlog: with a chain answering in 1 s, a
+	// slot drains about this many requests in chainRequestBacklogTimeout, so a deeper backlog would
 	// only make the extra requests wait the whole timeout for a 429.
-	chainRequestBacklog = 500
+	chainRequestBacklogPerSlot = 10
 	// chainRequestBacklogTimeout is how long a chain-bound request waits for a slot. Longer than
 	// requestBacklogTimeout: a slow chain is expected to make these wait.
 	chainRequestBacklogTimeout = 10 * time.Second
@@ -47,11 +49,23 @@ func newRequestThrottle() func(http.Handler) http.Handler {
 	return throttle(maxInFlightRequests, requestBacklog, requestBacklogTimeout)
 }
 
-// newChainRequestThrottle returns the admission middleware of the chain-bound routes: a slot of
+// newProcessReadThrottle returns the admission middleware of the public process reads: a slot of
 // their own first, then one of general, the shared instance from newRequestThrottle.
-func newChainRequestThrottle(general func(http.Handler) http.Handler) func(http.Handler) http.Handler {
-	chain := throttle(maxInFlightChainRequests, chainRequestBacklog, chainRequestBacklogTimeout)
-	return func(next http.Handler) http.Handler { return chain(general(next)) }
+func newProcessReadThrottle(general func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return chainThrottle(maxInFlightProcessReads, general)
+}
+
+// newVoteLookupThrottle returns the admission middleware of vote verification and the CSP check: a
+// slot of their own first, then one of general, the shared instance from newRequestThrottle.
+func newVoteLookupThrottle(general func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return chainThrottle(maxInFlightVoteLookups, general)
+}
+
+// chainThrottle nests general inside a pool of limit slots, so requests queued for the pool hold
+// no general slot.
+func chainThrottle(limit int, general func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	own := throttle(limit, limit*chainRequestBacklogPerSlot, chainRequestBacklogTimeout)
+	return func(next http.Handler) http.Handler { return own(general(next)) }
 }
 
 // throttle admits limit requests at once and queues backlog more for up to timeout. A rejected

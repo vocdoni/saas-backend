@@ -630,21 +630,23 @@ func (a *API) initRouter() http.Handler {
 		handle(r, http.MethodPut, processesQuestionCensusEndpoint, a.updateVotingProcessQuestionCensusHandler)
 	})
 
-	// Public routes that may wait on the chain: their own throttle comes first, so while they queue
-	// for it they hold none of the slots of the routes below.
+	// Public routes that may wait on the chain, each pool ahead of the general throttle (see
+	// api/throttle.go). Process reads: the process list and single-read are public for published
+	// processes; drafts + per-question eligibility are gated in-handler via optionalManager.
 	r.Group(func(r chi.Router) {
-		r.Use(newChainRequestThrottle(throttle))
+		r.Use(newProcessReadThrottle(throttle))
 		r.Use(limitBody(maxPublicBodyBytes))
-		handleExempt(r, votesVerifyEndpoint, a.verifyVotesHandler)
-		// the CSP check reads the chain to report hasVoted
-		handleExempt(r, processesCheckEndpoint, cspHandlers.ProcessCheckHandler)
-		// multi-question voting processes: public voter reads. The process list and single-read are
-		// public for published processes; drafts + per-question eligibility are gated in-handler to
-		// a manager/admin (or a voting:write API key) via optionalManager.
 		handle(r, http.MethodGet, processesCreateEndpoint, a.listVotingProcessesHandler)
 		handle(r, http.MethodGet, processesEndpoint, a.votingProcessInfoHandler)
 		handle(r, http.MethodGet, processesQuestionEndpoint, a.votingProcessQuestionHandler)
 		handle(r, http.MethodGet, processesResultsEndpoint, a.votingProcessResultsHandler)
+	})
+	// Vote lookups: the CSP check reads the chain to report hasVoted.
+	r.Group(func(r chi.Router) {
+		r.Use(newVoteLookupThrottle(throttle))
+		r.Use(limitBody(maxPublicBodyBytes))
+		handleExempt(r, votesVerifyEndpoint, a.verifyVotesHandler)
+		handleExempt(r, processesCheckEndpoint, cspHandlers.ProcessCheckHandler)
 	})
 
 	// Public routes
