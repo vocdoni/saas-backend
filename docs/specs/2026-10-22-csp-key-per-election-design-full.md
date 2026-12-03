@@ -262,7 +262,8 @@ and marks `OFF_CHAIN_CA_V2` as deprecated as well.
   - `@vocdoni/react-providers`: uses the `proofType` returned by the CSP for each ballot, and falls
     back to today's choice (`ECDSA_BLIND_PIDSALTED` for anonymous censuses, `ECDSA_PIDSALTED`
     otherwise) when it is absent. The certificate is passed through.
-  - Changesets: minor for all three (additive and backward compatible).
+  - Changesets: major for `api-voting` and `react-providers` (`vote()` takes the whole sign result as
+    `csp`), minor for `api-types`.
 - vocdoni-sdk: `CspSignature`/`CspVote`/`CspCensusProof` carry an optional `weightCertificate
   {weightKey, signature}` that `packageSignedProof` encodes. When a certificate is present and no
   proof type is given, the type is `ECDSA_BLIND`; otherwise the default stays
@@ -294,7 +295,7 @@ and marks `OFF_CHAIN_CA_V2` as deprecated as well.
 | New client (V3 proof) → old sequencer | Not applicable: V3 elections exist only on the new sequencer. |
 | Old saas (legacy publish) → expand sequencer | Accepted as today. |
 | Old saas (legacy publish) → contract sequencer | Rejected cleanly at CheckTx (`census origin %s retired for new processes`). The contract step (#187) ships only after the new saas-backend runs everywhere and no one else creates legacy elections. |
-| Integrator-sdk 2.x → saas without `proofType` in sign responses | The vote is refused before it is built. The SDK is released only after the expand saas-backend is on LTS. |
+| Integrator-sdk major → saas without `proofType` in sign responses | Works: that saas signs only legacy elections, so the signature length picks `ECDSA_PIDSALTED` (65 bytes) or `ECDSA_BLIND_PIDSALTED` (96 bytes). |
 | New saas (V3 publish) → old sequencer | Rejected at CheckTx (unknown origin); the publish job fails and retries. saas-backend is deployed after the expand sequencer. |
 | Old proto decoder reading ProofCA with field 4 | The unknown field is ignored. |
 | Legacy question → new saas sign | Signed as today, with the legacy `proofType`. |
@@ -306,7 +307,7 @@ Rollout, per environment (DEV, STG, LTS); each step needs the owner's OK:
 2. Expand sequencer (vocdoni-sequencer#13): accept V3 and still accept new legacy processes; log and
    count each new legacy CSP election by origin and creator.
 3. Expand clients: merge and tag dvote-protobuf v1.20.0 (npm + Go) and re-pin the consumers; release
-   vocdoni-sdk and the integrator-sdk major once step 1 is on LTS, and deploy vocdoni-app and the
+   vocdoni-sdk and the integrator-sdk major (they also vote against a saas without step 1), and deploy vocdoni-app and the
    Decidim booth with them.
 4. Switch (#796): deploy saas-backend publishing every new CSP question as V3, and remove
    `VOCDONI_DISABLE_BLINDCSP` (saas-backend) and `DISABLE_ANONYMOUS_VOTING` (vocdoni-app) in the

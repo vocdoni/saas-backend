@@ -78,7 +78,9 @@ Proto (dvote-protobuf 1.20.0): the two origins, plus
 ## Clients
 
 The integrator-sdk builds every vote from the CSP sign result, which is required (a major release):
-it takes the proof type and certificate from it, and a result without `proofType` throws.
+it takes the proof type and certificate from it. A result without `proofType` comes from a saas that
+predates it and signs only legacy elections, so the signature length picks the salted type (65 bytes
+plain, 96 blind); one release votes against both.
 vocdoni-sdk uses the returned `proofType` and falls back to the salted types without it. vocdoni-app
 and the Decidim booth bump packages; Decidim passes the whole sign result.
 
@@ -91,7 +93,7 @@ Legacy elections keep working until they end. Per environment, each step with th
    signature. Publishing stays legacy.
 2. **Expand sequencer (#13):** accepts V3, still accepts new legacy processes, and logs and counts
    each new legacy CSP election by creator.
-3. **Expand clients:** proto 1.20.0, the SDKs (the integrator-sdk after step 1 is on LTS), the app
+3. **Expand clients:** proto 1.20.0, the SDKs (released without waiting for step 1 on LTS), the app
    and the Decidim booth.
 4. **Switch saas-backend (#796):** every new CSP question is published as V3. The same promotion
    removes `VOCDONI_DISABLE_BLINDCSP` and `DISABLE_ANONYMOUS_VOTING`.
