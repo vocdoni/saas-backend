@@ -18,8 +18,11 @@ new is stored. `seed` is the Mongo `_id` of the question (one question = one on-
 ```
 dE = H("vocdoni/csp/v3/election-ecdsa", root || seed)   ECDSA election key, its pubkey is the census root
 dB = H("vocdoni/csp/v3/election-blind", root || seed)   blind election key, its pubkey is the census root
-dX = H("vocdoni/csp/v3/weight-key", dB || u256be(w))     blind signing key for weight w
+dX = H("vocdoni/csp/v3/weight-key", dB || processId || u256be(w))   blind signing key for weight w
 ```
+
+`processId` is the 32-byte on-chain election id (fixed length, so the concatenation is unambiguous;
+other lengths are rejected). It keeps a question certified under two elections from sharing a `dX`.
 
 `H` is keccak256 with a counter, retried until the result is a valid scalar. `dE` signs ECDSA
 bundles. `dB` only signs weight certificates. `dX` only blind-signs.

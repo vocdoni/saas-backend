@@ -9,7 +9,10 @@
 //	hashToScalar(tag, data) = first keccak256(tag || u32be(i) || data), i = 0..255, in (0, n)
 //	dE = hashToScalar("vocdoni/csp/v3/election-ecdsa", root || seed)   census root of an ECDSA election
 //	dB = hashToScalar("vocdoni/csp/v3/election-blind", root || seed)   census root of a blind election
-//	dX = hashToScalar("vocdoni/csp/v3/weight-key", u256be(dB) || u256be(w))   blind key for weight w
+//	dX = hashToScalar("vocdoni/csp/v3/weight-key", u256be(dB) || processId || u256be(w))   blind key for weight w
+//
+// processId (the 32-byte on-chain election id) is in dX so that a question certified under two
+// elections never shares a blind key between them.
 //
 // dE signs CA bundles. dB only signs weight certificates. dX only signs blind messages. The tags
 // are prefix-free (no tag is a prefix of another, including CertTag); a new tag must keep that.
@@ -160,18 +163,23 @@ func (r *Root) electionKey(tag string, seed [SeedSize]byte) (*ecdsa.PrivateKey, 
 	return scalarToKey(d)
 }
 
-// WeightKey returns dX, the blind signing key of vote weight w in the blind election whose
+// WeightKey returns dX, the blind signing key of vote weight w in the blind election processID whose
 // election key is electionBlindKey (dB).
-func WeightKey(electionBlindKey *ecdsa.PrivateKey, w *big.Int) (*ecdsa.PrivateKey, error) {
+func WeightKey(electionBlindKey *ecdsa.PrivateKey, processID []byte, w *big.Int) (*ecdsa.PrivateKey, error) {
 	if electionBlindKey == nil {
 		return nil, fmt.Errorf("nil election blind key")
+	}
+	// A fixed-length processID keeps dB || processID || w unambiguous.
+	if len(processID) != ProcessIDSize {
+		return nil, fmt.Errorf("process id is %d bytes, expected %d", len(processID), ProcessIDSize)
 	}
 	weight, err := u256(w)
 	if err != nil {
 		return nil, err
 	}
-	data := make([]byte, 0, 2*WeightSize)
+	data := make([]byte, 0, RootSize+ProcessIDSize+WeightSize)
 	data = append(data, ethcrypto.FromECDSA(electionBlindKey)...)
+	data = append(data, processID...)
 	data = append(data, weight...)
 	d, err := HashToScalar(TagWeightKey, data)
 	if err != nil {
@@ -213,10 +221,10 @@ type WeightCredential struct {
 	Certificate []byte
 }
 
-// IssueWeightCredential derives dX for weight w from electionBlindKey (dB) and certifies it for
-// processID.
+// IssueWeightCredential derives dX for processID and weight w from electionBlindKey (dB) and
+// certifies it for processID.
 func IssueWeightCredential(electionBlindKey *ecdsa.PrivateKey, processID []byte, w *big.Int) (*WeightCredential, error) {
-	key, err := WeightKey(electionBlindKey, w)
+	key, err := WeightKey(electionBlindKey, processID, w)
 	if err != nil {
 		return nil, err
 	}

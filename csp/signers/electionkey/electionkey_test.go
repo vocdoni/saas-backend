@@ -62,20 +62,29 @@ func TestElectionKeysAreDistinctAndDeterministic(t *testing.T) {
 	c.Assert(CompressedPubKey(e1), qt.HasLen, PubKeySize)
 }
 
-func TestWeightKeyDependsOnWeight(t *testing.T) {
+func TestWeightKeyDependsOnWeightAndProcess(t *testing.T) {
 	c := qt.New(t)
 	dB, err := testRoot(c).ElectionBlindKey(testSeed(1))
 	c.Assert(err, qt.IsNil)
-	k1, err := WeightKey(dB, big.NewInt(1))
+	pid1 := bytes.Repeat([]byte{0xaa}, ProcessIDSize)
+	pid2 := bytes.Repeat([]byte{0xbb}, ProcessIDSize)
+	k1, err := WeightKey(dB, pid1, big.NewInt(1))
 	c.Assert(err, qt.IsNil)
-	k2, err := WeightKey(dB, big.NewInt(2))
+	k2, err := WeightKey(dB, pid1, big.NewInt(2))
 	c.Assert(err, qt.IsNil)
 	c.Assert(ethcrypto.FromECDSA(k1), qt.Not(qt.DeepEquals), ethcrypto.FromECDSA(k2))
-	_, err = WeightKey(dB, big.NewInt(0))
+	k3, err := WeightKey(dB, pid2, big.NewInt(1))
+	c.Assert(err, qt.IsNil)
+	c.Assert(ethcrypto.FromECDSA(k1), qt.Not(qt.DeepEquals), ethcrypto.FromECDSA(k3))
+	_, err = WeightKey(dB, pid1, big.NewInt(0))
 	c.Assert(err, qt.ErrorMatches, "weight must be positive")
-	_, err = WeightKey(dB, new(big.Int).Lsh(big.NewInt(1), 256))
+	_, err = WeightKey(dB, pid1, new(big.Int).Lsh(big.NewInt(1), 256))
 	c.Assert(err, qt.ErrorMatches, "weight does not fit in 32 bytes")
-	_, err = WeightKey(nil, big.NewInt(1))
+	_, err = WeightKey(dB, pid1[:31], big.NewInt(1))
+	c.Assert(err, qt.ErrorMatches, "process id is 31 bytes, expected 32")
+	_, err = WeightKey(dB, append(pid1, 0), big.NewInt(1))
+	c.Assert(err, qt.ErrorMatches, "process id is 33 bytes, expected 32")
+	_, err = WeightKey(nil, pid1, big.NewInt(1))
 	c.Assert(err, qt.ErrorMatches, "nil election blind key")
 }
 
