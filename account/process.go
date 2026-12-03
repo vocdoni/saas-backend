@@ -53,8 +53,8 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 		Questions: make([]api.Question, 0, len(params.Questions)),
 	}
 	// Meta is `any`: a nil map set on it would be encoded as null, not omitted
-	if len(params.Meta) > 0 {
-		meta.Meta = params.Meta
+	if m := electionMeta(params); m != nil {
+		meta.Meta = m
 	}
 	if params.TypeMetadata != nil {
 		meta.Type = api.ElectionProperties{Name: params.TypeMetadata.Name, Properties: params.TypeMetadata.Properties}
@@ -67,11 +67,19 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 			Description: api.LanguageString(q.Description),
 			Choices:     make([]api.ChoiceMetadata, 0, len(q.Choices)),
 		}
+		// a nil map stored in an any would marshal as null rather than be omitted
+		if len(q.Meta) > 0 {
+			question.Meta = q.Meta
+		}
 		for _, ch := range q.Choices {
-			question.Choices = append(question.Choices, api.ChoiceMetadata{
+			choice := api.ChoiceMetadata{
 				Title: api.LanguageString(ch.Title),
 				Value: ch.Value,
-			})
+			}
+			if meta := q.ChoicesMeta[ch.Value]; len(meta) > 0 {
+				choice.Meta = meta
+			}
+			question.Choices = append(question.Choices, choice)
 		}
 		meta.Questions = append(meta.Questions, question)
 	}
@@ -80,6 +88,27 @@ func BuildElectionMetadata(params *db.ElectionParams) ([]byte, error) {
 		return nil, fmt.Errorf("could not marshal election metadata: %w", err)
 	}
 	return data, nil
+}
+
+// electionMeta builds the document's meta block (params.Meta plus meta.process, the process title
+// and description voting clients show as the heading), or nil when empty. Being in the document,
+// they are covered by the on-chain metadata hash; map keys marshal sorted, so the bytes are stable.
+func electionMeta(params *db.ElectionParams) map[string]any {
+	meta := make(map[string]any, len(params.Meta)+1)
+	for k, v := range params.Meta {
+		meta[k] = v
+	}
+	if len(params.ProcessTitle) > 0 {
+		process := map[string]any{"title": api.LanguageString(params.ProcessTitle)}
+		if len(params.ProcessDescription) > 0 {
+			process["description"] = api.LanguageString(params.ProcessDescription)
+		}
+		meta["process"] = process
+	}
+	if len(meta) == 0 {
+		return nil
+	}
+	return meta
 }
 
 // NewProcessParams bundles the inputs required to build a NewProcess transaction.
@@ -93,6 +122,9 @@ type NewProcessParams struct {
 	// be the CSP blind public key. Zk-SNARK anonymous voting (EnvelopeType.Anonymous) is never used.
 	Anonymous   bool
 	MetadataURL string // public https URL of the stored ElectionMetadata JSON
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL. The chain commits it
+	// on the process and rejects any vote whose envelope does not attest the same hash.
+	MetadataHash []byte
 	// InitialStatus is the on-chain status the election is created with. Only READY (the
 	// default when unset / PROCESS_UNKNOWN) and PAUSED are accepted, matching the vochain
 	// whitelist for NewProcess. PAUSED→READY has no interruptible requirement on the
@@ -223,6 +255,7 @@ func (*Account) BuildNewProcessTx(p *NewProcessParams) (*models.Tx, error) {
 		CensusRoot:    p.CensusRoot,
 		MaxCensusSize: ep.MaxCensusSize,
 		Metadata:      &metadataURL,
+		MetadataHash:  p.MetadataHash,
 		EnvelopeType: &models.EnvelopeType{
 			Serial:         false,
 			EncryptedVotes: ep.ElectionType.SecretUntilTheEnd,

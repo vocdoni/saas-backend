@@ -71,7 +71,12 @@ func TestQuestionPublishTxs(t *testing.T) {
 	c.Assert(testDB.AppendQuestionPublishTx(vp.ID, q, publishTx(0x05, 10)), qt.IsNil)
 
 	// recording the election drops the records
-	c.Assert(testDB.SetQuestionPublished(q, internal.HexBytes{0xaa}, "https://meta/q.json", QuestionStatusReady), qt.IsNil)
+	c.Assert(testDB.SetQuestionPublished(&QuestionPublication{
+		ID:          q,
+		UpstreamID:  internal.HexBytes{0xaa},
+		MetadataURL: "https://meta/q.json",
+		Status:      QuestionStatusReady,
+	}), qt.IsNil)
 	got, err = testDB.Question(q)
 	c.Assert(err, qt.IsNil)
 	c.Assert(got.PublishTxs, qt.HasLen, 0)

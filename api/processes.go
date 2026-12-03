@@ -172,6 +172,7 @@ func (a *API) createVotingProcessHandler(w http.ResponseWriter, r *http.Request)
 		AddOns:        req.AddOns,
 		CensusID:      census.ID,
 	}
+	vp.CommitMetadataHash = req.CommitMetadataHash
 	vpID, err := a.db.SetVotingProcess(vp)
 	if err != nil {
 		_ = a.db.DelCensus(census.ID.Hex())
@@ -564,6 +565,7 @@ func (a *API) updateVotingProcessHandler(w http.ResponseWriter, r *http.Request)
 	vp.Title, vp.Description, vp.Header, vp.StreamURI = req.Title, req.Description, req.Header, req.StreamURI
 	vp.StartDate, vp.EndDate, vp.CensusID = start, end, census.ID
 	vp.InitialStatus = initialStatus
+	vp.CommitMetadataHash = req.CommitMetadataHash
 	vp.AddOns = req.AddOns
 	// a stale marker got us past the guard above: editing the draft releases it rather than
 	// writing it back, matching what ClaimVotingProcessForPublish would reclaim anyway. A marker

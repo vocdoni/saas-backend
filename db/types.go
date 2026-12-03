@@ -611,6 +611,12 @@ type Question struct {
 	Title       MultiLangString `json:"title" bson:"title"`
 	Description MultiLangString `json:"description,omitempty" bson:"description,omitempty"`
 	Choices     []Choice        `json:"choices" bson:"choices"`
+	// Meta is the question's display info beyond its text, written into the metadata document as
+	// questions[i].meta. Publish-time only, never persisted.
+	Meta map[string]any `json:"-" bson:"-"`
+	// ChoicesMeta is each choice's display info (description, image...) keyed by choice value,
+	// written into the metadata document as that choice's meta. Publish-time only, never persisted.
+	ChoicesMeta map[uint32]map[string]any `json:"-" bson:"-"`
 }
 
 // VoteType describes how votes are counted and validated.
@@ -668,6 +674,11 @@ type ElectionParams struct {
 	// (objectstorage.PutJSON) is unique per question and an election can be matched back to its
 	// question from the URL alone. Built at publish time, never stored or exposed.
 	Meta map[string]any `json:"-" bson:"-"`
+	// ProcessTitle and ProcessDescription are the text of the process the election belongs to,
+	// written as meta.process so the heading voters see is covered by the metadata hash.
+	// Publish-time only, never persisted.
+	ProcessTitle       MultiLangString `json:"-" bson:"-"`
+	ProcessDescription MultiLangString `json:"-" bson:"-"`
 	// InitialStatus is the on-chain status the election is published with. Empty (the default)
 	// means READY; "PAUSED" publishes it in the PAUSED state, so voting only opens once an
 	// admin sets it to READY via SET_PROCESS_STATUS. Only "" / "READY" / "PAUSED" are
@@ -780,6 +791,9 @@ type VotingProcess struct {
 	InitialStatus string          `json:"initialStatus,omitempty" bson:"initialStatus,omitempty"`
 	CensusID      bson.ObjectID   `json:"-" bson:"censusId"`    // internal ref to a db.Census
 	QuestionIDs   []bson.ObjectID `json:"-" bson:"questionIds"` // ordered question references
+	// CommitMetadataHash makes publish commit each election's metadata hash on chain. The creator
+	// opts in: voting clients must then send metadataHash in every vote or the chain rejects it.
+	CommitMetadataHash bool `json:"commitMetadataHash,omitempty" bson:"commitMetadataHash,omitempty"`
 	// AddOns are the paid per-process options; 2FA add-ons derive from the census instead.
 	AddOns ProcessAddOns `json:"addOns,omitzero" bson:"addOns,omitempty"`
 	// Publishing is the transient claim a publish worker holds on this process (see
@@ -1175,9 +1189,13 @@ type VotingProcessQuestion struct {
 	EligibleMemberIDs []string          `json:"eligibleMemberIds,omitempty" bson:"eligibleMemberIds"`
 	Metadata          map[string]any    `json:"metadata,omitempty" bson:"metadata,omitempty"`
 	UpstreamID        internal.HexBytes `json:"upstreamId,omitempty" bson:"upstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
-	MetadataURL       string            `json:"-" bson:"metadataURL,omitempty"`
-	Status            string            `json:"status,omitempty" bson:"status,omitempty"`
-	SyncedAt          time.Time         `json:"-" bson:"syncedAt,omitempty"`
+	// MetadataURL serves the ElectionMetadata document this question's election points to on chain.
+	MetadataURL string `json:"metadataURL,omitempty" bson:"metadataURL,omitempty"`
+	// MetadataHash is the SHA-256 of the exact bytes served at MetadataURL, committed on chain at
+	// publish. Every vote envelope must attest it (VoteEnvelope.metadataHash) or the chain rejects it.
+	MetadataHash internal.HexBytes `json:"metadataHash,omitempty" bson:"metadataHash,omitempty" swaggertype:"string" format:"hex" example:"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"`
+	Status       string            `json:"status,omitempty" bson:"status,omitempty"`
+	SyncedAt     time.Time         `json:"-" bson:"syncedAt,omitempty"`
 	// EndedAt is the actual on-chain moment this question's election stopped accepting votes,
 	// set only when the vote was ended early (before its scheduled end, i.e. ManuallyEnded on
 	// the chain). Absent while the vote is open or when it ran to its scheduled end. Recorded by
@@ -1213,6 +1231,8 @@ type PublishTx struct {
 	Nonce uint32 `json:"-" bson:"nonce"`
 	// MetadataURL is the election metadata URL the tx carries, the one an adoption records.
 	MetadataURL string `json:"-" bson:"metadataURL"`
+	// MetadataHash is the metadata hash the tx commits, recorded with the election on adoption.
+	MetadataHash internal.HexBytes `json:"-" bson:"metadataHash,omitempty"`
 	// UpstreamID is the election id the node predicted when it accepted the tx; empty until known.
 	// A prediction, not proof: the election there may be another one.
 	UpstreamID  internal.HexBytes `json:"-" bson:"upstreamId,omitempty"`

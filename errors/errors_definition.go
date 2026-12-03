@@ -82,6 +82,10 @@ var (
 	// ErrQuestionChangePending refuses a change of a question whose previous change is not mined yet:
 	// the chain checks a change against the mined state, so it cannot be sent behind it.
 	ErrQuestionChangePending = Error{Code: 40905, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("a change of this question is being confirmed, retry in a few seconds"), LogLevel: "info"}
+	// ErrVoteMetadataChanged: a relayed vote attests a metadata hash other than the one the election
+	// currently commits to, so the voter was shown a different ballot than the one on chain (which
+	// would reject the vote). The client must reload the process and cast the vote again.
+	ErrVoteMetadataChanged = Error{Code: 40906, HTTPstatus: http.StatusConflict, Err: fmt.Errorf("ballot metadata changed, reload the process and vote again"), LogLevel: "info"}
 
 	// TODO: most of theses errors should be unauthorized
 	// Subscription errors (400). Codes 40020-40023 and 40180 (subscription and plan errors) are retired: do not reuse them.

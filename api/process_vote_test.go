@@ -1,8 +1,11 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	dvoteapi "go.vocdoni.io/dvote/api"
 	"go.vocdoni.io/dvote/apiclient"
 	"go.vocdoni.io/dvote/crypto/ethereum"
 	"go.vocdoni.io/dvote/types"
@@ -47,15 +51,29 @@ func waitForElectionStatus(t *testing.T, address internal.HexBytes, accepted ...
 }
 
 // testSignVoteTx builds a vote envelope for processID and signs it as the voter would,
-// returning the marshaled models.SignedTx the relay endpoints take as their payload.
+// returning the marshaled models.SignedTx the relay endpoints take as their payload. The
+// envelope attests the metadata hash stored for the question published as processID, as a
+// voting client attests the one it read; processes that are not questions attest none.
 func testSignVoteTx(t *testing.T, signer *ethereum.SignKeys, processID internal.HexBytes,
 	proof *models.Proof, votePackage, memo []byte,
+) internal.HexBytes {
+	t.Helper()
+	var metadataHash []byte
+	if question, err := testDB.QuestionByUpstreamID(processID); err == nil {
+		metadataHash = question.MetadataHash
+	}
+	return testSignVoteTxWithMetadataHash(t, signer, processID, proof, votePackage, memo, metadataHash)
+}
+
+// testSignVoteTxWithMetadataHash is testSignVoteTx attesting the given metadata hash.
+func testSignVoteTxWithMetadataHash(t *testing.T, signer *ethereum.SignKeys, processID internal.HexBytes,
+	proof *models.Proof, votePackage, memo, metadataHash []byte,
 ) internal.HexBytes {
 	t.Helper()
 	c := qt.New(t)
 	tx := &models.Tx{Payload: &models.Tx_Vote{Vote: &models.VoteEnvelope{
 		ProcessId: processID.Bytes(), Nonce: internal.RandomBytes(16), Proof: proof, VotePackage: votePackage,
-		Memo: memo,
+		Memo: memo, MetadataHash: metadataHash,
 	}}}
 	txBytes, err := proto.Marshal(tx)
 	c.Assert(err, qt.IsNil)
@@ -113,6 +131,15 @@ func (f *relayVotingFixture) proofFor(t *testing.T, processID internal.HexBytes)
 // its own on-chain election) and a voter authenticated against it.
 func setupRelayVoting(t *testing.T, processes int) *relayVotingFixture {
 	t.Helper()
+	return setupRelayVotingWith(t, processes, nil)
+}
+
+// setupRelayVotingWith is setupRelayVoting with edit applied to the process request before it
+// is created, e.g. to opt the process in to committing its metadata hash.
+func setupRelayVotingWith(t *testing.T, processes int,
+	edit func(*apicommon.CreateVotingProcessRequest),
+) *relayVotingFixture {
+	t.Helper()
 	c := qt.New(t)
 
 	token := testCreateUser(t, "superpassword123")
@@ -136,11 +163,15 @@ func setupRelayVoting(t *testing.T, processes int) *relayVotingFixture {
 		Phone:        "+34699000001",
 		Weight:       "1",
 	})
-	pid, processIDs := publishCensusProcess(t, token, orgAddress, apicommon.CensusSpec{
+	req := censusProcessRequest(orgAddress, apicommon.CensusSpec{
 		AuthFields:  authFields,
 		TwoFaFields: twoFaFields,
 		MemberIDs:   memberIDs(members),
 	}, processes)
+	if edit != nil {
+		edit(req)
+	}
+	pid, processIDs := publishProcessRequest(t, token, req)
 
 	// authenticate the voter with the CSP
 	authToken := testCSPAuthenticateWithFields(t, pid, &handlers.AuthRequest{
@@ -435,4 +466,122 @@ func TestVoteNullifierIgnoresClientNullifier(t *testing.T) {
 	nullifier, voter = voteNullifier(&models.SignedTx{Tx: txBytes}, vote, pid, chainID)
 	c.Assert([]byte(nullifier), qt.DeepEquals, clientNullifier)
 	c.Assert(voter, qt.IsNil)
+}
+
+// metaProcessOf returns the meta.process block a metadata document carries for a process's title
+// and description, in the shape decoding the document into any yields.
+func metaProcessOf(title, description db.MultiLangString) map[string]any {
+	toAny := func(text db.MultiLangString) map[string]any {
+		m := make(map[string]any, len(text))
+		for lang, value := range text {
+			m[lang] = value
+		}
+		return m
+	}
+	process := map[string]any{"title": toAny(title)}
+	if len(description) > 0 {
+		process["description"] = toAny(description)
+	}
+	return process
+}
+
+// optInMetadataHash opts a process request in to committing its metadata hash on chain.
+func optInMetadataHash(req *apicommon.CreateVotingProcessRequest) { req.CommitMetadataHash = true }
+
+// TestProcessMetadataHash checks the metadata hash contract of a process that opts in: each question's
+// election commits on chain the SHA-256 of the exact bytes its metadataURL serves, the question reads
+// expose that hash, and the relay rejects up front a vote that attests any other hash.
+func TestProcessMetadataHash(t *testing.T) {
+	c := qt.New(t)
+	f := setupRelayVotingWith(t, 2, optInMetadataHash)
+
+	got := requestAndParse[apicommon.VotingProcessResponse](t, http.MethodGet, f.token, nil, "processes", f.pid)
+	c.Assert(got.CommitMetadataHash, qt.IsTrue)
+	c.Assert(got.Questions, qt.HasLen, 2)
+	for i, q := range got.Questions {
+		comment := qt.Commentf("question %d", i)
+		c.Assert(q.MetadataURL, qt.Not(qt.Equals), "", comment)
+		served, code := testRequest(t, http.MethodGet, "", nil, "storage", path.Base(q.MetadataURL))
+		c.Assert(code, qt.Equals, http.StatusOK, comment)
+		want := sha256.Sum256(served)
+		c.Assert([]byte(q.MetadataHash), qt.DeepEquals, want[:], comment)
+		// the process text voters see as the heading is part of the hashed document
+		var doc dvoteapi.ElectionMetadata
+		c.Assert(json.Unmarshal(served, &doc), qt.IsNil, comment)
+		meta, ok := doc.Meta.(map[string]any)
+		c.Assert(ok, qt.IsTrue, comment)
+		c.Assert(meta["process"], qt.DeepEquals, metaProcessOf(got.Title, got.Description), comment)
+
+		election, err := f.client.Election(q.UpstreamID.Bytes())
+		c.Assert(err, qt.IsNil, comment)
+		c.Assert(election.MetadataURL, qt.Equals, q.MetadataURL, comment)
+		c.Assert([]byte(election.MetadataHash), qt.DeepEquals, want[:], comment)
+
+		public := requestAndParse[apicommon.PublicQuestionResponse](t, http.MethodGet, "", nil,
+			"processes", f.pid, "questions", q.ID.Hex())
+		c.Assert(public.MetadataURL, qt.Equals, q.MetadataURL, comment)
+		c.Assert(public.MetadataHash, qt.DeepEquals, q.MetadataHash, comment)
+	}
+
+	stale := internal.RandomBytes(sha256.Size)
+	current := testSignVoteTx(t, f.voter, f.processIDs[0], nil, []byte("[\"1\"]"), nil)
+	t.Run("single vote with a stale hash", func(t *testing.T) {
+		requestAndAssertError(errors.ErrVoteMetadataChanged, t, http.MethodPost, "",
+			&apicommon.RelayVoteRequest{
+				TxPayload: testSignVoteTxWithMetadataHash(t, f.voter, f.processIDs[1], nil, []byte("[\"1\"]"), nil, stale),
+			}, "vote")
+	})
+	t.Run("single vote without a hash", func(t *testing.T) {
+		requestAndAssertError(errors.ErrVoteMetadataChanged, t, http.MethodPost, "",
+			&apicommon.RelayVoteRequest{
+				TxPayload: testSignVoteTxWithMetadataHash(t, f.voter, f.processIDs[1], nil, []byte("[\"1\"]"), nil, nil),
+			}, "vote")
+	})
+	t.Run("batch with one stale hash", func(t *testing.T) {
+		requestAndAssertError(errors.ErrVoteMetadataChanged, t, http.MethodPost, "",
+			&apicommon.RelayVotesRequest{Votes: []apicommon.RelayVoteRequest{
+				{TxPayload: current},
+				{TxPayload: testSignVoteTxWithMetadataHash(t, f.voter, f.processIDs[1], nil, []byte("[\"1\"]"), nil, stale)},
+			}}, "votes")
+	})
+	// the rejected batch enqueued nothing, so no vote reached the chain
+	for i, processID := range f.processIDs {
+		count, err := f.client.ElectionVoteCount(processID.Bytes())
+		c.Assert(err, qt.IsNil)
+		c.Assert(count, qt.Equals, uint32(0), qt.Commentf("process %d", i))
+	}
+}
+
+// TestProcessMetadataHashOptOut checks a process that does not opt in (the default): its elections
+// point to their metadata but commit no hash, and the relay does not check the hash a vote attests.
+func TestProcessMetadataHashOptOut(t *testing.T) {
+	c := qt.New(t)
+	f := setupRelayVoting(t, 2)
+
+	got := requestAndParse[apicommon.VotingProcessResponse](t, http.MethodGet, f.token, nil, "processes", f.pid)
+	c.Assert(got.CommitMetadataHash, qt.IsFalse)
+	c.Assert(got.Questions, qt.HasLen, 2)
+	for i, q := range got.Questions {
+		comment := qt.Commentf("question %d", i)
+		c.Assert(q.MetadataURL, qt.Not(qt.Equals), "", comment)
+		c.Assert(q.MetadataHash, qt.HasLen, 0, comment)
+		election, err := f.client.Election(q.UpstreamID.Bytes())
+		c.Assert(err, qt.IsNil, comment)
+		c.Assert(election.MetadataURL, qt.Equals, q.MetadataURL, comment)
+		c.Assert(election.MetadataHash, qt.HasLen, 0, comment)
+	}
+
+	// a vote attesting no hash is relayed and counted
+	processID := f.processIDs[0]
+	nullifier := testRelayVoteRequest(t, f.voter, processID, f.proofFor(t, processID), []byte("[\"1\"]"), nil)
+	c.Assert(nullifier, qt.Not(qt.HasLen), 0)
+	count, err := f.client.ElectionVoteCount(processID.Bytes())
+	c.Assert(err, qt.IsNil)
+	c.Assert(count, qt.Equals, uint32(1))
+
+	// the relay leaves any attested hash to the chain: no 409 up front
+	stale := internal.RandomBytes(sha256.Size)
+	requestAndAssertCode(http.StatusAccepted, t, http.MethodPost, "", &apicommon.RelayVoteRequest{
+		TxPayload: testSignVoteTxWithMetadataHash(t, f.voter, f.processIDs[1], nil, []byte("[\"1\"]"), nil, stale),
+	}, "vote")
 }

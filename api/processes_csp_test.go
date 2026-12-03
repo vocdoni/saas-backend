@@ -61,13 +61,20 @@ func authProcessCSP(t *testing.T, pid string, authReq *handlers.AuthRequest) int
 func publishCensusProcess(t *testing.T, token string, orgAddress common.Address, census apicommon.CensusSpec, n int,
 ) (string, []internal.HexBytes) {
 	t.Helper()
+	return publishProcessRequest(t, token, censusProcessRequest(orgAddress, census, n))
+}
+
+// censusProcessRequest is the request publishCensusProcess publishes: n questions on census, open
+// from publish.
+func censusProcessRequest(orgAddress common.Address, census apicommon.CensusSpec, n int,
+) *apicommon.CreateVotingProcessRequest {
 	req := minimalVotingProcessRequest(orgAddress)
 	req.StartDate = ""
 	req.Census = census
 	for len(req.Questions) < n {
 		req.Questions = append(req.Questions, req.Questions[0])
 	}
-	return publishProcessRequest(t, token, req)
+	return req
 }
 
 // payIfPriced pays a priced draft of a standard organization as its checkout would. Add-ons are

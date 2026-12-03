@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -63,8 +64,8 @@ func transient(err error) error { return transientPublishError{err: err} }
 var errPublishClaimLost = fmt.Errorf("publish claim lost")
 
 // electionParamsForQuestion builds the single-election params for one question by combining
-// the process's shared params with the question's ballot config (translated) and the
-// server-computed maxCensusSize.
+// the process's shared params (including its title and description, written as meta.process)
+// with the question's ballot config (translated) and the server-computed maxCensusSize.
 func electionParamsForQuestion(
 	vp *db.VotingProcess, q *db.VotingProcessQuestion, census *db.Census,
 ) (*db.ElectionParams, error) {
@@ -76,6 +77,7 @@ func electionParamsForQuestion(
 	if maxCensusSize == 0 {
 		return nil, fmt.Errorf("cannot determine census size for question")
 	}
+	questionMeta, choicesMeta := account.QuestionDisplayMeta(q.Metadata)
 	return &db.ElectionParams{
 		Title:       q.Title,
 		Description: q.Description,
@@ -87,10 +89,14 @@ func electionParamsForQuestion(
 			Title:       q.Title,
 			Description: q.Description,
 			Choices:     q.Choices,
+			Meta:        questionMeta,
+			ChoicesMeta: choicesMeta,
 		}},
-		VoteType:      voteType,
-		ElectionType:  account.ElectionTypeFromQuestion(q),
-		MaxCensusSize: maxCensusSize,
+		VoteType:           voteType,
+		ElectionType:       account.ElectionTypeFromQuestion(q),
+		MaxCensusSize:      maxCensusSize,
+		ProcessTitle:       vp.Title,
+		ProcessDescription: vp.Description,
 		// unique per question, so its content-addressed metadata URL is too (see db.ElectionParams.Meta)
 		Meta: map[string]any{"questionId": q.ID.Hex()},
 	}, nil
@@ -770,7 +776,10 @@ func (pw *publishWorker) renewClaim(stop <-chan struct{}) {
 func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamID internal.HexBytes) bool {
 	pw.minedUnpersisted[q.ID] = upstreamID
 	initialStatus := publishedQuestionStatus(pw.vp)
-	metadataURL := questionMetadataURL(q)
+	metadataURL, metadataHash := questionMetadataURL(q), q.MetadataHash
+	if q.MetadataURL == "" && len(q.PublishTxs) > 0 {
+		metadataHash = q.PublishTxs[0].MetadataHash // the in-memory hash did not survive a reload
+	}
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -783,7 +792,13 @@ func (pw *publishWorker) persistPublished(q *db.VotingProcessQuestion, upstreamI
 		if err = pw.a.db.MarkVotingProcessMined(pw.vp.ID); err != nil {
 			continue
 		}
-		if err = pw.a.db.SetQuestionPublished(q.ID, upstreamID, metadataURL, initialStatus); err == nil {
+		if err = pw.a.db.SetQuestionPublished(&db.QuestionPublication{
+			ID:           q.ID,
+			UpstreamID:   upstreamID,
+			MetadataURL:  metadataURL,
+			MetadataHash: metadataHash,
+			Status:       initialStatus,
+		}); err == nil {
 			q.UpstreamID = upstreamID
 			delete(pw.minedUnpersisted, q.ID)
 			return true
@@ -1132,8 +1147,8 @@ func (pw *publishWorker) adoptPublishTxs(q *db.VotingProcessQuestion) (db.OrgTx,
 }
 
 // publishRecords builds each question's record of the tx about to be sent for it: its newest hash
-// (sha256 of the signed bytes, as the node computes it), its nonce, its metadata URL and the chain
-// height it is sent at.
+// (sha256 of the signed bytes, as the node computes it), its nonce, its metadata URL and hash and
+// the chain height it is sent at.
 func publishRecords(pending []*db.VotingProcessQuestion, recs []db.OrgTx) []db.PublishTx {
 	records := make([]db.PublishTx, len(recs))
 	now := time.Now()
@@ -1142,6 +1157,7 @@ func publishRecords(pending []*db.VotingProcessQuestion, recs []db.OrgTx) []db.P
 			Hash:            rec.Hashes[len(rec.Hashes)-1],
 			Nonce:           rec.Nonce,
 			MetadataURL:     pending[i].MetadataURL,
+			MetadataHash:    pending[i].MetadataHash,
 			SubmittedAt:     now,
 			SubmittedHeight: rec.SubmittedHeight,
 		}
@@ -1332,6 +1348,12 @@ func (pw *publishWorker) buildBatch(pending []*db.VotingProcessQuestion) (funded
 			return nil, err
 		}
 		q.MetadataURL = a.objectStorage.LocalURL(objectName)
+		q.MetadataHash = nil
+		if pw.vp.CommitMetadataHash {
+			// the object is served back byte for byte, so this is the hash of what the URL serves
+			metaHash := sha256.Sum256(metaBytes)
+			q.MetadataHash = metaHash[:]
+		}
 		tx, err := a.account.BuildNewProcessTx(&account.NewProcessParams{
 			OrgAddress:    pw.vp.OrgAddress,
 			Params:        ep,
@@ -1339,6 +1361,7 @@ func (pw *publishWorker) buildBatch(pending []*db.VotingProcessQuestion) (funded
 			CensusURI:     a.serverURL,
 			Anonymous:     pw.census.Anonymous,
 			MetadataURL:   q.MetadataURL,
+			MetadataHash:  q.MetadataHash,
 			InitialStatus: initialStatus,
 		})
 		if err != nil {
