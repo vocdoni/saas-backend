@@ -72,7 +72,8 @@ func parseProcessDates(req *apicommon.CreateVotingProcessRequest) (start, end ti
 //	@Description	singlechoice it is always `1`, so the empty ballot is not counted. A singlechoice that
 //	@Description	accepts the empty ballot needs a `ballotProtocol` with `minTotalCost: 0`. A supplied
 //	@Description	`ballotProtocol` with no minimums takes them from `typeSetup`; one stating minimums that
-//	@Description	differ from `typeSetup`'s is a 400. `minValue` and `minTotalCost` must not exceed
+//	@Description	differ from `typeSetup`'s is a 400, `minChoices: 0` in a non-empty `typeSetup` included.
+//	@Description	`minValue` and `minTotalCost` must not exceed
 //	@Description	`maxValue` / `maxTotalCost` when those are set, nor `minTotalCost` the most a ballot can
 //	@Description	cost (`maxCount·maxValue^costExponent`, when `maxValue` is set).
 //	@Description

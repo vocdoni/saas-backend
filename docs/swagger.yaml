@@ -5673,7 +5673,8 @@ paths:
         singlechoice it is always `1`, so the empty ballot is not counted. A singlechoice that
         accepts the empty ballot needs a `ballotProtocol` with `minTotalCost: 0`. A supplied
         `ballotProtocol` with no minimums takes them from `typeSetup`; one stating minimums that
-        differ from `typeSetup`'s is a 400. `minValue` and `minTotalCost` must not exceed
+        differ from `typeSetup`'s is a 400, `minChoices: 0` in a non-empty `typeSetup` included.
+        `minValue` and `minTotalCost` must not exceed
         `maxValue` / `maxTotalCost` when those are set, nor `minTotalCost` the most a ballot can
         cost (`maxCount·maxValue^costExponent`, when `maxValue` is set).
 

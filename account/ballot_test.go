@@ -513,14 +513,37 @@ func TestResolveBallotShapeProtocolWins(t *testing.T) {
 
 	c.Run("a protocol that states its minimum keeps it", func(c *qt.C) {
 		shape, err := ResolveBallotShape(BallotShapeInput{
-			Type:      db.VotingTypeMultiChoice,
-			TypeSetup: db.QuestionTypeSetup{MaxChoices: 2},
-			Protocol:  &db.BallotProtocol{MaxCount: 4, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2, MinTotalCost: 2},
-			Choices:   choices(4),
+			Type:     db.VotingTypeMultiChoice,
+			Protocol: &db.BallotProtocol{MaxCount: 4, MaxValue: 1, CostExponent: 1, MinTotalCost: 2},
+			Choices:  choices(4),
 		})
 		c.Assert(err, qt.IsNil)
-		c.Assert(shape.TypeSetup, qt.Equals, db.QuestionTypeSetup{MinChoices: 2, MaxChoices: 2})
+		c.Assert(shape.TypeSetup.MinChoices, qt.Equals, uint32(2))
 		c.Assert(shape.Protocol.MinTotalCost, qt.Equals, uint32(2))
+	})
+
+	c.Run("a minimum lowered to 0 in typeSetup is refused rather than dropped", func(c *qt.C) {
+		// a draft read back with minChoices 2 (or a required singlechoice), set to 0 and PUT back
+		// with the echoed protocol: the protocol's minimum would otherwise win in silence
+		for name, in := range map[string]BallotShapeInput{
+			"multichoice": {
+				Type:      db.VotingTypeMultiChoice,
+				TypeSetup: db.QuestionTypeSetup{MinChoices: 0, MaxChoices: 2},
+				Protocol: &db.BallotProtocol{
+					MaxCount: 4, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2, MinTotalCost: 2,
+				},
+				Choices: choices(4),
+			},
+			"singlechoice": {
+				Type:      db.VotingTypeSingleChoice,
+				TypeSetup: db.QuestionTypeSetup{MinChoices: 0, MaxChoices: 1},
+				Protocol:  &db.BallotProtocol{MaxCount: 1, MaxValue: 2, MinTotalCost: 1},
+				Choices:   choices(3),
+			},
+		} {
+			_, err := ResolveBallotShape(in)
+			c.Assert(err, qt.ErrorMatches, ".*minimums.*contradict.*", qt.Commentf("%s", name))
+		}
 	})
 
 	c.Run("halves stating different minimums are refused", func(c *qt.C) {
@@ -647,19 +670,21 @@ func TestValidateBallotProtocol(t *testing.T) {
 
 	c.Run("satisfiable", func(c *qt.C) {
 		for name, bp := range map[string]*db.BallotProtocol{
-			"ranked (the demo)":     {MaxCount: 3, MaxValue: 2, UniqueValues: true},
-			"unique over one field": {MaxCount: 1, MaxValue: 0, UniqueValues: true},
-			"singlechoice":          {MaxCount: 1, MaxValue: 2},
-			"multichoice":           {MaxCount: 4, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2},
-			"cumulative/quadratic":  {MaxCount: 3, MaxValue: 0, CostExponent: 2, MaxTotalCost: 12},
-			"quadratic":             {MaxCount: 3, MaxValue: 4, CostExponent: 2, MaxTotalCost: 12},
-			"singlechoice required": {MaxCount: 1, MaxValue: 2, MinTotalCost: 1},
-			"full budget":           {MaxCount: 3, CostExponent: 2, MaxTotalCost: 12, MinTotalCost: 12},
-			"minimums, no maximums": {MaxCount: 3, MaxValue: 0, CostExponent: 8, MaxTotalCost: 5, MinValue: 7, MinTotalCost: 1},
-			"exponent 9, no min":    {MaxCount: 2, MaxValue: 3, CostExponent: 9},
-			"minTotalCost at the reach":  {MaxCount: 2, MaxValue: 2, CostExponent: 2, MinTotalCost: 8},
-			"exponent 0 counts fields":   {MaxCount: 3, MaxValue: 1, CostExponent: 0, MinTotalCost: 3},
-			"reach saturates, no wrap":   {MaxCount: math.MaxUint32, MaxValue: math.MaxUint32, CostExponent: 8, MinTotalCost: math.MaxUint32},
+			"ranked (the demo)":         {MaxCount: 3, MaxValue: 2, UniqueValues: true},
+			"unique over one field":     {MaxCount: 1, MaxValue: 0, UniqueValues: true},
+			"singlechoice":              {MaxCount: 1, MaxValue: 2},
+			"multichoice":               {MaxCount: 4, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2},
+			"cumulative/quadratic":      {MaxCount: 3, MaxValue: 0, CostExponent: 2, MaxTotalCost: 12},
+			"quadratic":                 {MaxCount: 3, MaxValue: 4, CostExponent: 2, MaxTotalCost: 12},
+			"singlechoice required":     {MaxCount: 1, MaxValue: 2, MinTotalCost: 1},
+			"full budget":               {MaxCount: 3, CostExponent: 2, MaxTotalCost: 12, MinTotalCost: 12},
+			"minimums, no maximums":     {MaxCount: 3, MaxValue: 0, CostExponent: 8, MaxTotalCost: 5, MinValue: 7, MinTotalCost: 1},
+			"exponent 9, no min":        {MaxCount: 2, MaxValue: 3, CostExponent: 9},
+			"minTotalCost at the reach": {MaxCount: 2, MaxValue: 2, CostExponent: 2, MinTotalCost: 8},
+			"exponent 0 counts fields":  {MaxCount: 3, MaxValue: 1, CostExponent: 0, MinTotalCost: 3},
+			"reach saturates, no wrap": {
+				MaxCount: math.MaxUint32, MaxValue: math.MaxUint32, CostExponent: 8, MinTotalCost: math.MaxUint32,
+			},
 			// exactly enough values for the fields, where maxValue+1 overflows uint32: computed in
 			// uint32 it wraps to 0 and this permutation reads as unsatisfiable
 			"permutation at the uint32 ceiling": {MaxCount: math.MaxUint32, MaxValue: math.MaxUint32, UniqueValues: true},

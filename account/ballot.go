@@ -331,7 +331,8 @@ type BallotShape struct {
 //
 // The minimums (MinValue, MinTotalCost) may be stated on either half: a supplied protocol that
 // states none takes the ones typeSetup declares, so echoing a stored draft does not erase its
-// minChoices, while one that states any keeps its own. Both halves stating different ones is an error.
+// minChoices, while one that states any keeps its own only when typeSetup is empty. Both halves
+// stating different ones is an error, a filled-in typeSetup with minChoices 0 included.
 //
 // A singlechoice authored through its type always requires a selection (minChoices 1, on chain
 // minTotalCost 1): its ballot is the single field a voter fills. One that accepts the empty ballot
@@ -367,9 +368,9 @@ func ResolveBallotShape(in BallotShapeInput) (BallotShape, error) {
 		}
 		protocol = stated
 	}
-	// Both halves state minimums: which one the client edited is unknowable, and either winning
-	// silently would drop the other's edit.
-	if stated != nil && hasMinimums(*stated) && hasMinimums(*in.Protocol) &&
+	// Both halves state minimums, or a filled-in typeSetup says minChoices 0 (a minimum lowered on an
+	// echoed draft): which one the client edited is unknowable, and either winning would drop the other's edit.
+	if stated != nil && hasMinimums(*in.Protocol) && (hasMinimums(*stated) || statesMinimum(in)) &&
 		(stated.MinValue != in.Protocol.MinValue || stated.MinTotalCost != in.Protocol.MinTotalCost) {
 		return BallotShape{}, fmt.Errorf(
 			"ballotProtocol minimums (minValue %d, minTotalCost %d) contradict the ones typeSetup states "+
@@ -391,6 +392,13 @@ func ResolveBallotShape(in BallotShapeInput) (BallotShape, error) {
 		)
 	}
 	return BallotShape{Type: qType, TypeSetup: setup, Protocol: protocol}, nil
+}
+
+// statesMinimum reports whether typeSetup speaks for the minimum: its type maps minChoices on chain
+// and the client filled typeSetup in, so minChoices 0 there is a value rather than an omission.
+func statesMinimum(in BallotShapeInput) bool {
+	return (in.Type == db.VotingTypeSingleChoice || in.Type == db.VotingTypeMultiChoice) &&
+		in.TypeSetup != (db.QuestionTypeSetup{})
 }
 
 func hasMinimums(bp db.BallotProtocol) bool {
