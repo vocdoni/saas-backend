@@ -114,6 +114,8 @@ type CSPSendClaimRequest struct {
 	MaxAttempts int
 	// MaxResends caps the code's re-sends.
 	MaxResends int
+	// SpendOnly spends a resend without claiming a send: Dest is ignored and no cooldown applies.
+	SpendOnly bool
 }
 
 // CSPSendClaim is a send ClaimCSPAuthSend claimed.
@@ -283,7 +285,7 @@ func (ms *MongoStorage) RemoveCSPAuthToken(challengeID, token internal.HexBytes)
 // spends a resend. claimed is false, with nothing written, when any condition fails; of concurrent
 // claims for one destination exactly one succeeds.
 func (ms *MongoStorage) ClaimCSPAuthSend(req CSPSendClaimRequest) (claim CSPSendClaim, claimed bool, err error) {
-	if req.ChallengeID == nil || req.Dest == "" {
+	if req.ChallengeID == nil || (req.Dest == "" && !req.SpendOnly) {
 		return CSPSendClaim{}, false, ErrBadInputs
 	}
 	ms.keysLock.Lock()
@@ -298,12 +300,17 @@ func (ms *MongoStorage) ClaimCSPAuthSend(req CSPSendClaimRequest) (claim CSPSend
 		"attempts":  bson.M{"$lt": req.MaxAttempts},
 		"createdat": bson.M{"$gt": now.Add(-req.TTL)},
 		"resends":   bson.M{"$not": bson.M{"$gte": req.MaxResends}},
-		"$or": bson.A{
+	}
+	update := bson.M{"$inc": bson.M{"resends": 1}}
+	if req.SpendOnly {
+		field = "sends"
+	} else {
+		filter["$or"] = bson.A{
 			bson.M{field: bson.M{"$exists": false}},
 			bson.M{field: bson.M{"$lte": now.Add(-req.CoolDown)}},
-		},
+		}
+		update["$set"] = bson.M{field: now}
 	}
-	update := bson.M{"$set": bson.M{field: now}, "$inc": bson.M{"resends": 1}}
 	var before struct {
 		Sends map[string]time.Time `bson:"sends"`
 	}

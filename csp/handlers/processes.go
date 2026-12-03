@@ -288,7 +288,8 @@ func (c *CSPHandlers) refuseCanceledProcess(w http.ResponseWriter, vp *db.Voting
 //	@Description	fails with 40103, whose data.coolDownTime holds the milliseconds left, and spends no
 //	@Description	resend. A code can be sent again at most 3 times, counted across every token sharing
 //	@Description	it and including the re-sends of a repeated step 0. A contact that does not match the
-//	@Description	member spends one of them too, and starts that contact's cooldown. A send the service
+//	@Description	member spends one of them too, sends nothing and starts no cooldown, and answers 40802
+//	@Description	(401); once the resends are spent it gets 40017 like the member's contact. A send the service
 //	@Description	gives up on before handing it to the email or SMS provider gives back its resend, its
 //	@Description	cooldown and its daily send; one the provider fails keeps them spent.
 //	@Description	For an anonymous census it is refused (400, 40037, "anonymous voting is temporarily unavailable") while the
@@ -368,17 +369,21 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 		writeResendError(w, err)
 		return
 	}
-	// claim the resend for that destination before checking the contact, so that guessing a
-	// member's contact through resends is bounded like the resends themselves: a wrong contact
-	// keeps its claim spent
-	claim, err := c.csp.ClaimChallengeResend(req.AuthToken, to, challengeType)
-	if err != nil {
-		writeResendError(w, err)
-		return
-	}
+	// a wrong contact spends a resend, so guessing a member's contact through resends is bounded
+	// like the resends themselves. It is checked before the destination's cooldown, which would
+	// otherwise answer 40103 for free only to the contact that got the code.
 	if _, _, err := determineContactMethod(
 		census, &AuthRequest{Email: req.Email, Phone: req.Phone}, phone, member,
 	); err != nil {
+		if spendErr := c.csp.SpendChallengeResend(req.AuthToken, challengeType); spendErr != nil {
+			writeResendError(w, spendErr)
+			return
+		}
+		writeResendError(w, err)
+		return
+	}
+	claim, err := c.csp.ClaimChallengeResend(req.AuthToken, to, challengeType)
+	if err != nil {
 		writeResendError(w, err)
 		return
 	}

@@ -190,6 +190,12 @@ func TestProcessCSP(t *testing.T) {
 	requestAndAssertError(errors.ErrAttemptCoolDownTime, t, http.MethodPost, "",
 		&handlers.AuthResendRequest{AuthToken: step0.AuthToken, Email: members[0].Email},
 		"processes", pid, "auth", "resend")
+	// but a contact that does not match the member fails, also inside the cooldown, with the same
+	// indistinguishable error that an unknown participant gets at step 0, and spends a resend: a
+	// free 40103 only for the contact that got the code would tell a token holder which one it is
+	requestAndAssertError(errors.ErrCSPAuthFailed, t, http.MethodPost, "",
+		&handlers.AuthResendRequest{AuthToken: step0.AuthToken, Email: "wrong-contact@example.com"},
+		"processes", pid, "auth", "resend")
 
 	// asking again inside the cooldown returns another token for the same code, without error
 	again := requestAndParse[handlers.AuthResponse](
@@ -199,28 +205,24 @@ func TestProcessCSP(t *testing.T) {
 	assertCoolDownHint(c, again)
 	time.Sleep(cspNotificationCoolDownTime)
 
-	// a resend with a contact that does not match the member fails with the same
-	// indistinguishable error that an unknown participant gets at step 0
-	requestAndAssertError(errors.ErrCSPAuthFailed, t, http.MethodPost, "",
-		&handlers.AuthResendRequest{AuthToken: step0.AuthToken, Email: "wrong-contact@example.com"},
-		"processes", pid, "auth", "resend")
-
 	// resend the OTP challenge for the mid-challenge token
 	resend := requestAndParse[handlers.AuthResponse](t, http.MethodPost, "",
 		&handlers.AuthResendRequest{AuthToken: step0.AuthToken, Email: members[0].Email},
 		"processes", pid, "auth", "resend")
 	c.Assert(resend.AuthToken, qt.Not(qt.HasLen), 0)
 	assertCoolDownHint(c, resend)
-	time.Sleep(cspNotificationCoolDownTime)
 
 	// wrong contacts spend the code's resends like real ones, whichever of its tokens they come
 	// through (two spent so far, the cap is 3), so a token holder cannot probe a member's contact
-	// endlessly: once spent, even the right one is refused
+	// endlessly: once spent, the right one inside its cooldown and a wrong one get the same refusal
 	requestAndAssertError(errors.ErrCSPAuthFailed, t, http.MethodPost, "",
 		&handlers.AuthResendRequest{AuthToken: again.AuthToken, Email: "another-wrong@example.com"},
 		"processes", pid, "auth", "resend")
 	requestAndAssertError(errors.ErrVerificationMaxAttempts, t, http.MethodPost, "",
 		&handlers.AuthResendRequest{AuthToken: step0.AuthToken, Email: members[0].Email},
+		"processes", pid, "auth", "resend")
+	requestAndAssertError(errors.ErrVerificationMaxAttempts, t, http.MethodPost, "",
+		&handlers.AuthResendRequest{AuthToken: step0.AuthToken, Email: "third-wrong@example.com"},
 		"processes", pid, "auth", "resend")
 
 	// complete verification

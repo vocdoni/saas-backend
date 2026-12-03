@@ -377,13 +377,11 @@ type ResendClaim struct {
 }
 
 // ClaimChallengeResend claims, in one update of the code the token answers, one of the code's
-// MaxChallengeResends resends and the send to the submitted destination (to, ctype). The caller
-// claims before checking that destination against the member, so a wrong contact keeps both
-// spent: otherwise a token holder could probe a member's other contact (say, the phone once they
-// know the email) with unlimited resends. The resends are counted per code, so every token sharing
-// it shares them. Inside the destination's cooldown it spends nothing and fails with
-// ErrAttemptCoolDownTime carrying the remaining milliseconds; once the resends are spent it fails
-// with ErrVerificationMaxAttempts.
+// MaxChallengeResends resends and the send to the submitted destination (to, ctype), which the
+// caller has matched against the member. The resends are counted per code, so every token sharing
+// it shares them. Once the resends are spent it fails with ErrVerificationMaxAttempts, even inside
+// the cooldown; otherwise, inside the destination's cooldown it spends nothing and fails with
+// ErrAttemptCoolDownTime carrying the remaining milliseconds.
 func (c *CSP) ClaimChallengeResend(token internal.HexBytes, to string, ctype notifications.ChallengeType,
 ) (*ResendClaim, error) {
 	if len(token) == 0 {
@@ -422,6 +420,29 @@ func (c *CSP) ClaimChallengeResend(token internal.HexBytes, to string, ctype not
 			resend:      true,
 		},
 	}, nil
+}
+
+// SpendChallengeResend spends one of the resends of the code the token answers without sending
+// anything, for a resend naming a contact that is not the member's: otherwise a token holder could
+// probe a member's other contact (say, the phone once they know the email) with unlimited resends.
+// No cooldown applies; it fails like ClaimChallengeResend otherwise.
+func (c *CSP) SpendChallengeResend(token internal.HexBytes, ctype notifications.ChallengeType) error {
+	if len(token) == 0 {
+		return ErrInvalidAuthToken
+	}
+	if err := c.deliveryAvailable(ctype); err != nil {
+		return err
+	}
+	challenge, err := c.Storage.CSPAuth(token)
+	if err != nil {
+		if errors.Is(err, db.ErrTokenNotFound) {
+			return ErrInvalidAuthToken
+		}
+		log.Warnw("error getting token for resend", "token", token, "error", err)
+		return ErrStorageFailure
+	}
+	_, err = c.claimSend(challenge, token, "")
+	return err
 }
 
 // ResendChallenge sends the code of a resend claimed with ClaimChallengeResend, counting it against
@@ -482,6 +503,7 @@ func coolDownError(remaining time.Duration) errors.Error {
 }
 
 // claimSend claims a send of challenge's code to dest for the requesting token (ClaimCSPAuthSend).
+// An empty dest only spends a resend (CSPSendClaimRequest.SpendOnly).
 // When the claim does not match it re-reads the challenge through that token, not the one
 // challenge was read through, and returns why (sendRefusal), so a request that lost a send race
 // reports the wait the winner stored; if nothing refuses the send any more, it claims once again.
@@ -489,6 +511,7 @@ func (c *CSP) claimSend(challenge *db.CSPAuth, token internal.HexBytes, dest str
 	req := db.CSPSendClaimRequest{
 		ChallengeID: challenge.ID,
 		Dest:        dest,
+		SpendOnly:   dest == "",
 		CoolDown:    c.notificationCoolDownTime,
 		TTL:         c.notificationTTL,
 		MaxAttempts: MaxChallengeAttempts,
@@ -543,11 +566,13 @@ func (c *CSP) sendRefusal(challenge *db.CSPAuth, dest string) error {
 			"attempts", challenge.Attempts)
 		return ErrTokenExpired
 	}
-	if remaining := c.coolDownSince(challenge.Sends[dest]); remaining > 0 {
-		return coolDownError(remaining)
-	}
+	// the cap goes before the cooldown, which only the contact that got the code can hit: a resend
+	// to a wrong contact (SpendChallengeResend) must get the same answer once the resends are spent
 	if challenge.Resends >= MaxChallengeResends {
 		return errors.ErrVerificationMaxAttempts.Withf("challenge resend limit reached, request a new token")
+	}
+	if remaining := c.coolDownSince(challenge.Sends[dest]); remaining > 0 {
+		return coolDownError(remaining)
 	}
 	return nil
 }

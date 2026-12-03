@@ -237,6 +237,37 @@ func TestAddCSPAuthTokenCap(t *testing.T) {
 	c.Assert(added, qt.IsFalse)
 }
 
+// TestSpendOnlyCSPAuthSend checks that a spend-only claim spends a resend inside a destination's
+// cooldown, records no send, and stops at the resend cap.
+func TestSpendOnlyCSPAuthSend(t *testing.T) {
+	c := qt.New(t)
+	c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
+
+	c.Assert(testDB.SetCSPAuth(testAuthToken, testUserID, testCSPBundleID, "secret"), qt.IsNil)
+	challenge, err := testDB.CSPAuth(testAuthToken)
+	c.Assert(err, qt.IsNil)
+	req := CSPSendClaimRequest{
+		ChallengeID: challenge.ID, Dest: "aa", CoolDown: time.Hour, TTL: time.Hour, MaxAttempts: 5, MaxResends: 2,
+	}
+	_, ok, err := testDB.ClaimCSPAuthSend(req)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+
+	spend := CSPSendClaimRequest{
+		ChallengeID: challenge.ID, SpendOnly: true, CoolDown: time.Hour, TTL: time.Hour, MaxAttempts: 5, MaxResends: 2,
+	}
+	_, ok, err = testDB.ClaimCSPAuthSend(spend)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsTrue)
+	_, ok, err = testDB.ClaimCSPAuthSend(spend)
+	c.Assert(err, qt.IsNil)
+	c.Assert(ok, qt.IsFalse)
+	data, err := testDB.CSPAuth(testAuthToken)
+	c.Assert(err, qt.IsNil)
+	c.Assert(data.Resends, qt.Equals, 2)
+	c.Assert(data.Sends, qt.HasLen, 1)
+}
+
 // TestClaimRollbackCSPAuthSend checks the per-destination send claim and its conditional rollback.
 func TestClaimRollbackCSPAuthSend(t *testing.T) {
 	c := qt.New(t)
