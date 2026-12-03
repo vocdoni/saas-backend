@@ -380,7 +380,7 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 //	@Description	bound to the process; authorizes the member against the question's eligibility subset
 //	@Description	and consumes the per-election signing slot (a question cannot be signed twice).
 //	@Description	Body: authToken, electionId (the question's on-chain election id) and payload (the voter
-//	@Description	address). tokenR is unused.
+//	@Description	address). tokenR is unused. A weight the election cannot carry is refused with 422 (code 40804).
 //	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
 //	@Description	or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
@@ -393,6 +393,7 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 //	@Failure		400			{object}	errors.Error								"Invalid input data"
 //	@Failure		401			{object}	errors.Error{data=handlers.SignRefusalData}	"Unauthorized, unverified token, or ballot refused"
 //	@Failure		404			{object}	errors.Error{data=handlers.SignRefusalData}	"Process, census, or user not found"
+//	@Failure		422			{object}	errors.Error								"Voter weight cannot be signed for this election"
 //	@Failure		500			{object}	errors.Error								"Internal server error"
 //	@Router			/processes/{processId}/sign [post]
 func (c *CSPHandlers) ProcessSignHandler(w http.ResponseWriter, r *http.Request) {
@@ -655,7 +656,8 @@ type authorizedBallot struct {
 //	@Description	it; retry), auth_invalid (the token was invalidated mid-batch and every remaining
 //	@Description	entry is stamped with it; authenticate again), address_mismatch (that election was
 //	@Description	already signed for a different address; re-send with the address sign-info
-//	@Description	reports) or sign_failed (internal failure; retry). Retry ONLY the entries that
+//	@Description	reports), invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
+//	@Description	(internal failure; retry). Retry ONLY the entries that
 //	@Description	carry a retryable code: re-sending the whole batch re-signs the ballots that
 //	@Description	already succeeded, and every signature, re-signs included, counts toward the election's
 //	@Description	limit (MaxCSPSignaturesPerElection, 10 in total) — past it the election is permanently
@@ -1054,6 +1056,9 @@ const (
 	// signCodeBlindRequestMissing: no round-1 blind point was issued for this election (or it was
 	// already consumed); the client must call blind-point again before blind-sign.
 	signCodeBlindRequestMissing = "blind_request_missing"
+	// signCodeInvalidWeight: the voter's weight is zero or wider than 32 bytes, which a
+	// per-election signature cannot carry; retrying cannot succeed.
+	signCodeInvalidWeight = "invalid_weight"
 	// signCodeInvalidBlindedMessage: the blinded message was not a valid blind-signature input
 	// (~1/256 leading-zero case). The nonce is NOT consumed, so the client re-blinds against the
 	// same R (from blind-point, which is idempotent) and retries.
@@ -1076,6 +1081,8 @@ func signOutcome(err error) (code, message string) {
 			"this election was already signed for a different address; re-send using the address reported by sign-info"
 	case errors.Is(err, csp.ErrBlindRequestNotFound):
 		return signCodeBlindRequestMissing, "no blind point issued for this election; request one via blind-point first"
+	case errors.Is(err, csp.ErrInvalidWeight):
+		return signCodeInvalidWeight, "the voter's weight cannot be signed for this election"
 	case errors.Is(err, csp.ErrInvalidBlindedMessage):
 		return signCodeInvalidBlindedMessage, "the blinded message is invalid; re-blind against the same blind point and retry"
 	default:
@@ -1090,7 +1097,7 @@ func signOutcome(err error) (code, message string) {
 // member and process ids make a warn attributable during an incident.
 func logSignFailure(oid bson.ObjectID, memberID string, upstreamID internal.HexBytes, err error) {
 	if errors.Is(err, csp.ErrProcessAlreadyConsumed) || errors.Is(err, csp.ErrUserAlreadySigning) ||
-		errors.Is(err, csp.ErrAddressMismatch) {
+		errors.Is(err, csp.ErrAddressMismatch) || errors.Is(err, csp.ErrInvalidWeight) {
 		log.Debugw("skipped a batch ballot", "procId", oid.Hex(), "member", memberID,
 			"electionId", upstreamID, "reason", err)
 		return

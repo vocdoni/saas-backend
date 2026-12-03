@@ -79,7 +79,7 @@ func parseAddress(w http.ResponseWriter, payload string) (*internal.HexBytes, bo
 // signAndRespond signs the request and sends the response. A failure is mapped through
 // signOutcome so the public body carries the sanitized message, not the raw signer error
 // (csp.SignBallot joins internal detail into it), which stays in the log: authorization outcomes
-// are 401, internal failures 500.
+// are 401, an unsignable weight 422, internal failures 500.
 func (c *CSPHandlers) signAndRespond(w http.ResponseWriter, req *csp.BallotRequest) {
 	log.Debugw("new CSP sign request", "address", req.Address, "procId", req.Election.ID, "weight", req.Weight)
 
@@ -92,6 +92,10 @@ func (c *CSPHandlers) signAndRespond(w http.ResponseWriter, req *csp.BallotReque
 			return
 		}
 		log.Debugw("sign rejected", "procId", req.Election.ID, "reason", err)
+		if code == signCodeInvalidWeight {
+			errors.ErrCSPInvalidWeight.With(message).Write(w)
+			return
+		}
 		errors.ErrUnauthorized.With(message).Write(w)
 		return
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/vocdoni/saas-backend/csp"
 	"github.com/vocdoni/saas-backend/csp/notifications"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -38,6 +39,7 @@ func TestSignOutcome(t *testing.T) {
 		{csp.ErrInvalidAuthToken, signCodeAuthInvalid},
 		{csp.ErrAuthTokenNotVerified, signCodeAuthInvalid},
 		{csp.ErrAddressMismatch, signCodeAddressMismatch},
+		{stderrors.Join(csp.ErrInvalidWeight, fmt.Errorf("weight is zero, blip")), signCodeInvalidWeight},
 		{fmt.Errorf("wrapping: %w", csp.ErrProcessAlreadyConsumed), signCodeAlreadyConsumed},
 		{csp.ErrSign, signCodeFailed},
 		// the shape csp.Sign returns for a storage failure: joined, NOT an auth verdict, so a
@@ -51,6 +53,23 @@ func TestSignOutcome(t *testing.T) {
 		// the sanitized message must not echo the raw error text
 		c.Assert(message, qt.Not(qt.Contains), "blip")
 	}
+}
+
+func TestSignAndRespondInvalidWeight(t *testing.T) {
+	c := qt.New(t)
+	h := New(&csp.CSP{Storage: testDB}, testDB, nil)
+	w := httptest.NewRecorder()
+	// the weight is checked before the token or the key, so a bare CSP reaches the refusal
+	h.signAndRespond(w, &csp.BallotRequest{
+		Token: internal.RandomBytes(32), Address: make(internal.HexBytes, common.AddressLength), Weight: internal.HexBytes{0},
+		Election: csp.Election{
+			ID: internal.RandomBytes(32), QuestionID: bson.NewObjectID(), CensusOrigin: electionkey.OriginECDSAName,
+		},
+	})
+	c.Assert(w.Code, qt.Equals, http.StatusUnprocessableEntity)
+	var body errors.Error
+	c.Assert(json.Unmarshal(w.Body.Bytes(), &body), qt.IsNil)
+	c.Assert(body.Code, qt.Equals, errors.ErrCSPInvalidWeight.Code)
 }
 
 func TestValidateVoterAddress(t *testing.T) {
