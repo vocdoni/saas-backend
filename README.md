@@ -63,6 +63,8 @@ both follow the API, so when either disagrees with it, the API is right and they
 
 - [Docker](https://docs.docker.com/get-docker/) with [Compose V2](https://docs.docker.com/compose/)
 - Git
+- For the Go tests: read access to the private `vocdoni/vocdoni-sequencer`, which they build voconed
+  from (see [AGENTS.md](AGENTS.md#commands))
 
 ### Setup
 
@@ -217,7 +219,9 @@ docker compose down -v
 ### Testing against an unmerged vocdoni-node
 
 Comment on a pull request to run the test suite with `go.vocdoni.io/dvote` replaced by a
-vocdoni-node commit (a `go.mod` replace, so the in-process vocone runs that code too):
+vocdoni-node commit (a `go.mod` replace). It checks that saas-backend builds and passes its tests with
+that commit's client code; the chain is still the vocdoni-sequencer voconed, so chain changes are not
+tested:
 
 ```text
 /integration vocdoni-node=<ref>
@@ -233,6 +237,7 @@ this repo, before a dvote bump) is in [AGENTS.md](AGENTS.md#when-to-post-integra
 - Only users with write access count: comments from anyone else are ignored silently. A line that
   does not parse gets a "rejected" reply. A bare `/integration` runs the suite against the
   vocdoni-node version in `go.mod`.
+- A PR from a fork gets an error reply: its code would run with the vocdoni-sequencer deploy key.
 - The run tests the PR's merge commit, as the `pull_request` check does when the run starts. A push
   after that is not picked up by that run.
 - Each comment starts its own run; earlier ones are not cancelled. The result is posted back to the
