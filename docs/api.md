@@ -81,6 +81,7 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 40183 | 402 Payment Required | managed organization spend cap reached | `ErrManagedOrgSpendCapReached` |
 | 40184 | 402 Payment Required | top up the integrator wallet to create more managed organizations | `ErrManagedOrgTopUpRequired` |
 | 40185 | 404 Not Found | wallet movement not found or has no invoice | `ErrWalletInvoiceNotFound` |
+| 40186 | 422 Unprocessable Entity | process image could not be imported | `ErrMediaUnavailable` |
 | 40199 | 403 Forbidden | requests must go through the public endpoint | `ErrOriginNotAllowed` |
 | 40801 | 401 Unauthorized | voter weight cannot be zero | `ErrZeroWeightVoter` |
 | 40802 | 401 Unauthorized | invalid authentication data | `ErrCSPAuthFailed` |
