@@ -55,10 +55,9 @@ const (
 	maxCounter = 256
 )
 
-// The census origins of per-election CSP keys, as numbered by the CensusOrigin enum of
-// go.vocdoni.io/proto (vochain.proto, 1.20.0). This module pins an older proto release that
-// predates them, so they are declared here, together with their enum names, which is the form
-// stored on each published question (db.VotingProcessQuestion.CensusOrigin).
+// The per-election census origins, numbered as in go.vocdoni.io/proto 1.20.0, which this module
+// cannot import (it pins an older proto). Their enum names are the form stored on each published
+// question (db.VotingProcessQuestion.CensusOrigin).
 const (
 	// OriginECDSA is CensusOrigin OFF_CHAIN_CA_V3_ECDSA: proofs are ProofCA ECDSA, signed by dE.
 	OriginECDSA models.CensusOrigin = 5
@@ -247,10 +246,9 @@ func CompressedPubKey(key *ecdsa.PrivateKey) []byte {
 	return ethcrypto.CompressPubkey(&key.PublicKey)
 }
 
-// NormalizeWeight turns a CSP-authorized weight as carried in a CA bundle (minimal big-endian
-// bytes) into the integer the keys and certificates use. A nil weight is 1, the Vochain's default
-// when a bundle has no voteWeight; empty, zero and wider-than-32-byte weights are rejected, as the
-// sequencer's BundleWeight rejects them.
+// NormalizeWeight turns a CA bundle weight (big-endian bytes) into the integer keys and certificates
+// use. Nil is 1, the Vochain's default for a bundle without voteWeight; empty, zero and >32-byte
+// weights are rejected, as the sequencer's BundleWeight rejects them.
 func NormalizeWeight(weight []byte) (*big.Int, error) {
 	if weight == nil {
 		return big.NewInt(1), nil

@@ -209,10 +209,9 @@ func markLegacyPublished(c *qt.C, pid string, election internal.HexBytes) {
 	c.Assert(testDB.SetVotingProcessPublished(vp.ID, "", time.Now()), qt.IsNil)
 }
 
-// TestCSPLegacyQuestionsSign covers the questions published on a legacy CSP origin, stored with an
-// empty census origin: without declaring proofTypes, an ECDSA question signs with the OFF_CHAIN_CA
-// salted proof type and a blind one with the OFF_CHAIN_CA_V2 one. test/sequencer/legacycsp checks
-// that these signatures verify with the vocdoni-sequencer verifiers of those origins.
+// TestCSPLegacyQuestionsSign checks that legacy questions (empty census origin) sign without
+// proofTypes, with the OFF_CHAIN_CA and OFF_CHAIN_CA_V2 salted proof types; test/sequencer/legacycsp
+// verifies such signatures with the vocdoni-sequencer verifiers.
 func TestCSPLegacyQuestionsSign(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "adminpassword123")

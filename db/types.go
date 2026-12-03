@@ -1180,10 +1180,9 @@ type VotingProcessQuestion struct {
 	UpstreamID        internal.HexBytes `json:"upstreamId,omitempty" bson:"upstreamId,omitempty" swaggertype:"string" format:"hex" example:"deadbeef"`
 	MetadataURL       string            `json:"-" bson:"metadataURL,omitempty"`
 	Status            string            `json:"status,omitempty" bson:"status,omitempty"`
-	// CensusOrigin is the census origin name of this question's election when it uses a
-	// per-election CSP key (OFF_CHAIN_CA_V3_ECDSA or OFF_CHAIN_CA_V3_BLIND); the CSP picks the
-	// signing scheme from it. Empty for a question published on a legacy CSP origin, which is
-	// signed with the salted root key.
+	// CensusOrigin is the per-election census origin of this question's election (OFF_CHAIN_CA_V3_ECDSA
+	// or OFF_CHAIN_CA_V3_BLIND), from which the CSP picks the signing scheme. Empty for a question on a
+	// legacy CSP origin, signed with the salted root key.
 	CensusOrigin string `json:"-" bson:"censusOrigin,omitempty"`
 	// CensusRoot is the census root of this question's election when CensusOrigin is set: the
 	// compressed public key of its per-election CSP key. Empty for a legacy question, whose root

@@ -91,10 +91,9 @@ type NewProcessParams struct {
 	// against.
 	CensusRoot []byte
 	CensusURI  string // census endpoint (SaaS CSP base URL)
-	// CensusOrigin is the CSP census origin of the election: OFF_CHAIN_CA_V3_ECDSA or
-	// OFF_CHAIN_CA_V3_BLIND (electionkey.OriginECDSA, electionkey.OriginBlind) with a
-	// per-election key as CensusRoot, or one of the legacy OFF_CHAIN_CA and OFF_CHAIN_CA_V2.
-	// Zk-SNARK anonymous voting (EnvelopeType.Anonymous) is never used.
+	// CensusOrigin is the CSP census origin: V3_ECDSA or V3_BLIND (electionkey.OriginECDSA/OriginBlind)
+	// with a per-election key as CensusRoot, or legacy OFF_CHAIN_CA/OFF_CHAIN_CA_V2. Zk-SNARK
+	// anonymous voting (EnvelopeType.Anonymous) is never used.
 	CensusOrigin models.CensusOrigin
 	MetadataURL  string // public https URL of the stored ElectionMetadata JSON
 	// InitialStatus is the on-chain status the election is created with. Only READY (the

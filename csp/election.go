@@ -92,10 +92,9 @@ type BallotSignature struct {
 	WeightCertificate internal.HexBytes
 }
 
-// ElectionCensus returns the census origin and census root to publish the election of a question
-// with: OFF_CHAIN_CA_V3_BLIND and the public key of its election blind key for an anonymous census,
-// OFF_CHAIN_CA_V3_ECDSA and the public key of its election ECDSA key otherwise. Both depend only on
-// the root key and the question id, so a retried publish gets the same values.
+// ElectionCensus returns the census origin and root to publish a question's election with:
+// OFF_CHAIN_CA_V3_BLIND and dB's public key if anonymous, else OFF_CHAIN_CA_V3_ECDSA and dE's. Both
+// depend only on the root key and the question id, so a retried publish gets the same values.
 //
 //nolint:revive // flag-parameter: anonymous is the census's own mode, which picks the scheme
 func (c *CSP) ElectionCensus(questionID bson.ObjectID, anonymous bool) (models.CensusOrigin, internal.HexBytes, error) {
@@ -113,10 +112,9 @@ func (c *CSP) ElectionCensus(questionID bson.ObjectID, anonymous bool) (models.C
 	return electionkey.OriginECDSA, electionkey.CompressedPubKey(key), nil
 }
 
-// SignBallot signs the CA bundle {processId, address, voteWeight} of a ballot with the ECDSA scheme
-// of the election's census origin: the election ECDSA key on OFF_CHAIN_CA_V3_ECDSA, and the root
-// key salted with the election id on a legacy question. Like Sign, it consumes the election's
-// signing slot for the token's user.
+// SignBallot signs a ballot's CA bundle with the ECDSA scheme of the election's census origin: the
+// election ECDSA key on OFF_CHAIN_CA_V3_ECDSA, the root key salted with the election id on a legacy
+// question. Like Sign, it consumes the election's signing slot for the token's user.
 func (c *CSP) SignBallot(req *BallotRequest) (*BallotSignature, error) {
 	switch req.Election.CensusOrigin {
 	case "":
@@ -166,11 +164,9 @@ func (c *CSP) signElectionECDSA(req *BallotRequest) (internal.HexBytes, error) {
 	return signature, nil
 }
 
-// NewBlindBallotRequest performs round 1 of a blind signature with the scheme of the election's
-// census origin, returning the blind point R and the weight pinned with it. On OFF_CHAIN_CA_V3_BLIND
-// the weight must be one a weight credential can be issued for: round 2 derives the weight key from
-// the pinned weight after claiming the nonce, so a weight refused there would spend the nonce
-// without a signature. A legacy question arms the nonce as NewBlindRequest does.
+// NewBlindBallotRequest performs round 1 for the election's census origin, returning R and the pinned
+// weight. On OFF_CHAIN_CA_V3_BLIND it pins only a weight round 2 can issue a credential for, since
+// round 2 derives the weight key after claiming the nonce; legacy questions arm as NewBlindRequest.
 func (c *CSP) NewBlindBallotRequest(token internal.HexBytes, election Election, weight internal.HexBytes) (
 	r, pinnedWeight internal.HexBytes, err error,
 ) {
@@ -223,10 +219,9 @@ func (c *CSP) BlindSignBallot(token internal.HexBytes, election Election, blinde
 	}
 }
 
-// blindSignElection signs round 2 of an OFF_CHAIN_CA_V3_BLIND election. The election blind key is
-// derived before the nonce is claimed. The weight key depends on the weight pinned with the nonce,
-// so it is derived after the claim; NewBlindBallotRequest only pins a weight a credential can be
-// issued for, so that step does not fail in practice.
+// blindSignElection signs round 2 of an OFF_CHAIN_CA_V3_BLIND election. The election key is checked
+// before the nonce is claimed; the weight key needs the pinned weight, so it is derived after the
+// claim, which does not fail in practice: NewBlindBallotRequest pins only signable weights.
 func (c *CSP) blindSignElection(token internal.HexBytes, election Election, blindedMsg internal.HexBytes) (
 	*BallotSignature, error,
 ) {

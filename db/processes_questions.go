@@ -222,18 +222,16 @@ type QuestionPublishedParams struct {
 	UpstreamID  internal.HexBytes
 	MetadataURL string
 	Status      string
-	// CensusOrigin is the census origin name the election was created with when it uses a
-	// per-election CSP key (OFF_CHAIN_CA_V3_ECDSA or OFF_CHAIN_CA_V3_BLIND), and CensusRoot its
-	// census root. Both are empty for an election on a legacy CSP origin, and set together
-	// otherwise.
+	// CensusOrigin (OFF_CHAIN_CA_V3_ECDSA or OFF_CHAIN_CA_V3_BLIND) and CensusRoot are those the
+	// election was created with on a per-election CSP key. Both are empty on a legacy origin and
+	// set together otherwise.
 	CensusOrigin string
 	CensusRoot   internal.HexBytes
 }
 
-// SetQuestionPublished records the on-chain outcome of a single question in one targeted
-// update, leaving sibling questions untouched, and drops the question's PublishTxs. The census
-// origin and root are written only when set, so a legacy question keeps an empty origin and is
-// signed with the legacy scheme.
+// SetQuestionPublished records one question's on-chain outcome without touching its siblings and
+// drops its PublishTxs. The census origin and root are written only when set, so a legacy question
+// keeps an empty origin and the legacy signing scheme.
 func (ms *MongoStorage) SetQuestionPublished(p QuestionPublishedParams) error {
 	if p.ID == bson.NilObjectID || len(p.UpstreamID) == 0 {
 		return ErrInvalidData

@@ -103,10 +103,9 @@ func TestLegacyECDSASignatureVerifies(t *testing.T) {
 	c.Assert(err, qt.IsNotNil)
 }
 
-// TestLegacyBlindSignatureVerifies runs the two-round blind signature of a question published on
-// the legacy OFF_CHAIN_CA_V2 origin (empty census origin) with the saas-backend CSP, and checks
-// that the vocdoni-sequencer verifies the unblinded proof against the CSP blind public key, for the
-// weight the CSP pinned.
+// TestLegacyBlindSignatureVerifies blind-signs a legacy OFF_CHAIN_CA_V2 question (empty census
+// origin) with the saas-backend CSP and checks that vocdoni-sequencer verifies the unblinded proof
+// against the CSP blind public key, at the weight the CSP pinned.
 func TestLegacyBlindSignatureVerifies(t *testing.T) {
 	c := qt.New(t)
 	signer, token := newLegacyCSP(c)

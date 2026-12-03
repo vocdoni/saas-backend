@@ -54,13 +54,9 @@ func testBlindSignBallot(t *testing.T, pid string, tok, election, voterAddr inte
 	return testBlindSignProof(t, pid, tok, election, voterAddr, models.ProofCA_ECDSA_BLIND)
 }
 
-// testBlindSignProof drives the two-round blind CSP flow for one election, asserts the CSP names
-// wantType as the proof type (with a weight certificate exactly when it is ECDSA_BLIND), and returns
-// the on-chain proof the voter casts. It declares proofTypes only for ECDSA_BLIND, so a legacy flow
-// shows it needs no declaration. It retries the ~1/256 case where the client's blinded message is not a
-// valid blind-signature input (the CSP returns invalid_blinded_message without consuming the nonce,
-// and blind-point is idempotent, so the same R is reused). The voter blinds hash(CAbundle) exactly
-// as the Vochain verifier re-derives it (blind.Verify over HashRaw(marshal(bundle))).
+// testBlindSignProof runs both blind rounds for one election and returns the proof to cast, checking
+// the proof type is wantType (certificate only for ECDSA_BLIND, the only type that declares
+// proofTypes). It retries invalid_blinded_message (~1/256), which leaves the nonce and R reusable.
 func testBlindSignProof(t *testing.T, pid string, tok, election, voterAddr internal.HexBytes, wantType models.ProofCA_Type,
 ) *models.Proof {
 	t.Helper()
@@ -119,11 +115,9 @@ func testBlindSignProof(t *testing.T, pid string, tok, election, voterAddr inter
 	return nil
 }
 
-// TestProcessBlindCSP exercises the blind (anonymous, OFF_CHAIN_CA_V3_BLIND) CSP flow end to end:
-// an anonymous process publishes with the per-election blind origin, the plain ECDSA sign
-// endpoints are rejected, a voter completes the two-round blind protocol and casts an unlinkable
-// vote on chain, the election is single-use, sign-info omits the address/nullifier the CSP never
-// learns, and a blind vote with its weight certificate relayed through POST /vote is counted.
+// TestProcessBlindCSP runs the OFF_CHAIN_CA_V3_BLIND flow end to end: V3_BLIND publish, ECDSA sign
+// refused, two-round blind vote cast on chain once, sign-info without the address/nullifier the CSP
+// never learns, and a blind vote with its weight certificate relayed through POST /vote counted.
 func TestProcessBlindCSP(t *testing.T) {
 	c := qt.New(t)
 	token := testCreateUser(t, "adminpassword123")

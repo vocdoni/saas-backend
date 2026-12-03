@@ -18,10 +18,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// updateVectors regenerates testdata/csp-v3-vectors.json. The file is the shared reference for
-// every implementation of the derivation and of V3 proofs (vocdoni-sequencer and the
-// integrator SDK testkit keep byte-identical copies), so regenerate it only when the scheme
-// changes, and copy it to them in the same change.
+// updateVectors regenerates testdata/csp-v3-vectors.json, of which vocdoni-sequencer and the
+// integrator SDK testkit keep byte-identical copies: regenerate it only when the scheme changes,
+// and copy it to them in the same change.
 var updateVectors = flag.Bool("update", false, "regenerate testdata/csp-v3-vectors.json")
 
 const vectorsFile = "testdata/csp-v3-vectors.json"

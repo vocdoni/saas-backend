@@ -17,10 +17,9 @@ func requiredProofType(election csp.Election) string {
 	return ""
 }
 
-// unsupportedProofType returns the proof type election needs when proofTypes does not list it, or
-// "". A client that predates the per-election origins builds a legacy proof from the signature,
-// which the chain rejects after the blind nonce is claimed or the address is pinned, so the request
-// is refused before signing.
+// unsupportedProofType returns the proof type election needs when proofTypes lacks it, or "". An
+// older client would build a legacy proof the chain rejects after the nonce is claimed or the
+// address pinned, so the request is refused before signing.
 func unsupportedProofType(proofTypes []string, election csp.Election) string {
 	required := requiredProofType(election)
 	if required == "" || slices.Contains(proofTypes, required) {

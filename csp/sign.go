@@ -131,11 +131,9 @@ func (c *CSP) BlindSign(token, processID, blindedMsg internal.HexBytes) (signatu
 	return sig, claimed.BlindWeight, nil
 }
 
-// claimBlindNonce runs the part of round 2 shared by every blind scheme. It checks the auth token,
-// validates the blinded message against BlindSign's preconditions — 0 < m' < N and exactly 32
-// bytes — before touching any state, so a malformed message never consumes the one-time nonce,
-// and then atomically claims the nonce armed in round 1. The returned document carries the nonce
-// k and the pinned weight to sign with.
+// claimBlindNonce runs the round-2 part shared by every blind scheme: it checks the token and the
+// blinded message (0 < m' < N, exactly 32 bytes) before touching any state, so a malformed message
+// keeps the nonce, then atomically claims the round-1 nonce, returned with k and the pinned weight.
 func (c *CSP) claimBlindNonce(token, processID, blindedMsg internal.HexBytes) (*db.CSPProcess, error) {
 	authTokenData, err := c.Storage.CSPAuth(token)
 	if err != nil {
