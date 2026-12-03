@@ -3108,6 +3108,7 @@ info:
     | 50006 | 500 Internal Server Error | server error: storage operation failed | `ErrInternalStorageError` |
     | 50007 | 500 Internal Server Error | server error: OAuth server connection failed | `ErrOAuthServerConnectionFailed` |
     | 50008 | 500 Internal Server Error | server error: stripe webhook failed | `ErrStripeWebhookError` |
+    | 50009 | 500 Internal Server Error | server error: this election cannot be signed; do not retry, contact the organizer | `ErrCSPElectionMisconfigured` |
     | 50301 | 503 Service Unavailable | transaction queue is full, retry later | `ErrTxQueueFull` |
     | 50302 | 503 Service Unavailable | server is busy, retry later | `ErrServerBusy` |
     | 50303 | 503 Service Unavailable | another transaction for this organization is in progress, retry later | `ErrOrgTxBusy` |
@@ -6093,7 +6094,8 @@ paths:
         belong to the process and the member be eligible, else 401); per-election issuance
         failures are reported inline with a code. An OFF_CHAIN_CA_V3_BLIND election gets a point
         only when proofTypes lists ECDSA_BLIND; otherwise its entry carries proof_type_unsupported
-        and no nonce is armed. Legacy (OFF_CHAIN_CA_V2) questions need no proofTypes.
+        and no nonce is armed. Legacy (OFF_CHAIN_CA_V2) questions need no proofTypes. An election
+        the server cannot sign carries election_misconfigured (not retryable), with no nonce armed.
         Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
         non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
         temporarily unavailable") while the service has anonymous voting off.
@@ -6170,8 +6172,9 @@ paths:
         consuming that election's slot; the response is always 200 with one entry per item, in
         order, carrying the raw blind-signature scalar or a stable code (blind_request_missing if
         no round-1 point was issued; proof_type_unsupported, without consuming anything, for an
-        OFF_CHAIN_CA_V3_BLIND election when proofTypes does not list ECDSA_BLIND; the other
-        signing codes as usual). Public endpoint. Rejected
+        OFF_CHAIN_CA_V3_BLIND election when proofTypes does not list ECDSA_BLIND;
+        election_misconfigured, without consuming anything and not retryable, when the server
+        cannot sign the election; the other signing codes as usual). Public endpoint. Rejected
         (400) for a non-anonymous process — use the sign endpoints there. Refused (400, "anonymous
         voting is temporarily unavailable") while the service has anonymous voting off.
         The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
@@ -7336,6 +7339,8 @@ paths:
         A question on OFF_CHAIN_CA_V3_ECDSA is signed only when proofTypes lists ECDSA; otherwise
         the request is refused (400, code 40803) before anything is consumed. Legacy questions
         need no proofTypes. A weight the election cannot carry is refused with 422 (code 40804).
+        An election the server cannot sign (misconfigured census) is refused with 500 (code 50009)
+        before anything is consumed; do not retry.
         The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
         data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
         or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
@@ -7417,7 +7422,8 @@ paths:
         already signed for a different address; re-send with the address sign-info
         reports), proof_type_unsupported (the election needs a proof type proofTypes does not
         list, ECDSA on OFF_CHAIN_CA_V3_ECDSA; nothing was consumed; upgrade the client),
-        invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
+        invalid_weight (the voter's weight cannot be signed; not retryable), election_misconfigured
+        (the server cannot sign this election; nothing was consumed; not retryable) or sign_failed
         (internal failure; retry). Retry ONLY the entries that
         carry a retryable code: re-sending the whole batch re-signs the ballots that
         already succeeded, and every signature, re-signs included, counts toward the election's

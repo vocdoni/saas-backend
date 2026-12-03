@@ -75,4 +75,7 @@ var (
 	// (zero, or wider than 32 bytes). It is checked before any nonce is armed or signing slot is
 	// consumed, so the voter keeps their signature.
 	ErrInvalidWeight = fmt.Errorf("invalid weight for a per-election signature")
+	// ErrElectionMisconfigured is returned when a question's stored census origin, question id or
+	// census root cannot be signed for. It is checked before any state change and no retry fixes it.
+	ErrElectionMisconfigured = fmt.Errorf("the election cannot be signed with its stored census configuration")
 )

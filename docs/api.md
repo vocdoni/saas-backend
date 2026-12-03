@@ -99,6 +99,7 @@ Codes 4xxxx are client errors (HTTP 4xx); codes 5xxxx are server errors (HTTP 5x
 | 50006 | 500 Internal Server Error | server error: storage operation failed | `ErrInternalStorageError` |
 | 50007 | 500 Internal Server Error | server error: OAuth server connection failed | `ErrOAuthServerConnectionFailed` |
 | 50008 | 500 Internal Server Error | server error: stripe webhook failed | `ErrStripeWebhookError` |
+| 50009 | 500 Internal Server Error | server error: this election cannot be signed; do not retry, contact the organizer | `ErrCSPElectionMisconfigured` |
 | 50301 | 503 Service Unavailable | transaction queue is full, retry later | `ErrTxQueueFull` |
 | 50302 | 503 Service Unavailable | server is busy, retry later | `ErrServerBusy` |
 | 50303 | 503 Service Unavailable | another transaction for this organization is in progress, retry later | `ErrOrgTxBusy` |

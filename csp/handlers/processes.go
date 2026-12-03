@@ -384,6 +384,8 @@ func (c *CSPHandlers) ProcessAuthResendHandler(w http.ResponseWriter, r *http.Re
 //	@Description	A question on OFF_CHAIN_CA_V3_ECDSA is signed only when proofTypes lists ECDSA; otherwise
 //	@Description	the request is refused (400, code 40803) before anything is consumed. Legacy questions
 //	@Description	need no proofTypes. A weight the election cannot carry is refused with 422 (code 40804).
+//	@Description	An election the server cannot sign (misconfigured census) is refused with 500 (code 50009)
+//	@Description	before anything is consumed; do not retry.
 //	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
 //	@Description	data (handlers.SignRefusalData) is present only when the ballot is refused (401, data.ballots)
 //	@Description	or the voter is (401/404 not_in_census, 401 zero_weight, data.reason).
@@ -665,7 +667,8 @@ type authorizedBallot struct {
 //	@Description	already signed for a different address; re-send with the address sign-info
 //	@Description	reports), proof_type_unsupported (the election needs a proof type proofTypes does not
 //	@Description	list, ECDSA on OFF_CHAIN_CA_V3_ECDSA; nothing was consumed; upgrade the client),
-//	@Description	invalid_weight (the voter's weight cannot be signed; not retryable) or sign_failed
+//	@Description	invalid_weight (the voter's weight cannot be signed; not retryable), election_misconfigured
+//	@Description	(the server cannot sign this election; nothing was consumed; not retryable) or sign_failed
 //	@Description	(internal failure; retry). Retry ONLY the entries that
 //	@Description	carry a retryable code: re-sending the whole batch re-signs the ballots that
 //	@Description	already succeeded, and every signature, re-signs included, counts toward the election's
@@ -806,7 +809,8 @@ type blindBallotAuth struct {
 //	@Description	belong to the process and the member be eligible, else 401); per-election issuance
 //	@Description	failures are reported inline with a code. An OFF_CHAIN_CA_V3_BLIND election gets a point
 //	@Description	only when proofTypes lists ECDSA_BLIND; otherwise its entry carries proof_type_unsupported
-//	@Description	and no nonce is armed. Legacy (OFF_CHAIN_CA_V2) questions need no proofTypes.
+//	@Description	and no nonce is armed. Legacy (OFF_CHAIN_CA_V2) questions need no proofTypes. An election
+//	@Description	the server cannot sign carries election_misconfigured (not retryable), with no nonce armed.
 //	@Description	Public endpoint: the verified auth token authenticates the voter. Rejected (400) for a
 //	@Description	non-anonymous process — use the sign endpoints there. Refused (400, "anonymous voting is
 //	@Description	temporarily unavailable") while the service has anonymous voting off.
@@ -913,8 +917,9 @@ func (c *CSPHandlers) ProcessBlindPointHandler(w http.ResponseWriter, r *http.Re
 //	@Description	consuming that election's slot; the response is always 200 with one entry per item, in
 //	@Description	order, carrying the raw blind-signature scalar or a stable code (blind_request_missing if
 //	@Description	no round-1 point was issued; proof_type_unsupported, without consuming anything, for an
-//	@Description	OFF_CHAIN_CA_V3_BLIND election when proofTypes does not list ECDSA_BLIND; the other
-//	@Description	signing codes as usual). Public endpoint. Rejected
+//	@Description	OFF_CHAIN_CA_V3_BLIND election when proofTypes does not list ECDSA_BLIND;
+//	@Description	election_misconfigured, without consuming anything and not retryable, when the server
+//	@Description	cannot sign the election; the other signing codes as usual). Public endpoint. Rejected
 //	@Description	(400) for a non-anonymous process — use the sign endpoints there. Refused (400, "anonymous
 //	@Description	voting is temporarily unavailable") while the service has anonymous voting off.
 //	@Description	The machine-readable cause is the reason (data.reason, data.ballots[].reason); the error message is for humans.
@@ -1091,6 +1096,9 @@ const (
 	// (~1/256 leading-zero case). The nonce is NOT consumed, so the client re-blinds against the
 	// same R (from blind-point, which is idempotent) and retries.
 	signCodeInvalidBlindedMessage = "invalid_blinded_message"
+	// signCodeElectionMisconfigured: the election's stored census configuration cannot be signed
+	// for; nothing was consumed, but retrying cannot succeed until the server is fixed.
+	signCodeElectionMisconfigured = "election_misconfigured"
 )
 
 // signOutcome maps a signing error to a stable, machine-readable code and a message safe for
@@ -1111,6 +1119,8 @@ func signOutcome(err error) (code, message string) {
 		return signCodeBlindRequestMissing, "no blind point issued for this election; request one via blind-point first"
 	case errors.Is(err, csp.ErrInvalidWeight):
 		return signCodeInvalidWeight, "the voter's weight cannot be signed for this election"
+	case errors.Is(err, csp.ErrElectionMisconfigured):
+		return signCodeElectionMisconfigured, "this election cannot be signed; do not retry, contact the organizer"
 	case errors.Is(err, csp.ErrInvalidBlindedMessage):
 		return signCodeInvalidBlindedMessage, "the blinded message is invalid; re-blind against the same blind point and retry"
 	default:

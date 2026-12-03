@@ -13,6 +13,7 @@ import (
 	"github.com/vocdoni/saas-backend/csp/handlers"
 	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
+	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.vocdoni.io/dvote/apiclient"
@@ -245,4 +246,53 @@ func TestCSPLegacyQuestionsSign(t *testing.T) {
 	// testBlindSignProof also checks that the response carries no weight certificate
 	blindProof := testBlindSignProof(t, blindPid, blindTok, blindElection, address, models.ProofCA_ECDSA_BLIND_PIDSALTED)
 	c.Assert(blindProof.GetCa().GetSignature(), qt.Not(qt.HasLen), 0)
+}
+
+// TestCSPMisconfiguredElectionRefused records a V3 question whose census root is not its election
+// key's: sign and sign-batch refuse it as election_misconfigured without spending the slot, so the
+// voter signs once the root is corrected.
+func TestCSPMisconfiguredElectionRefused(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "adminpassword123")
+	orgAddress := testCreateProvisionedOrganization(t, token)
+	members := postOrgMembers(t, token, orgAddress, newOrgMembers(1)...)
+	req := twoQuestionCSPRequest(orgAddress, members)
+	req.Questions = req.Questions[:1]
+	pid := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, token, req, processesCreateEndpoint).ProcessID
+	vp, questions, _ := loadProcess(c, pid)
+	c.Assert(questions, qt.HasLen, 1)
+	election := internal.HexBytes(util.RandomBytes(types.ProcessIDsize))
+	_, wrongRoot, err := testCSP.ElectionCensus(bson.NewObjectID(), false)
+	c.Assert(err, qt.IsNil)
+	setRoot := func(root internal.HexBytes) {
+		c.Assert(testDB.SetQuestionPublished(db.QuestionPublishedParams{
+			ID: questions[0].ID, UpstreamID: election, Status: db.QuestionStatusReady,
+			CensusOrigin: electionkey.OriginECDSAName, CensusRoot: root,
+		}), qt.IsNil)
+	}
+	c.Assert(testDB.MarkVotingProcessMined(vp.ID), qt.IsNil)
+	setRoot(wrongRoot)
+	c.Assert(testDB.SetVotingProcessPublished(vp.ID, "", time.Now()), qt.IsNil)
+
+	tok := authProcessCSP(t, pid, &handlers.AuthRequest{
+		Name: members[0].Name, Surname: members[0].Surname, Email: members[0].Email,
+	})
+	address := internal.HexBytes(util.RandomBytes(common.AddressLength))
+	signReq := &handlers.SignRequest{
+		ProofTypes: testProofTypes, AuthToken: tok, ProcessID: election, Payload: hex.EncodeToString(address),
+	}
+	requestAndAssertError(errors.ErrCSPElectionMisconfigured, t, http.MethodPost, "", signReq, "processes", pid, "sign")
+	batch := requestAndParse[handlers.SignBatchResponse](t, http.MethodPost, "", &handlers.SignBatchRequest{
+		ProofTypes: testProofTypes, AuthToken: tok,
+		Ballots: []handlers.SignBatchBallot{{UpstreamID: election, Address: address}},
+	}, "processes", pid, "sign-batch")
+	c.Assert(batch.Signatures, qt.HasLen, 1)
+	c.Assert(batch.Signatures[0].Code, qt.Equals, "election_misconfigured")
+
+	_, root, err := testCSP.ElectionCensus(questions[0].ID, false)
+	c.Assert(err, qt.IsNil)
+	setRoot(root)
+	signature := testCSPSignProof(t, pid, signReq, models.ProofCA_ECDSA)
+	c.Assert(signature, qt.HasLen, 65)
 }

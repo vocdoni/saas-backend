@@ -40,6 +40,7 @@ func TestSignOutcome(t *testing.T) {
 		{csp.ErrAuthTokenNotVerified, signCodeAuthInvalid},
 		{csp.ErrAddressMismatch, signCodeAddressMismatch},
 		{stderrors.Join(csp.ErrInvalidWeight, fmt.Errorf("weight is zero, blip")), signCodeInvalidWeight},
+		{fmt.Errorf("%w: origin blip", csp.ErrElectionMisconfigured), signCodeElectionMisconfigured},
 		{fmt.Errorf("wrapping: %w", csp.ErrProcessAlreadyConsumed), signCodeAlreadyConsumed},
 		{csp.ErrSign, signCodeFailed},
 		// the shape csp.Sign returns for a storage failure: joined, NOT an auth verdict, so a
@@ -70,6 +71,25 @@ func TestSignAndRespondInvalidWeight(t *testing.T) {
 	var body errors.Error
 	c.Assert(json.Unmarshal(w.Body.Bytes(), &body), qt.IsNil)
 	c.Assert(body.Code, qt.Equals, errors.ErrCSPInvalidWeight.Code)
+}
+
+func TestSignAndRespondElectionMisconfigured(t *testing.T) {
+	c := qt.New(t)
+	h := New(&csp.CSP{Storage: testDB}, testDB, nil)
+	for _, election := range []csp.Election{
+		{ID: internal.RandomBytes(32), CensusOrigin: electionkey.OriginECDSAName},
+		{ID: internal.RandomBytes(32), QuestionID: bson.NewObjectID(), CensusOrigin: "OFF_CHAIN_CA_V9"},
+	} {
+		w := httptest.NewRecorder()
+		h.signAndRespond(w, &csp.BallotRequest{
+			Token: internal.RandomBytes(32), Address: make(internal.HexBytes, common.AddressLength),
+			Weight: internal.HexBytes{1}, Election: election,
+		})
+		c.Assert(w.Code, qt.Equals, http.StatusInternalServerError)
+		var body errors.Error
+		c.Assert(json.Unmarshal(w.Body.Bytes(), &body), qt.IsNil)
+		c.Assert(body.Code, qt.Equals, errors.ErrCSPElectionMisconfigured.Code)
+	}
 }
 
 func TestUnsupportedProofType(t *testing.T) {

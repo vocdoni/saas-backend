@@ -1,6 +1,7 @@
 package csp
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
@@ -27,11 +28,45 @@ type Election struct {
 	// CensusOrigin is the census origin name stored on the question: OFF_CHAIN_CA_V3_ECDSA or
 	// OFF_CHAIN_CA_V3_BLIND, or empty for a question published on a legacy CSP origin.
 	CensusOrigin string
+	// CensusRoot is the census root stored on the question: on a V3 origin, the compressed public
+	// key its election key must derive to before anything is signed.
+	CensusRoot internal.HexBytes
 }
 
 // ElectionOf returns the Election of a published question.
 func ElectionOf(q *db.VotingProcessQuestion) Election {
-	return Election{ID: q.UpstreamID, QuestionID: q.ID, CensusOrigin: q.CensusOrigin}
+	return Election{ID: q.UpstreamID, QuestionID: q.ID, CensusOrigin: q.CensusOrigin, CensusRoot: q.CensusRoot}
+}
+
+// electionKey derives the per-election key of a V3 election with derive and checks it against the
+// stored census root. It runs before any state change: a key no census root matches would spend
+// the voter's slot on a signature the chain rejects.
+func electionKey(election Election, derive func([electionkey.SeedSize]byte) (*ecdsa.PrivateKey, error)) (
+	*ecdsa.PrivateKey, error,
+) {
+	if election.QuestionID.IsZero() {
+		err := fmt.Errorf("%w: election %s (origin %s) has no question id",
+			ErrElectionMisconfigured, election.ID, election.CensusOrigin)
+		log.Errorw(err, "refused to sign a per-election ballot")
+		return nil, err
+	}
+	key, err := derive(election.QuestionID)
+	if err != nil {
+		return nil, errors.Join(ErrSign, err)
+	}
+	if !bytes.Equal(electionkey.CompressedPubKey(key), election.CensusRoot) {
+		err := fmt.Errorf("%w: election key of question %s (election %s, origin %s) does not match its census root %s",
+			ErrElectionMisconfigured, election.QuestionID.Hex(), election.ID, election.CensusOrigin, election.CensusRoot)
+		log.Errorw(err, "refused to sign a per-election ballot; check the CSP root key")
+		return nil, err
+	}
+	return key, nil
+}
+
+// unsupportedOrigin is the refusal of a census origin the signing path cannot serve: no request
+// can fix it, so it is not retryable.
+func unsupportedOrigin(origin, scheme string) error {
+	return fmt.Errorf("%w: census origin %q is not signed with %s", ErrElectionMisconfigured, origin, scheme)
 }
 
 // BallotRequest is a request to sign the CA bundle of one ballot.
@@ -101,22 +136,20 @@ func (c *CSP) SignBallot(req *BallotRequest) (*BallotSignature, error) {
 		}
 		return &BallotSignature{Signature: signature, ProofType: models.ProofCA_ECDSA.String(), Weight: req.Weight}, nil
 	default:
-		return nil, errors.Join(ErrInvalidSignerType,
-			fmt.Errorf("census origin %q is not signed with ECDSA", req.Election.CensusOrigin))
+		return nil, unsupportedOrigin(req.Election.CensusOrigin, "ECDSA")
 	}
 }
 
-// signElectionECDSA signs a ballot of an OFF_CHAIN_CA_V3_ECDSA election with its election key. It
-// runs the same token, lock and consumption checks as the legacy ECDSA signer; only the key differs.
-// The weight is checked first: the chain rejects a bundle weight it cannot read, which would waste
-// the voter's only signature.
+// signElectionECDSA signs a ballot of an OFF_CHAIN_CA_V3_ECDSA election with its election key, with
+// the legacy signer's token, lock and consumption checks. The weight and the key are checked first:
+// the chain rejects a bundle it cannot verify or read, which would waste the voter's only signature.
 func (c *CSP) signElectionECDSA(req *BallotRequest) (internal.HexBytes, error) {
 	if _, err := electionkey.NormalizeWeight(req.Weight); err != nil {
 		return nil, errors.Join(ErrInvalidWeight, err)
 	}
-	key, err := c.electionKeys.ElectionECDSAKey(req.Election.QuestionID)
+	key, err := electionKey(req.Election, c.electionKeys.ElectionECDSAKey)
 	if err != nil {
-		return nil, errors.Join(ErrSign, err)
+		return nil, err
 	}
 	userID, _, message, err := c.prepareSaltedKeySigner(req.Token, req.Address, req.Election.ID, req.Weight)
 	defer c.unlock(userID, req.Election.ID)
@@ -148,6 +181,9 @@ func (c *CSP) NewBlindBallotRequest(token internal.HexBytes, election Election, 
 		if _, err := electionkey.NormalizeWeight(weight); err != nil {
 			return nil, nil, errors.Join(ErrInvalidWeight, err)
 		}
+		if _, err := electionKey(election, c.electionKeys.ElectionBlindKey); err != nil {
+			return nil, nil, err
+		}
 		r, pinnedWeight, err = c.NewBlindRequest(token, election.ID, weight)
 		if err != nil {
 			return nil, nil, err
@@ -159,8 +195,7 @@ func (c *CSP) NewBlindBallotRequest(token internal.HexBytes, election Election, 
 		}
 		return r, pinnedWeight, nil
 	default:
-		return nil, nil, errors.Join(ErrInvalidSignerType,
-			fmt.Errorf("census origin %q is not signed with blind signatures", election.CensusOrigin))
+		return nil, nil, unsupportedOrigin(election.CensusOrigin, "blind signatures")
 	}
 }
 
@@ -184,8 +219,7 @@ func (c *CSP) BlindSignBallot(token internal.HexBytes, election Election, blinde
 	case electionkey.OriginBlindName:
 		return c.blindSignElection(token, election, blindedMsg)
 	default:
-		return nil, errors.Join(ErrInvalidSignerType,
-			fmt.Errorf("census origin %q is not signed with blind signatures", election.CensusOrigin))
+		return nil, unsupportedOrigin(election.CensusOrigin, "blind signatures")
 	}
 }
 
@@ -196,9 +230,9 @@ func (c *CSP) BlindSignBallot(token internal.HexBytes, election Election, blinde
 func (c *CSP) blindSignElection(token internal.HexBytes, election Election, blindedMsg internal.HexBytes) (
 	*BallotSignature, error,
 ) {
-	electionBlindKey, err := c.electionKeys.ElectionBlindKey(election.QuestionID)
+	electionBlindKey, err := electionKey(election, c.electionKeys.ElectionBlindKey)
 	if err != nil {
-		return nil, errors.Join(ErrSign, err)
+		return nil, err
 	}
 	claimed, err := c.claimBlindNonce(token, election.ID, blindedMsg)
 	if err != nil {
