@@ -261,7 +261,7 @@ func TestSubmitVoteInCacheIsAccepted(t *testing.T) {
 // AC3c: a 503 has already been retried by dvote's client (apiclient.DefaultRetries sends, one
 // block apart); the outer loop does not add more, but waits for mining (the tx may be stored on
 // voconed as 5040), and the failure falls through to the nullifier lookup.
-func TestSubmitVoteServiceUnavailableNotRetried(t *testing.T) {
+func TestSubmitVoteServiceUnavailableNotResent(t *testing.T) {
 	c := qt.New(t)
 	node := &fakeVoteNode{sends: []sendAnswer{answerStatus(503, "mempool is full")}}
 	a := newFakeVoteNode(c, node)

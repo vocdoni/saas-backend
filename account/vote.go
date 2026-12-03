@@ -57,7 +57,7 @@ func sendTxStatus(err error) int {
 }
 
 // transientSendErr reports whether a SendTx error may be gone on a resend: a transport error,
-// a 429 throttle reply, or a 502/504 from a proxy. A 503 is definitive here: dvote has already
+// a 429 throttle reply, or a 502/504 from a proxy. A 503 is not resent: dvote has already
 // retried it, waiting a block each time.
 func transientSendErr(err error) bool {
 	if strings.Contains(err.Error(), mempoolFullMsg) {
@@ -91,10 +91,10 @@ func sendNeverLeft(err error) bool {
 }
 
 // SubmitVote relays a signed vote tx and confirms it is on chain, returning its vote id (the vote
-// nullifier as assigned on chain). Unlike an organization tx, it resends the tx on a transient transport
-// error until voteRetryBudget runs out, and treats the node's "already in cache" answer as an
-// accepted send. Resending is safe: the bytes are identical, so the chain sees the same ballot under
-// the same nullifier.
+// nullifier as assigned on chain). Unlike an organization tx, it resends the tx on a transient error
+// (see transientSendErr) until voteRetryBudget runs out, and treats the node's "already in cache"
+// answer as an accepted send. Resending is safe: the bytes are identical, so the chain sees the same
+// ballot under the same nullifier.
 //
 // The vote is cast when this tx (its locally computed hash) is mined, whoever sent it. When it is
 // not seen mined, the chain is asked for the vote under the nullifier, and only this same tx counts:
