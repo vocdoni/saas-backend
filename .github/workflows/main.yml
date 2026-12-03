@@ -2,9 +2,18 @@ name: Main
 
 on:
   push:
+    # hotfix/* builds images for hotfixes.
     branches:
       - main
+      - 'hotfix/**'
   pull_request:
+  # Builds the image of any commit, such as the one a deploy branch runs before it switches to images.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character commit to build, or only retag if its image exists
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -13,6 +22,7 @@ permissions:
 jobs:
   lint:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -29,6 +39,7 @@ jobs:
 
   test:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -62,12 +73,26 @@ jobs:
   docker-release:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
     needs: [test, lint]
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stage' || startsWith(github.ref, 'refs/heads/release')
+    # A dispatch skips lint and test, which would check the branch head rather than inputs.sha.
+    if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
+    # Runs for the same commit queue, so the second one finds the image and retags it.
+    concurrency:
+      group: docker-release-${{ inputs.sha || github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
+    env:
+      IMAGE: ghcr.io/vocdoni/${{ github.event.repository.name }}
+      SHA: ${{ inputs.sha || github.sha }}
     steps:
+      - name: Dispatched sha is a full commit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit"; exit 1; }
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
       - uses: docker/setup-buildx-action@v4
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
@@ -75,13 +100,33 @@ jobs:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Get short commit sha and branch name
+      # :<sha> pins a commit for the release manifests. Branch tags and :latest (main) only on pushes:
+      # a dispatched commit need not be its branch's head.
+      - name: Image tags
         id: vars
         run: |
-          echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-          echo "branch_name=$(echo ${GITHUB_REF#refs/heads/} | tr '/' '-' )" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          {
+            echo "tags<<EOF"
+            echo "$IMAGE:$SHA"
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              echo "$IMAGE:$(echo "${GITHUB_REF#refs/heads/}" | tr '/' '-')"
+              if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
+            fi
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+      # An already-built commit keeps its first build, so :<sha> never changes digest.
+      - name: Existing image of this commit
+        id: existing
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$SHA" >/dev/null 2>&1; then
+            echo found=true >>"$GITHUB_OUTPUT"
+          else
+            echo found=false >>"$GITHUB_OUTPUT"
+          fi
       - name: Get Go version from go.mod
         id: goversion
+        if: steps.existing.outputs.found != 'true'
         run: |
           set -euo pipefail
           version=$(awk '/^go [0-9]/ { print $2; exit }' go.mod)
@@ -91,6 +136,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Push to ghcr.io
+        if: steps.existing.outputs.found != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -99,10 +145,20 @@ jobs:
             GOLANG_VERSION=${{ steps.goversion.outputs.version }}
           platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/vocdoni/${{ github.event.repository.name }}:latest, ghcr.io/vocdoni/${{ github.event.repository.name }}:${{ steps.vars.outputs.branch_name }}
+          tags: ${{ steps.vars.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.SHA }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Tag the existing image
+        if: steps.existing.outputs.found == 'true'
+        env:
+          TAGS: ${{ steps.vars.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r t; do [ -n "$t" ] && args+=(--tag "$t"); done <<<"$TAGS"
+          docker buildx imagetools create "${args[@]}" "$IMAGE:$SHA"
 
   coverage:
     name: Coverage report
