@@ -8216,7 +8216,10 @@ paths:
         passed in the path. Public endpoint: no authentication is required. The request is
         checked synchronously — the body must decode to a Vote envelope (else 400) for a
         process the backend knows (else 404) — then enqueued for submission on a background
-        worker; the call returns 202 with a job id. The chain's acceptance or rejection of
+        worker; the call returns 202 with a job id. A vote for an election on a per-election CSP
+        census origin whose proof is not the ProofCA type that origin requires (ECDSA for
+        OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for OFF_CHAIN_CA_V3_BLIND) is refused with a 400
+        (code 40803), as the chain would reject it. The chain's acceptance or rejection of
         the vote (proof, nullifier, election state) is decided when the worker submits it and
         reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
       parameters:
@@ -8268,7 +8271,8 @@ paths:
         endpoint closes that window. Public endpoint: no authentication is required.
         The whole batch is checked synchronously and is accepted or rejected as a unit —
         every payload must decode to a Vote envelope (else 400) for a process the backend
-        knows (else 404), all of them must belong to the same organization (else 400), and
+        knows (else 404) with the proof type its census origin requires (else 400, code 40803,
+        as for POST /vote), all of them must belong to the same organization (else 400), and
         the queue must have room for all of them (else 503). A rejected batch enqueues
         nothing. At most 100 votes per call.
         The call returns 202 with a single job id covering the batch. Poll

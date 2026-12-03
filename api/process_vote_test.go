@@ -10,6 +10,7 @@ import (
 	qt "github.com/frankban/quicktest"
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/csp/handlers"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -379,6 +380,45 @@ func TestRelayVotesRejectsBatch(t *testing.T) {
 				&apicommon.RelayVotesRequest{Votes: tc.votes}, "votes")
 		})
 	}
+}
+
+// TestRelayVoteRefusesProofType relays votes with a legacy proof type for per-election ECDSA
+// questions: both relay endpoints refuse them with 40803 before creating any job, and the same
+// vote with an ECDSA proof is relayed as before.
+func TestRelayVoteRefusesProofType(t *testing.T) {
+	c := qt.New(t)
+	f := setupRelayVoting(t, 2)
+	for _, pid := range f.processIDs {
+		question, err := testDB.QuestionByUpstreamID(pid)
+		c.Assert(err, qt.IsNil)
+		c.Assert(question.CensusOrigin, qt.Equals, electionkey.OriginECDSAName)
+	}
+	votePackage := []byte(`{"votes":[1]}`)
+	proof := f.proofFor(t, f.processIDs[0])
+	legacy, ok := proto.Clone(proof).(*models.Proof)
+	c.Assert(ok, qt.IsTrue)
+	legacy.GetCa().Type = models.ProofCA_ECDSA_PIDSALTED
+
+	requestAndAssertError(errors.ErrCSPProofTypeUnsupported, t, http.MethodPost, "", &apicommon.RelayVoteRequest{
+		TxPayload: testSignVoteTx(t, f.voter, f.processIDs[0], legacy, votePackage, nil),
+	}, "vote")
+	// one wrong envelope refuses the whole batch, the valid one included
+	requestAndAssertError(errors.ErrCSPProofTypeUnsupported, t, http.MethodPost, "", &apicommon.RelayVotesRequest{
+		Votes: []apicommon.RelayVoteRequest{
+			{TxPayload: testSignVoteTx(t, f.voter, f.processIDs[1], f.proofFor(t, f.processIDs[1]), votePackage, nil)},
+			{TxPayload: testSignVoteTx(t, f.voter, f.processIDs[0], legacy, votePackage, nil)},
+		},
+	}, "votes")
+	for _, jobType := range []db.JobType{db.JobTypeRelayVote, db.JobTypeRelayVotes} {
+		total, _, err := testDB.Jobs(f.orgAddress, 1, 10, &jobType)
+		c.Assert(err, qt.IsNil)
+		c.Assert(total, qt.Equals, int64(0), qt.Commentf("%s jobs", jobType))
+	}
+
+	testRelayVoteRequest(t, f.voter, f.processIDs[0], proof, votePackage, nil)
+	count, err := electionVoteCount(f.client, f.processIDs[0])
+	c.Assert(err, qt.IsNil)
+	c.Assert(count, qt.Equals, uint64(1))
 }
 
 // TestRelayVoteReRelay relays the same signed envelope twice: the second relay must not fail

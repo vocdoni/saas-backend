@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"net/http"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
+	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
 	"github.com/vocdoni/saas-backend/db"
 	"github.com/vocdoni/saas-backend/errors"
 	"github.com/vocdoni/saas-backend/internal"
@@ -28,7 +30,10 @@ import (
 //	@Description	passed in the path. Public endpoint: no authentication is required. The request is
 //	@Description	checked synchronously — the body must decode to a Vote envelope (else 400) for a
 //	@Description	process the backend knows (else 404) — then enqueued for submission on a background
-//	@Description	worker; the call returns 202 with a job id. The chain's acceptance or rejection of
+//	@Description	worker; the call returns 202 with a job id. A vote for an election on a per-election CSP
+//	@Description	census origin whose proof is not the ProofCA type that origin requires (ECDSA for
+//	@Description	OFF_CHAIN_CA_V3_ECDSA, ECDSA_BLIND for OFF_CHAIN_CA_V3_BLIND) is refused with a 400
+//	@Description	(code 40803), as the chain would reject it. The chain's acceptance or rejection of
 //	@Description	the vote (proof, nullifier, election state) is decided when the worker submits it and
 //	@Description	reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
 //	@Tags			vote
@@ -121,7 +126,8 @@ const (
 //	@Description	endpoint closes that window. Public endpoint: no authentication is required.
 //	@Description	The whole batch is checked synchronously and is accepted or rejected as a unit —
 //	@Description	every payload must decode to a Vote envelope (else 400) for a process the backend
-//	@Description	knows (else 404), all of them must belong to the same organization (else 400), and
+//	@Description	knows (else 404) with the proof type its census origin requires (else 400, code 40803,
+//	@Description	as for POST /vote), all of them must belong to the same organization (else 400), and
 //	@Description	the queue must have room for all of them (else 503). A rejected batch enqueues
 //	@Description	nothing. At most 100 votes per call.
 //	@Description	The call returns 202 with a single job id covering the batch. Poll
@@ -412,6 +418,7 @@ func (a *API) parseRelayVote(payload internal.HexBytes) (*parsedVote, *errors.Er
 	// voting process, resolved by their on-chain (upstream) id.
 	// TODO: remove the legacy processes lookup once /processes is the only path.
 	var orgAddress common.Address
+	var censusOrigin string
 	process, err := a.db.ProcessByAddress(pid)
 	switch err {
 	case nil:
@@ -421,6 +428,7 @@ func (a *API) parseRelayVote(payload internal.HexBytes) (*parsedVote, *errors.Er
 		switch qErr {
 		case nil:
 			orgAddress = question.OrgAddress
+			censusOrigin = question.CensusOrigin
 		case db.ErrNotFound:
 			return nil, errors.Ptr(errors.ErrProcessNotFound)
 		default:
@@ -428,6 +436,10 @@ func (a *API) parseRelayVote(payload internal.HexBytes) (*parsedVote, *errors.Er
 		}
 	default:
 		return nil, errors.Ptr(errors.ErrGenericInternalServerError.WithErr(err))
+	}
+
+	if apiErr := checkVoteProofType(vote, censusOrigin); apiErr != nil {
+		return nil, apiErr
 	}
 
 	nullifier, voter := voteNullifier(signedTx, vote, pid, a.account.ChainID())
@@ -438,6 +450,26 @@ func (a *API) parseRelayVote(payload internal.HexBytes) (*parsedVote, *errors.Er
 		nullifier: nullifier,
 		voter:     voter,
 	}, nil
+}
+
+// checkVoteProofType refuses a vote whose proof the chain rejects on the election's per-election
+// census origin, so a client that predates those origins gets a 400 rather than a failed job.
+// Legacy origins accept several proof types and are left to the chain.
+func checkVoteProofType(vote *models.VoteEnvelope, censusOrigin string) *errors.Error {
+	required, ok := electionkey.ProofType(censusOrigin)
+	if !ok {
+		return nil
+	}
+	ca := vote.GetProof().GetCa()
+	if ca != nil && ca.Type == required {
+		return nil
+	}
+	got := "no CA"
+	if ca != nil {
+		got = ca.Type.String()
+	}
+	return errors.Ptr(errors.ErrCSPProofTypeUnsupported.With(fmt.Sprintf(
+		"this election needs %s proofs, the vote carries a %s proof: upgrade the voting client", required, got)))
 }
 
 // voteNullifier works out the nullifier of an envelope without submitting it, so a vote

@@ -76,6 +76,19 @@ func IsV3Origin(name string) bool {
 	return name == OriginECDSAName || name == OriginBlindName
 }
 
+// ProofType returns the only ProofCA type the chain accepts on a stored per-election census origin,
+// and false for any other origin, legacy ones included, whose proof types are not restricted here.
+func ProofType(originName string) (models.ProofCA_Type, bool) {
+	switch originName {
+	case OriginECDSAName:
+		return models.ProofCA_ECDSA, true
+	case OriginBlindName:
+		return models.ProofCA_ECDSA_BLIND, true
+	default:
+		return 0, false
+	}
+}
+
 // OriginName returns the enum name of a per-election CSP census origin, or "" for any other
 // origin. The protobuf release this module pins has no names for these origins.
 func OriginName(origin models.CensusOrigin) string {

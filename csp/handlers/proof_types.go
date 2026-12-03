@@ -6,20 +6,15 @@ import (
 
 	"github.com/vocdoni/saas-backend/csp"
 	"github.com/vocdoni/saas-backend/csp/signers/electionkey"
-	"go.vocdoni.io/proto/build/go/models"
 )
 
 // requiredProofType is the ProofCA type a client must declare in proofTypes to be signed a ballot
 // of election, or "" for a legacy question, which every client can vote.
 func requiredProofType(election csp.Election) string {
-	switch election.CensusOrigin {
-	case electionkey.OriginECDSAName:
-		return models.ProofCA_ECDSA.String()
-	case electionkey.OriginBlindName:
-		return models.ProofCA_ECDSA_BLIND.String()
-	default:
-		return ""
+	if required, ok := electionkey.ProofType(election.CensusOrigin); ok {
+		return required.String()
 	}
+	return ""
 }
 
 // unsupportedProofType returns the proof type election needs when proofTypes does not list it, or
