@@ -188,6 +188,7 @@ func TestMaintenanceRouter(t *testing.T) {
 		voteOnChain:   testAPI.voteOnChain,
 		maintenance:   &MaintenanceWindow{From: now.Add(-time.Minute), Until: now.Add(time.Hour)},
 		smsStatus:     func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
+		metricsToken:  "maintenance-metrics-token",
 	}
 	router := a.initRouter()
 
@@ -293,6 +294,12 @@ func TestMaintenanceRouter(t *testing.T) {
 		rec := do(tc.path, tc.jwt, tc.body)
 		c.Assert(rec.Code, qt.Equals, tc.want, qt.Commentf("%s: %s", tc.name, rec.Body))
 	}
+	// Prometheus keeps scraping through the window
+	metricsReq := httptest.NewRequest(http.MethodGet, metricsEndpoint, http.NoBody)
+	metricsReq.Header.Set("Authorization", "Bearer maintenance-metrics-token")
+	metricsRec := httptest.NewRecorder()
+	router.ServeHTTP(metricsRec, metricsReq)
+	c.Assert(metricsRec.Code, qt.Equals, http.StatusOK, qt.Commentf("%s", metricsRec.Body))
 	// the OAuth login inside the window wrote nothing
 	user, err := testDB.UserByEmail(oauthEmail)
 	c.Assert(err, qt.IsNil)
