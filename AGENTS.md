@@ -268,9 +268,9 @@ user's call.
 `.github/workflows/main.yml` gates PRs on: `golangci-lint` (v2.15.0, `only-new-issues`),
 `./scripts/check-qt-patterns.sh`, a clean `go mod tidy` diff, and `go test -failfast -timeout=45m ./...`
 with coverage (a diff report is posted as a PR comment). It also runs on pushes to `main`,
-`hotfix/**` and `v*` tags, and on `workflow_dispatch` with a commit `sha`. Branch pushes and
+`hotfix/**` and `vX.Y.Z` tags, and on `workflow_dispatch` with a commit `sha`. Branch pushes and
 dispatches publish `ghcr.io/vocdoni/saas-backend:<sha>` (plus `:main`/`:latest` or `:hotfix-<name>`
-on branch pushes), retagging a commit already built instead of rebuilding it. A `v*` tag builds
+on branch pushes), retagging a commit already built instead of rebuilding it. A version tag builds
 `:vX.Y.Z` alone, once. Its `-race` step never fires. The branch flow is `main → stage → lts` (`lts` is
 production), and promotion PRs (head branch `main`) skip commit linting.
 `.github/workflows/swag.yml` regenerates `docs/swagger.yaml` on PRs (posting the diff as a comment)

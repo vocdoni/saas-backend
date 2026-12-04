@@ -2,12 +2,11 @@ name: Main
 
 on:
   push:
-    # hotfix/* builds images for hotfixes.
     branches:
       - main
       - 'hotfix/**'
-    # v* tags build the versioned image that STG and LTS promote.
-    tags: ['v*']
+    # Version tags build the versioned image that STG and LTS promote.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   pull_request:
   # Builds the image of any commit, such as the one a deploy branch runs before it switches to images.
   workflow_dispatch:
@@ -78,10 +77,11 @@ jobs:
   docker-release:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
     needs: [test, lint]
-    # A dispatch skips lint and test, which would check the branch head rather than inputs.sha.
+    # Lint and test skip dispatches (they'd check the branch head, not inputs.sha); !failure() lets
+    # the release run past those skipped needs.
     if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
-    # Runs for the same commit queue, so the second one finds the image and retags it. Tag runs build
-    # only the version tag, in their own group, so no run of the commit can cancel them.
+    # Runs for the same commit queue (GitHub keeps one pending), so the next one finds the image and
+    # retags it. Tag runs build only the version tag in their own group, out of the commit's queue.
     concurrency:
       group: docker-release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref || inputs.sha || github.sha }}
       cancel-in-progress: false
@@ -149,8 +149,8 @@ jobs:
           found=$(digest "$IMAGE:$ref")
           if [ -n "$found" ] && [ "$IS_TAG" = true ]; then
             # A tag deleted and re-pushed on another commit must not pass on the old commit's image.
-            docker buildx imagetools inspect "$IMAGE:$ref" --format '{{json .Image}}' \
-              | grep -q "\"org.opencontainers.image.revision\": *\"$SHA\"" \
+            config=$(docker buildx imagetools inspect "$IMAGE:$ref" --format '{{json .Image}}')
+            grep -q "\"org.opencontainers.image.revision\": *\"$SHA\"" <<<"$config" \
               || { echo "::error::$IMAGE:$ref already published for another commit"; exit 1; }
             echo "::notice::$IMAGE:$ref already published"
           fi
@@ -181,8 +181,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ env.SHA }}
           cache-from: type=gha
-          # A tag's cache scope is never read again.
-          cache-to: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') && 'type=gha,mode=max' || '' }}
+          # Other refs' caches are unreadable from main and only evict its entries.
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: Tag the existing image
         if: steps.existing.outputs.found == 'true' && !(github.event_name == 'push' && github.ref_type == 'tag')
         env:
