@@ -205,7 +205,8 @@ jobs:
   deploy-dev:
     needs: docker-release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted even when private: the self-hosted runner also runs PR code and keeps its disk.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: dev
     # Only the newest main push matters on DEV.
@@ -227,11 +228,13 @@ jobs:
           CREDS: ${{ secrets.GHCR_PULL_CREDENTIALS }}
         run: |
           set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/spec.json"' EXIT
           doctl apps spec get "$APP_ID" --format json \
-            | jq --arg c "$COMPONENT" --arg d "$DIGEST" --arg creds "$CREDS" '
+            | jq --arg c "$COMPONENT" --arg d "$DIGEST" '
                 (.services[] | select(.name == $c)) |= (
                   .image = ({registry_type: "GHCR", registry: "vocdoni", repository: "saas-backend", digest: $d}
-                    + ({registry_credentials: (($creds | select(. != "")) // .image.registry_credentials)}
+                    + ({registry_credentials: (($ENV.CREDS | select(. != "")) // .image.registry_credentials)}
                        | with_entries(select(.value != null))))
                   | del(.github, .dockerfile_path, .source_dir))' >"$RUNNER_TEMP/spec.json"
           doctl apps update "$APP_ID" --spec "$RUNNER_TEMP/spec.json" --wait >/dev/null
