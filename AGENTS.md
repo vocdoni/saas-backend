@@ -271,10 +271,11 @@ with coverage (a diff report is posted as a PR comment). It also runs on pushes 
 `hotfix/**` and `v*` tags, and on `workflow_dispatch` with a commit `sha`. Branch pushes and
 dispatches publish `ghcr.io/vocdoni/saas-backend:<sha>` (plus `:main`/`:latest` or `:hotfix-<name>`
 on branch pushes), retagging a commit already built instead of rebuilding it. A `v*` tag only adds
-`:vX.Y.Z` to an existing `:<sha>` and fails if there is none. Its `-race` step never fires. The branch flow is `main → stage → lts` (`lts` is production), and promotion PRs
-(head branch `main`) skip commit linting. `.github/workflows/swag.yml` regenerates
-`docs/swagger.yaml` on PRs (posting the diff as a comment) and, on pushes to `stage`, commits the
-regenerated spec and deploys the Swagger UI.
+`:vX.Y.Z` to the commit's `:<sha>`, waiting up to 40 min for its branch build, and fails if there
+is none. Its `-race` step never fires. The branch flow is `main → stage → lts` (`lts` is
+production), and promotion PRs (head branch `main`) skip commit linting.
+`.github/workflows/swag.yml` regenerates `docs/swagger.yaml` on PRs (posting the diff as a comment)
+and, on pushes to `stage`, commits the regenerated spec and deploys the Swagger UI.
 `.github/workflows/integration.yml` tests against an unmerged vocdoni-node: a writer's PR comment
 `/integration vocdoni-node=<ref>` (SHA, branch, tag or PR number, bare `<N>` or `#<N>`) swaps
 `go.vocdoni.io/dvote` for that commit (a `go.mod` replace) and runs the suite against it. A SHA runs
