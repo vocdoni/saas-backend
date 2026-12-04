@@ -49,7 +49,7 @@ type Config struct {
 	// which cost less than Verify's per-code fee: their codes go out as direct
 	// messages, and through Verify only when every sender is refused (21612).
 	DirectPrefixes []string
-	// Label, when set, names a non-production environment ("DEV", "STG"): voter
+	// Label, when set, names a non-production environment ("DEV", "STG", "TRY"): voter
 	// messages start with "[Label] " and the canary names it. Verify writes its own
 	// text from the service name, so give each environment its own Verify service.
 	Label string
