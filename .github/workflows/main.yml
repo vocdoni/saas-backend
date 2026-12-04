@@ -4,7 +4,17 @@ on:
   push:
     branches:
       - main
+      - 'hotfix/**'
+    # Version tags build the versioned image that STG and LTS promote.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   pull_request:
+  # Builds the image of any commit, such as the one a deploy branch runs before it switches to images.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character commit to build, or only retag if its image exists
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -13,13 +23,17 @@ permissions:
 jobs:
   lint:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
+      # A created ref (tag, new branch) has no base for only-new-issues, which then lints the whole
+      # repo and fails on existing issues; its new commits are linted by their pull request.
       - name: Run golangci-lint
+        if: ${{ !github.event.created }}
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
@@ -29,6 +43,7 @@ jobs:
 
   test:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -62,12 +77,30 @@ jobs:
   docker-release:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
     needs: [test, lint]
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stage' || startsWith(github.ref, 'refs/heads/release')
+    # Lint and test skip dispatches (they'd check the branch head, not inputs.sha); !failure() lets
+    # the release run past those skipped needs.
+    if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
+    # Runs for the same commit queue (GitHub keeps one pending), so the next one finds the image and
+    # retags it. Tag runs build only the version tag in their own group, out of the commit's queue.
+    concurrency:
+      group: docker-release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref || inputs.sha || github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
+    env:
+      IMAGE: ghcr.io/vocdoni/${{ github.event.repository.name }}
+      SHA: ${{ inputs.sha || github.sha }}
     steps:
+      - name: Dispatched sha is a full commit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit"; exit 1; }
+          # Only a tag push publishes a version tag, never a dispatched sha.
+          [[ $GITHUB_REF_TYPE != tag ]] || { echo "::error::dispatch from a branch, not a tag"; exit 1; }
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
       - uses: docker/setup-buildx-action@v4
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
@@ -75,13 +108,65 @@ jobs:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Get short commit sha and branch name
+      # :<sha> pins a commit for the release manifests. Branch tags and :latest (main) only on branch
+      # pushes: a dispatched commit need not be its branch's head. A tag push builds :vX.Y.Z alone,
+      # so it never touches :<sha>.
+      - name: Image tags
         id: vars
         run: |
-          echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-          echo "branch_name=$(echo ${GITHUB_REF#refs/heads/} | tr '/' '-' )" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          # hotfix/<name> maps to :hotfix-<name>; names that can't map one to one are refused.
+          ref=${GITHUB_REF_NAME/\//-}
+          if [ "$GITHUB_EVENT_NAME" = push ] && ! [[ $ref =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a valid image tag"
+            exit 1
+          fi
+          {
+            echo "tags<<EOF"
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "$IMAGE:$ref"
+            else
+              echo "$IMAGE:$SHA"
+              if [ "$GITHUB_EVENT_NAME" = push ]; then
+                echo "$IMAGE:$ref"
+                if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
+              fi
+            fi
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+      # :<sha> and a version tag each keep their first build, so a re-run never moves them to another
+      # digest. Only a not-found answer means absent.
+      - name: Existing image
+        id: existing
+        env:
+          IS_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        run: |
+          digest() {
+            if out=$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>&1); then echo "$out"
+            elif ! grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then echo "$out" >&2; return 1; fi
+          }
+          if [ "$IS_TAG" = true ]; then
+            # The tag filter is a glob, so it also lets through v1.2.3.4 or v1.2.3foo.
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+              || { echo "::error::$GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-<pre-release>"; exit 1; }
+            ref=$GITHUB_REF_NAME
+          else ref=$SHA; fi
+          found=$(digest "$IMAGE:$ref")
+          if [ -n "$found" ] && [ "$IS_TAG" = true ]; then
+            # A tag deleted and re-pushed on another commit must not pass on the old commit's image.
+            config=$(docker buildx imagetools inspect "$IMAGE:$ref" --format '{{json .Image}}')
+            rev=$(grep -oE '"org.opencontainers.image.revision": *"[^"]*"' <<<"$config" | sed -E 's/.*"([^"]*)"$/\1/' || true)
+            if [ -z "$rev" ]; then
+              echo "::error::$IMAGE:$ref already published with no revision label, by an unknown builder"; exit 1
+            elif [ "$rev" != "$SHA" ]; then
+              echo "::error::$IMAGE:$ref already published for commit $rev"; exit 1
+            fi
+            echo "::notice::$IMAGE:$ref already published"
+          fi
+          echo "found=$([ -n "$found" ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
       - name: Get Go version from go.mod
         id: goversion
+        if: steps.existing.outputs.found != 'true'
         run: |
           set -euo pipefail
           version=$(awk '/^go [0-9]/ { print $2; exit }' go.mod)
@@ -91,6 +176,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Push to ghcr.io
+        if: steps.existing.outputs.found != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -99,10 +185,21 @@ jobs:
             GOLANG_VERSION=${{ steps.goversion.outputs.version }}
           platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/vocdoni/${{ github.event.repository.name }}:latest, ghcr.io/vocdoni/${{ github.event.repository.name }}:${{ steps.vars.outputs.branch_name }}
+          tags: ${{ steps.vars.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.SHA }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Other refs' caches are unreadable from main and only evict its entries.
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+      - name: Tag the existing image
+        if: steps.existing.outputs.found == 'true' && !(github.event_name == 'push' && github.ref_type == 'tag')
+        env:
+          TAGS: ${{ steps.vars.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r t; do [ -n "$t" ] && args+=(--tag "$t"); done <<<"$TAGS"
+          docker buildx imagetools create "${args[@]}" "$IMAGE:$SHA"
 
   coverage:
     name: Coverage report

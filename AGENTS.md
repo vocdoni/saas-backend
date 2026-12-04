@@ -267,12 +267,14 @@ user's call.
 
 `.github/workflows/main.yml` gates PRs on: `golangci-lint` (v2.15.0, `only-new-issues`),
 `./scripts/check-qt-patterns.sh`, a clean `go mod tidy` diff, and `go test -failfast -timeout=45m ./...`
-with coverage (a diff report is posted as a PR comment). It runs on pull requests and on pushes to
-`main` only, so in practice every push to `main` builds and pushes a Docker image, while its `-race`
-step and the `stage`/`release*` Docker conditions never fire. The branch flow is
-`main → stage → lts` (`lts` is production), and promotion PRs (head branch `main`) skip commit
-linting. `.github/workflows/swag.yml` regenerates `docs/swagger.yaml` on PRs (posting the diff as a
-comment) and, on pushes to `stage`, commits the regenerated spec and deploys the Swagger UI.
+with coverage (a diff report is posted as a PR comment). It also runs on pushes to `main`,
+`hotfix/**` and `vX.Y.Z` tags (optionally `-<pre-release>`; anything else fails the image job), and on `workflow_dispatch` with a commit `sha`. Branch pushes and
+dispatches publish `ghcr.io/vocdoni/saas-backend:<sha>` (plus `:main`/`:latest` or `:hotfix-<name>`
+on branch pushes), retagging a commit already built instead of rebuilding it. A version tag builds
+`:vX.Y.Z` alone, once. Its `-race` step never fires. The branch flow is `main → stage → lts` (`lts` is
+production), and promotion PRs (head branch `main`) skip commit linting.
+`.github/workflows/swag.yml` regenerates `docs/swagger.yaml` on PRs (posting the diff as a comment)
+and, on pushes to `stage`, commits the regenerated spec and deploys the Swagger UI.
 `.github/workflows/integration.yml` tests against an unmerged vocdoni-node: a writer's PR comment
 `/integration vocdoni-node=<ref>` (SHA, branch, tag or PR number, bare `<N>` or `#<N>`) swaps
 `go.vocdoni.io/dvote` for that commit (a `go.mod` replace) and runs the suite against it. A SHA runs
