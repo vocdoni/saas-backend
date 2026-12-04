@@ -6,6 +6,8 @@ on:
     branches:
       - main
       - 'hotfix/**'
+    # v* tags build the versioned image that STG and LTS promote.
+    tags: ['v*']
   pull_request:
   # Builds the image of any commit, such as the one a deploy branch runs before it switches to images.
   workflow_dispatch:
@@ -75,9 +77,10 @@ jobs:
     needs: [test, lint]
     # A dispatch skips lint and test, which would check the branch head rather than inputs.sha.
     if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
-    # Runs for the same commit queue, so the second one finds the image and retags it.
+    # Runs for the same commit queue, so the second one finds the image and retags it. A tag run
+    # keys on its ref: a later run of the commit must not replace it while it is pending.
     concurrency:
-      group: docker-release-${{ inputs.sha || github.sha }}
+      group: docker-release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref || inputs.sha || github.sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -90,6 +93,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit"; exit 1; }
+          # Only a tag push publishes a version tag, never a dispatched sha.
+          [[ $GITHUB_REF_TYPE != tag ]] || { echo "::error::dispatch from a branch, not a tag"; exit 1; }
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha }}
@@ -101,17 +106,22 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # :<sha> pins a commit for the release manifests. Branch tags and :latest (main) only on pushes:
-      # a dispatched commit need not be its branch's head.
+      # a dispatched commit need not be its branch's head. A tag push is a separate build, so it
+      # publishes only :vX.Y.Z and leaves :<sha> on the first build.
       - name: Image tags
         id: vars
         run: |
           set -euo pipefail
           {
             echo "tags<<EOF"
-            echo "$IMAGE:$SHA"
-            if [ "$GITHUB_EVENT_NAME" = push ]; then
-              echo "$IMAGE:$(echo "${GITHUB_REF#refs/heads/}" | tr '/' '-')"
-              if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "$IMAGE:$GITHUB_REF_NAME"
+            else
+              echo "$IMAGE:$SHA"
+              if [ "$GITHUB_EVENT_NAME" = push ]; then
+                echo "$IMAGE:$(echo "${GITHUB_REF#refs/heads/}" | tr '/' '-')"
+                if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
+              fi
             fi
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
@@ -119,6 +129,7 @@ jobs:
       # not-found answer means absent; any other registry error fails rather than rebuild.
       - name: Existing image of this commit
         id: existing
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
         run: |
           if out=$(docker buildx imagetools inspect "$IMAGE:$SHA" 2>&1); then
             echo found=true >>"$GITHUB_OUTPUT"
