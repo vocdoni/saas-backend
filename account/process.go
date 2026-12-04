@@ -343,11 +343,11 @@ func (a *Account) Election(processID []byte) (*api.Election, error) {
 }
 
 // ElectionMemos pages every vote of the on-chain election with the given id and returns each
-// non-empty voter memo cast alongside the open choice, one entry per matching vote (so a memo
+// non-empty voter memo cast alongside an open choice, one entry per matching vote (so a memo
 // cast N times appears N times). A memo rides on the whole vote, so we correlate it to a choice
 // via the vote package: the votes-list page carries the memo but not the package, so for each
 // memo-carrying vote we fetch the single vote (which the node decrypts at RESULTS) and keep the
-// memo only if selectsOpen reports its decoded values selected the open choice (the predicate
+// memo only if selectsOpen reports its decoded values selected an open choice (the predicate
 // owns the ballot layout — see OpenChoiceMatcher). Votes are listed through the node's
 // GET /votes?electionId={id}&page={n}&limit={votesPageLimit}; the loop stops on the last page,
 // which the node marks with a nil pagination.nextPage (an empty page also stops it, as a

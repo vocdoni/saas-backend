@@ -1,10 +1,13 @@
 package account
 
 import (
+	"cmp"
 	"fmt"
+	"math/big"
 	"slices"
 
 	"github.com/vocdoni/saas-backend/db"
+	"go.vocdoni.io/dvote/vochain/results"
 )
 
 // A question describes its ballot twice: as a named type (singlechoice, multichoice, ranked,
@@ -134,27 +137,81 @@ func MaxChoiceValue(choices []db.Choice) uint32 {
 }
 
 // OpenChoiceMatcher returns a predicate reporting whether a decoded vote package (its votes values)
-// selected the question's open-value choice, or nil when the question has no open choice or its
+// selected any of the question's open-value choices, or nil when the question has no open choice or its
 // ballot layout gives "selected" no meaning: ranked ranks every choice on every ballot, and an
 // unnamed protocol has no defined layout. Layouts follow BallotProtocolFromType — singlechoice's
 // single field holds the chosen Choice.Value; multichoice and cumulative carry one field per choice
 // (by position in the choices slice), holding a 0/1 selection flag and a credit amount respectively.
 func OpenChoiceMatcher(qType string, choices []db.Choice) func(votes []int) bool {
-	open := slices.IndexFunc(choices, func(c db.Choice) bool { return c.OpenValue })
-	if open == -1 {
+	var open []int
+	for i := range choices {
+		if choices[i].OpenValue {
+			open = append(open, i)
+		}
+	}
+	if len(open) == 0 {
 		return nil
+	}
+	// anyOpen reports whether the vote marked an open choice; the index guard keeps a short package from panicking.
+	anyOpen := func(votes []int, selected func(i int) bool) bool {
+		return slices.ContainsFunc(open, func(i int) bool { return i < len(votes) && selected(i) })
 	}
 	switch qType {
 	case db.VotingTypeSingleChoice:
-		want := int(choices[open].Value)
-		return func(votes []int) bool { return len(votes) == 1 && votes[0] == want }
+		return func(votes []int) bool {
+			return len(votes) == 1 && slices.ContainsFunc(open, func(i int) bool {
+				return votes[0] == int(choices[i].Value)
+			})
+		}
 	case db.VotingTypeMultiChoice:
-		return func(votes []int) bool { return open < len(votes) && votes[open] == 1 }
+		return func(votes []int) bool { return anyOpen(votes, func(i int) bool { return votes[i] == 1 }) }
 	case db.VotingTypeCumulative:
-		return func(votes []int) bool { return open < len(votes) && votes[open] > 0 }
+		return func(votes []int) bool { return anyOpen(votes, func(i int) bool { return votes[i] > 0 }) }
 	default:
 		return nil
 	}
+}
+
+// CheckVoteValues applies the checks the Vochain runs on a vote package only at tally (dvote
+// results.AddVote), so a relay can refuse a vote the chain would mine and then silently drop.
+// It must never be stricter than AddVote. A weight-based cost (CostFromWeight) is not checked.
+func CheckVoteValues(bp *db.BallotProtocol, votes []int) error {
+	// the tally treats maxCount 0 as results.MaxQuestions
+	if maxCount := cmp.Or(bp.MaxCount, results.MaxQuestions); len(votes) > int(maxCount) {
+		return fmt.Errorf("vote has %d values, the question takes at most %d", len(votes), maxCount)
+	}
+	if bp.UniqueValues {
+		seen := make(map[int]bool, len(votes))
+		for _, v := range votes {
+			if seen[v] {
+				return fmt.Errorf("vote repeats value %d", v)
+			}
+			seen[v] = true
+		}
+	}
+	if bp.MaxValue > 0 {
+		for _, v := range votes {
+			if uint32(v) > bp.MaxValue { // uint32 as in AddVote, so a negative value overflows too
+				return fmt.Errorf("vote value %d exceeds the maximum %d", v, bp.MaxValue)
+			}
+		}
+	}
+	if bp.MaxTotalCost > 0 && !bp.CostFromWeight {
+		cost, maxCost := new(big.Int), new(big.Int).SetUint64(uint64(bp.MaxTotalCost))
+		exp := new(big.Int).SetUint64(uint64(bp.CostExponent))
+		for _, v := range votes {
+			// v^exp >= 2^32 already exceeds any uint32 budget; computing it would let an untrusted
+			// value and a large costExponent exhaust memory.
+			if uint64(v) >= 2 && bp.CostExponent >= 32 {
+				return fmt.Errorf("vote value %d costs more than the question allows (%d)", v, bp.MaxTotalCost)
+			}
+			cost.Add(cost, new(big.Int).Exp(new(big.Int).SetUint64(uint64(v)), exp, nil))
+			if cost.Cmp(maxCost) > 0 {
+				return fmt.Errorf("vote costs %s, the question allows at most %d", cost, bp.MaxTotalCost)
+			}
+		}
+	}
+	return nil
 }
 
 // QuestionTypeFromBallotProtocol recognises the named question type, and the canonical TypeSetup

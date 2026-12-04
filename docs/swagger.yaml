@@ -2006,7 +2006,7 @@ definitions:
         type: integer
       memos:
         description: |-
-          Memos are the free-text voter memos cast alongside the question's open-value choice, one entry
+          Memos are the free-text voter memos cast alongside an openValue choice, one entry
           per such vote. Manager/Admin-only — absent for public callers — and only for a question that has
           an openValue choice. Live: empty while a secretUntilTheEnd election is still encrypted (the memo
           cannot be correlated to a choice until the vote package is decryptable at RESULTS).
@@ -2170,8 +2170,8 @@ definitions:
     properties:
       openValue:
         description: |-
-          OpenValue marks the one choice of a question that accepts a free-text voter memo; the memos
-          endpoint returns memos only for votes that selected this choice. At most one per question.
+          OpenValue marks a choice that accepts a free-text voter memo; the memos endpoint returns memos
+          only for votes that selected one. Several allowed on multichoice, at most one otherwise.
         type: boolean
       title:
         $ref: '#/definitions/db.MultiLangString'
@@ -2295,7 +2295,7 @@ definitions:
         type: integer
       memos:
         description: |-
-          Memos are the free-text voter memos cast alongside the question's open-value choice, one entry
+          Memos are the free-text voter memos cast alongside an openValue choice, one entry
           per such vote. Manager/Admin-only — absent for public callers — and only for a question that has
           an openValue choice. Live: empty while a secretUntilTheEnd election is still encrypted (the memo
           cannot be correlated to a choice until the vote package is decryptable at RESULTS).
@@ -8123,9 +8123,13 @@ paths:
         passed in the path. Public endpoint: no authentication is required. The request is
         checked synchronously — the body must decode to a Vote envelope (else 400) for a
         process the backend knows (else 404) — then enqueued for submission on a background
-        worker; the call returns 202 with a job id. The chain's acceptance or rejection of
-        the vote (proof, nullifier, election state) is decided when the worker submits it and
-        reported on the job: poll GET /jobs/{jobId} for the voteID on success, or a failure.
+        worker; the call returns 202 with a job id. A plaintext vote package that breaks its
+        question's ballot protocol (too many values, a value over maxValue, repeated values under
+        uniqueValues, a cost over maxTotalCost) is a 400, since the chain would drop it at tally
+        after spending the voter's nullifier; encrypted packages are not checked. The chain's
+        acceptance or rejection of the vote (proof, nullifier, election state) is decided when
+        the worker submits it and reported on the job: poll GET /jobs/{jobId} for the voteID
+        on success, or a failure.
       parameters:
       - description: Signed vote transaction payload
         in: body
@@ -8141,7 +8145,8 @@ paths:
           schema:
             $ref: '#/definitions/apicommon.EnqueuedResponse'
         "400":
-          description: Invalid input data
+          description: Invalid input data, or a vote package that breaks its ballot
+            protocol
           schema:
             $ref: '#/definitions/errors.Error'
         "404":
@@ -8175,7 +8180,11 @@ paths:
         endpoint closes that window. Public endpoint: no authentication is required.
         The whole batch is checked synchronously and is accepted or rejected as a unit —
         every payload must decode to a Vote envelope (else 400) for a process the backend
-        knows (else 404), all of them must belong to the same organization (else 400), and
+        knows (else 404), all of them must belong to the same organization (else 400), every
+        plaintext vote package must fit its question's ballot protocol (else 400: too many
+        values, a value over maxValue, repeated values under uniqueValues, a cost over
+        maxTotalCost; the chain would drop such a vote at tally after spending the voter's
+        nullifier; encrypted packages are not checked), and
         the queue must have room for all of them (else 503). A rejected batch enqueues
         nothing. At most 100 votes per call.
         The call returns 202 with a single job id covering the batch. Poll
@@ -8198,7 +8207,8 @@ paths:
           schema:
             $ref: '#/definitions/apicommon.EnqueuedResponse'
         "400":
-          description: Invalid input data
+          description: Invalid input data, or a vote package that breaks its ballot
+            protocol
           schema:
             $ref: '#/definitions/errors.Error'
         "404":

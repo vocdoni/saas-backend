@@ -601,8 +601,8 @@ type MultiLangString map[string]string
 type Choice struct {
 	Title MultiLangString `json:"title" bson:"title"`
 	Value uint32          `json:"value" bson:"value"`
-	// OpenValue marks the one choice of a question that accepts a free-text voter memo; the memos
-	// endpoint returns memos only for votes that selected this choice. At most one per question.
+	// OpenValue marks a choice that accepts a free-text voter memo; the memos endpoint returns memos
+	// only for votes that selected one. Several allowed on multichoice, at most one otherwise.
 	OpenValue bool `json:"openValue,omitempty" bson:"openValue,omitempty"`
 }
 
@@ -1235,7 +1235,7 @@ type QuestionResults struct {
 	// values leave empty buckets); a multi-choice question has one row per choice, each [notSelected,
 	// selected]. Absent until the tally is published.
 	Results [][]string `json:"results,omitempty"`
-	// Memos are the free-text voter memos cast alongside the question's open-value choice, one entry
+	// Memos are the free-text voter memos cast alongside an openValue choice, one entry
 	// per such vote. Manager/Admin-only — absent for public callers — and only for a question that has
 	// an openValue choice. Live: empty while a secretUntilTheEnd election is still encrypted (the memo
 	// cannot be correlated to a choice until the vote package is decryptable at RESULTS).

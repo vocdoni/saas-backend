@@ -282,6 +282,7 @@ func TestVotingProcessAuthoringErrors(t *testing.T) {
 	adminToken := testCreateUser(t, "adminpassword123")
 	orgAddress := testCreateOrganization(t, adminToken)
 	members := postOrgMembers(t, adminToken, orgAddress, newOrgMembers(2)...)
+	c := qt.New(t)
 	ids := memberIDs(members)
 
 	// zero questions -> 400
@@ -314,13 +315,27 @@ func TestVotingProcessAuthoringErrors(t *testing.T) {
 	badType.Questions[0].Type = "quadratic"
 	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, adminToken, badType, processesCreateEndpoint)
 
-	// two choices marking openValue -> 400 (at most one memo-open choice per question)
+	// two openValue choices on a singlechoice question -> 400 (only multichoice takes several)
 	twoOpen := newVotingProcessRequest(orgAddress, ids)
 	twoOpen.Questions[0].Choices = []db.Choice{
 		{Title: db.MultiLangString{"default": "Yes"}, Value: 0, OpenValue: true},
 		{Title: db.MultiLangString{"default": "No"}, Value: 1, OpenValue: true},
 	}
 	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, adminToken, twoOpen, processesCreateEndpoint)
+
+	// two openValue choices on cumulative -> 400 (only multichoice takes several)
+	cumulativeTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	cumulativeTwoOpen.Questions[0].Type = db.VotingTypeCumulative
+	cumulativeTwoOpen.Questions[0].TypeSetup = db.QuestionTypeSetup{Budget: 10, CostExponent: 1}
+	cumulativeTwoOpen.Questions[0].Choices = twoOpen.Questions[0].Choices
+	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, adminToken, cumulativeTwoOpen, processesCreateEndpoint)
+
+	// a raw protocol that resolves to singlechoice takes a single open choice too: the rule keys on the resolved shape
+	rawSingleTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	rawSingleTwoOpen.Questions[0].Type, rawSingleTwoOpen.Questions[0].TypeSetup = "", db.QuestionTypeSetup{}
+	rawSingleTwoOpen.Questions[0].BallotProtocol = &db.BallotProtocol{MaxCount: 1, MaxValue: 1}
+	rawSingleTwoOpen.Questions[0].Choices = twoOpen.Questions[0].Choices
+	requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, adminToken, rawSingleTwoOpen, processesCreateEndpoint)
 
 	// ranked needs at least two choices to rank -> 400
 	rankedTooFew := newVotingProcessRequest(orgAddress, ids)
@@ -375,6 +390,23 @@ func TestVotingProcessAuthoringErrors(t *testing.T) {
 	count, err := testDB.CountVotingProcesses(orgAddress, db.AllProcesses)
 	qt.Assert(t, err, qt.IsNil)
 	qt.Assert(t, count, qt.Equals, int64(0))
+
+	// the creates below succeed, so they run after the no-orphaned-draft check above
+	// two openValue choices on multichoice -> accepted, one per written-in name
+	multiTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	multiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
+	multiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, multiTwoOpen, processesCreateEndpoint)
+	c.Assert(multiCreated.ProcessID, qt.Not(qt.Equals), "")
+
+	// a raw protocol that resolves to multichoice takes several open choices too
+	rawMultiTwoOpen := newVotingProcessRequest(orgAddress, ids)
+	rawMultiTwoOpen.Questions[1].Type, rawMultiTwoOpen.Questions[1].TypeSetup = "", db.QuestionTypeSetup{}
+	rawMultiTwoOpen.Questions[1].BallotProtocol = &db.BallotProtocol{MaxCount: 2, MaxValue: 1, CostExponent: 1, MaxTotalCost: 2}
+	rawMultiTwoOpen.Questions[1].Choices = twoOpen.Questions[0].Choices
+	rawMultiCreated := requestAndParse[apicommon.CreateVotingProcessResponse](
+		t, http.MethodPost, adminToken, rawMultiTwoOpen, processesCreateEndpoint)
+	c.Assert(rawMultiCreated.ProcessID, qt.Not(qt.Equals), "")
 
 	// a raw ballotProtocol override satisfies the ballot-shape requirement even without a type,
 	// and the type is inferred back from it: one field valued 0..1 over two choices is a

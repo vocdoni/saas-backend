@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	qt "github.com/frankban/quicktest"
+	"github.com/vocdoni/saas-backend/account"
 	"github.com/vocdoni/saas-backend/api/apicommon"
 	"github.com/vocdoni/saas-backend/csp/handlers"
 	"github.com/vocdoni/saas-backend/db"
@@ -176,7 +177,7 @@ func TestRelayVote(t *testing.T) {
 	votesBefore, err := f.client.ElectionVoteCount(processID.Bytes())
 	c.Assert(err, qt.IsNil)
 
-	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte("[\"1\"]"), nil)
+	nullifier := testRelayVoteRequest(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil)
 	c.Assert(nullifier, qt.Not(qt.HasLen), 0)
 
 	votesAfter, err := f.client.ElectionVoteCount(processID.Bytes())
@@ -244,7 +245,7 @@ func TestRelayVotesBatch(t *testing.T) {
 		c.Assert(err, qt.IsNil)
 		proof := f.proofFor(t, processID)
 		req.Votes[i] = apicommon.RelayVoteRequest{
-			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte("[\"1\"]"), nil),
+			TxPayload: testSignVoteTx(t, f.voter, processID, proof, []byte(`{"votes":[1]}`), nil),
 		}
 	}
 
@@ -381,13 +382,58 @@ func TestRelayVotesRejectsBatch(t *testing.T) {
 	}
 }
 
+// TestRelayVotesRejectsOutOfProtocolVote checks that a plaintext vote breaking its question's
+// ballot protocol fails the whole batch before anything is enqueued: the chain would mine it and
+// drop it at tally, spending the voter's nullifier for nothing.
+func TestRelayVotesRejectsOutOfProtocolVote(t *testing.T) {
+	c := qt.New(t)
+	token := testCreateUser(t, "superpassword123")
+	orgAddress := testCreateOrganization(t, token)
+	// published questions only need to resolve by upstream id: every case fails before the chain
+	newQuestion := func() internal.HexBytes {
+		bp, err := account.BallotProtocolFromType(db.VotingTypeMultiChoice,
+			db.QuestionTypeSetup{MinChoices: 1, MaxChoices: 2}, make([]db.Choice, 3))
+		c.Assert(err, qt.IsNil)
+		upstreamID := internal.HexBytes(randomProcessID())
+		_, err = testDB.SetQuestion(&db.VotingProcessQuestion{
+			ProcessID: bson.NewObjectID(), OrgAddress: orgAddress, BallotProtocol: bp, UpstreamID: upstreamID,
+		})
+		c.Assert(err, qt.IsNil)
+		return upstreamID
+	}
+	questionA, questionB := newQuestion(), newQuestion()
+
+	voter := &ethereum.SignKeys{}
+	c.Assert(voter.Generate(), qt.IsNil)
+	voteFor := func(processID internal.HexBytes, pkg string) apicommon.RelayVoteRequest {
+		return apicommon.RelayVoteRequest{TxPayload: testSignVoteTx(t, voter, processID, nil, []byte(pkg), nil)}
+	}
+	for _, tc := range []struct {
+		name string
+		pkg  string
+	}{
+		{"over maxChoices", `{"votes":[1,1,1]}`},
+		{"undecodable", `["1"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, "", &apicommon.RelayVotesRequest{
+				Votes: []apicommon.RelayVoteRequest{voteFor(questionA, `{"votes":[1,1,0]}`), voteFor(questionB, tc.pkg)},
+			}, "votes")
+			requestAndAssertError(errors.ErrInvalidData, t, http.MethodPost, "", new(voteFor(questionB, tc.pkg)), "vote")
+		})
+	}
+	jobs, _, err := testDB.Jobs(orgAddress, 1, 10, nil)
+	c.Assert(err, qt.IsNil)
+	c.Assert(jobs, qt.Equals, int64(0))
+}
+
 // TestRelayVoteReRelay relays the same signed envelope twice: the second relay must not fail
 // (the vote is already on chain under its nullifier) and must not be metered again.
 func TestRelayVoteReRelay(t *testing.T) {
 	c := qt.New(t)
 	f := setupRelayVoting(t, 1)
 	processID := f.processIDs[0]
-	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte("[\"1\"]"), nil)
+	stx := testSignVoteTx(t, f.voter, processID, f.proofFor(t, processID), []byte(`{"votes":[1]}`), nil)
 	relay := func() apicommon.JobResponse {
 		return enqueueAndPollJob(t, http.MethodPost, "", &apicommon.RelayVoteRequest{TxPayload: stx}, "vote")
 	}

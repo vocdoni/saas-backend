@@ -209,6 +209,21 @@ func TestOpenChoiceMatcher(t *testing.T) {
 		c.Assert(OpenChoiceMatcher(db.VotingTypeSingleChoice, choices(3)), qt.IsNil)
 	})
 
+	c.Run("multichoice matches any of several open choices", func(c *qt.C) {
+		choices := []db.Choice{
+			{Value: 0},
+			{Value: 1, OpenValue: true},
+			{Value: 2, OpenValue: true},
+		}
+		match := OpenChoiceMatcher(db.VotingTypeMultiChoice, choices)
+		c.Assert(match, qt.Not(qt.IsNil))
+		c.Assert(match([]int{0, 1, 0}), qt.IsTrue)  // first open choice
+		c.Assert(match([]int{0, 0, 1}), qt.IsTrue)  // second open choice
+		c.Assert(match([]int{0, 1, 1}), qt.IsTrue)  // both: still one memo per vote
+		c.Assert(match([]int{1, 0, 0}), qt.IsFalse) // closed choice only
+		c.Assert(match([]int{0, 0}), qt.IsFalse)    // second open index past the end
+	})
+
 	c.Run("singlechoice matches the open choice's value", func(c *qt.C) {
 		choices := []db.Choice{
 			{Value: 1, OpenValue: true},
@@ -559,4 +574,53 @@ func TestValidateBallotProtocol(t *testing.T) {
 		}
 		c.Assert(ValidateBallotProtocol(nil), qt.IsNil)
 	})
+}
+
+func TestCheckVoteValues(t *testing.T) {
+	c := qt.New(t)
+	protocol := func(qType string, setup db.QuestionTypeSetup) *db.BallotProtocol {
+		bp, err := BallotProtocolFromType(qType, setup, choices(3))
+		c.Assert(err, qt.IsNil)
+		return bp
+	}
+	multi := protocol(db.VotingTypeMultiChoice, db.QuestionTypeSetup{MaxChoices: 2})
+	ranked := protocol(db.VotingTypeRanked, db.QuestionTypeSetup{})
+	quadratic := protocol(db.VotingTypeCumulative, db.QuestionTypeSetup{Budget: 4, CostExponent: 2})
+
+	for _, tc := range []struct {
+		name    string
+		bp      *db.BallotProtocol
+		votes   []int
+		wantErr bool
+	}{
+		{"multichoice at maxChoices", multi, []int{1, 1, 0}, false},
+		{"multichoice shorter than maxCount", multi, []int{1, 0}, false},
+		{"multichoice over maxChoices", multi, []int{1, 1, 1}, true},
+		{"multichoice over maxValue", multi, []int{2, 0, 0}, true},
+		{"multichoice over maxCount", multi, []int{1, 0, 0, 0}, true},
+		{"negative value wraps over maxValue", multi, []int{-1, 0, 0}, true},
+		{"ranked repeats a value", ranked, []int{0, 1, 1}, true},
+		{"ranked distinct values", ranked, []int{0, 1, 2}, false},
+		{"quadratic within budget", quadratic, []int{2, 0, 0}, false},
+		{"quadratic over budget", quadratic, []int{2, 1, 0}, true},
+		{"weighted cost is not checked", &db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostFromWeight: true}, []int{5, 5}, false},
+		{"maxCount 0 falls back to the chain default", &db.BallotProtocol{}, []int{1, 2, 3}, false},
+		{
+			"huge exponent is over budget without computing it",
+			&db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostExponent: math.MaxUint32},
+			[]int{math.MaxInt, 0},
+			true,
+		},
+		{
+			"huge exponent still takes 0 and 1",
+			&db.BallotProtocol{MaxCount: 2, MaxTotalCost: 1, CostExponent: math.MaxUint32},
+			[]int{1, 0},
+			false,
+		},
+	} {
+		c.Run(tc.name, func(c *qt.C) {
+			err := CheckVoteValues(tc.bp, tc.votes)
+			c.Assert(err != nil, qt.Equals, tc.wantErr, qt.Commentf("votes %v: got error %v", tc.votes, err))
+		})
+	}
 }
