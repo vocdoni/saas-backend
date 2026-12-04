@@ -24,16 +24,17 @@ permissions:
 jobs:
   lint:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
-    # A created ref (tag, new branch) has no base for only-new-issues, which then lints the whole
-    # repo; its commits are linted by their pull request.
-    if: github.event_name != 'workflow_dispatch' && !github.event.created
+    if: github.event_name != 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
+      # A created ref (tag, new branch) has no base for only-new-issues, which then lints the whole
+      # repo and fails on existing issues; its new commits are linted by their pull request.
       - name: Run golangci-lint
+        if: ${{ !github.event.created }}
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
@@ -79,9 +80,10 @@ jobs:
     needs: [test, lint]
     # A dispatch skips lint and test, which would check the branch head rather than inputs.sha.
     if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
-    # Runs for the same commit queue, so the second one finds the image and retags it.
+    # Runs for the same commit queue, so the second one finds the image and retags it. Tag runs never
+    # build, so they get their own group, where no run of the commit can cancel them while pending.
     concurrency:
-      group: docker-release-${{ inputs.sha || github.sha }}
+      group: docker-release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref || inputs.sha || github.sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -107,8 +109,8 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # :<sha> pins a commit for the release manifests. Branch tags and :latest (main) only on branch
-      # pushes: a dispatched commit need not be its branch's head. A tag push adds :vX.Y.Z to the
-      # commit's image, so the release shares the digest tested as :<sha>.
+      # pushes: a dispatched commit need not be its branch's head. A tag push only adds :vX.Y.Z to
+      # the commit's existing :<sha>, so the release is the tested image.
       - name: Image tags
         id: vars
         run: |
@@ -121,10 +123,14 @@ jobs:
           fi
           {
             echo "tags<<EOF"
-            echo "$IMAGE:$SHA"
-            if [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
               echo "$IMAGE:$ref"
-              if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
+            else
+              echo "$IMAGE:$SHA"
+              if [ "$GITHUB_EVENT_NAME" = push ]; then
+                echo "$IMAGE:$ref"
+                if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
+              fi
             fi
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
@@ -141,6 +147,11 @@ jobs:
           }
           sha=$(digest "$IMAGE:$SHA")
           if [ "$IS_TAG" = true ]; then
+            # A build here would publish an untested image under the version tag.
+            if [ -z "$sha" ]; then
+              echo "::error::no :$SHA image yet; dispatch the docker-release workflow for $SHA (or wait for its branch build) and re-run this tag run"
+              exit 1
+            fi
             version=$(digest "$IMAGE:$GITHUB_REF_NAME")
             if [ -n "$version" ] && [ "$version" != "$sha" ]; then
               echo "::error::$IMAGE:$GITHUB_REF_NAME already published for another image"
@@ -150,7 +161,7 @@ jobs:
           echo "found=$([ -n "$sha" ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
       - name: Get Go version from go.mod
         id: goversion
-        if: steps.existing.outputs.found != 'true'
+        if: steps.existing.outputs.found != 'true' && !(github.event_name == 'push' && github.ref_type == 'tag')
         run: |
           set -euo pipefail
           version=$(awk '/^go [0-9]/ { print $2; exit }' go.mod)
@@ -160,7 +171,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Push to ghcr.io
-        if: steps.existing.outputs.found != 'true'
+        if: steps.existing.outputs.found != 'true' && !(github.event_name == 'push' && github.ref_type == 'tag')
         uses: docker/build-push-action@v7
         with:
           context: .
