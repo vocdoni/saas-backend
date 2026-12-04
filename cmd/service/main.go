@@ -46,7 +46,7 @@ const maintenanceWindowKey = "maintenance_window"
 // OpenTelemetry's deployment.environment.name) and the name each one shows users;
 // production shows none. Besides labelling, it gates one setting: VOCDONI_SMSTESTPREFIXES is
 // ignored in production, where a phone-derived OTP would be a public credential.
-var environmentLabels = map[string]string{"development": "DEV", "staging": "STG", "production": ""}
+var environmentLabels = map[string]string{"development": "DEV", "staging": "STG", "try": "TRY", "production": ""}
 
 // initViper binds the flags and the VOCDONI_<FLAG> environment variables to v.
 func initViper(v *viper.Viper, flags *flag.FlagSet) error {
@@ -97,7 +97,7 @@ func main() {
 	flag.String("twilioDirectPrefixes", "",
 		"comma-separated number prefixes (+34,+55) whose codes go out as direct SMS, with Verify only on 21612")
 	flag.String("environment", "production",
-		"deployment environment: development, staging or production; the first two are named in the SMS users get")
+		"deployment environment: development, staging, try or production; all but production are named in the SMS users get")
 	flag.String("smsCanaryNumber", "",
 		"if set, send a delivery-check SMS to this number every smsCanaryInterval (enable on one instance only)")
 	flag.Duration("smsCanaryInterval", 24*time.Hour, "how often the SMS canary is sent (at least 1h)")
@@ -190,7 +190,7 @@ func main() {
 	environmentLabel, ok := environmentLabels[environment]
 	if !ok {
 		// a label is not worth refusing to start over: run unlabelled, as production
-		log.Warnw("unknown environment, using production: use development, staging or production",
+		log.Warnw("unknown environment, using production: use development, staging, try or production",
 			"environment", environment)
 		environment = "production"
 	}
