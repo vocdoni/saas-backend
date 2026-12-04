@@ -271,7 +271,10 @@ with coverage (a diff report is posted as a PR comment). It also runs on pushes 
 `hotfix/**` and `vX.Y.Z` tags, and on `workflow_dispatch` with a commit `sha`. Branch pushes and
 dispatches publish `ghcr.io/vocdoni/saas-backend:<sha>` (plus `:main`/`:latest` or `:hotfix-<name>`
 on branch pushes), retagging a commit already built instead of rebuilding it. A version tag builds
-`:vX.Y.Z` alone, once. Its `-race` step never fires. The branch flow is `main → stage → lts` (`lts` is
+`:vX.Y.Z` alone, once. Its `-race` step never fires. Each push to `main` then deploys that image by
+digest to the DEV app (`saas-backend-dev`, job `deploy-dev`), using the `dev` environment's
+`DIGITALOCEAN_ACCESS_TOKEN` and `GHCR_PULL_CREDENTIALS` (`user:token` with `read:packages`; when unset,
+the app keeps its current credentials). The branch flow is `main → stage → lts` (`lts` is
 production), and promotion PRs (head branch `main`) skip commit linting.
 `.github/workflows/swag.yml` regenerates `docs/swagger.yaml` on PRs (posting the diff as a comment)
 and, on pushes to `stage`, commits the regenerated spec and deploys the Swagger UI.
