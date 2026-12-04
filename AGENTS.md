@@ -142,7 +142,8 @@ Component packages (each is a focused service composed in `main.go`):
 - **`db/`** — MongoDB storage layer (`MongoStorage`). One file per collection/domain
   (`organizations.go`, `org_members.go`, `census.go`, `process.go`, `jobs.go`...). Collections are
   fields on `MongoStorage` initialized in `mongo.go`. Schema migrations live in **`migrations/`** and
-  run via `RunMigrationsUp()`; register new ones with `migrations.AddMigration(version, name, up, down)`.
+  run via `RunMigrationsUp()`; register new ones with `migrations.AddMigration(version, name, up, down)` or `AddBreakingMigration`
+  (see "Migrations" below).
   Setting `VOCDONI_MONGO_RESET_DB=true` drops all collections on startup (used by tests).
 - **`csp/`** — Credential Service Provider: authenticates voters (via email/SMS challenge) and
   blind/ECDSA-signs their votes so they can cast on-chain. `csp/signers/` (saltedkey), `csp/handlers/`
@@ -195,6 +196,17 @@ Component packages (each is a focused service composed in `main.go`):
 - **`cmd/`** — `service/` (the API server), `userdel/` (GDPR user erasure), `topup/` (manual wallet
   top-up as a Stripe invoice, credited by the `invoice.paid` webhook), `localsmtp/` (dev SMTP capture).
 - **`assets/`** are embedded via `embed.go` (`//go:embed all:assets`).
+
+### Migrations
+
+A rollback re-deploys the previous image on the same database, so an older binary must keep running
+after newer migrations. Register a migration with `AddMigration` when the previous release keeps
+working on the migrated data: a new index, collection, or optional field it ignores. Use
+`AddBreakingMigration` when it removes, renames or rewrites anything the previous release reads or
+writes, or adds data the new code needs every writer to fill. A breaking migration raises the
+database's compat version (document `schema-compat` in the `migrations` collection) to its own
+version, and `RunMigrationsUp` refuses to start (`db.ErrIncompatibleSchema`) a binary whose newest
+breaking migration is below the stored compat version; such a rollback needs the down migration first.
 
 ## Conventions
 

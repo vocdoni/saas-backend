@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -173,4 +174,78 @@ func (ms *MongoStorage) newFetchOrganizationFromDB(ctx context.Context, address 
 		return nil, err
 	}
 	return org, nil
+}
+
+func noopMigration(context.Context, *mongo.Database) error { return nil }
+
+// newCompatTestDB opens a fresh database with every registered migration applied.
+func newCompatTestDB(c *qt.C) *MongoStorage {
+	ms, err := New(mongoURI, test.RandomDatabaseName())
+	c.Assert(err, qt.IsNil)
+	c.Cleanup(ms.Close)
+	return ms
+}
+
+// storedSchemaCompat reads the database's compat version, failing when none is recorded.
+func storedSchemaCompat(c *qt.C, ms *MongoStorage) int {
+	var doc schemaCompat
+	c.Assert(ms.migrations.FindOne(context.Background(), bson.M{"_id": schemaCompatID}).Decode(&doc), qt.IsNil)
+	return doc.Compat
+}
+
+// TestSchemaCompat runs a binary on databases a newer one migrated, by registering the newer
+// migration, opening the database, and deregistering it again before reopening.
+func TestSchemaCompat(t *testing.T) {
+	c := qt.New(t)
+	migs := migrations.SortedByVersionAsc()
+	last := migs[len(migs)-1].Version
+	newer := last + 1
+	ownCompat := migrations.CompatVersion(last)
+
+	c.Run("FreshDB", func(c *qt.C) {
+		ms := newCompatTestDB(c)
+		c.Assert(storedSchemaCompat(c, ms), qt.Equals, ownCompat)
+	})
+
+	c.Run("ExistingDBWithoutCompat", func(c *qt.C) {
+		ms := newCompatTestDB(c)
+		_, err := ms.migrations.DeleteOne(context.Background(), bson.M{"_id": schemaCompatID})
+		c.Assert(err, qt.IsNil)
+
+		reopened, err := New(mongoURI, ms.database)
+		c.Assert(err, qt.IsNil)
+		reopened.Close()
+	})
+
+	c.Run("NewerAdditiveMigration", func(c *qt.C) {
+		migrations.AddMigration(newer, "test_additive", noopMigration, noopMigration)
+		ms := newCompatTestDB(c)
+		migrations.DelMigration(newer)
+		c.Assert(storedSchemaCompat(c, ms), qt.Equals, ownCompat)
+
+		reopened, err := New(mongoURI, ms.database)
+		c.Assert(err, qt.IsNil)
+		reopened.Close()
+	})
+
+	c.Run("NewerBreakingMigration", func(c *qt.C) {
+		migrations.AddBreakingMigration(newer, "test_breaking", noopMigration, noopMigration)
+		ms := newCompatTestDB(c)
+		migrations.DelMigration(newer)
+		c.Assert(storedSchemaCompat(c, ms), qt.Equals, newer)
+
+		_, err := New(mongoURI, ms.database)
+		c.Assert(errors.Is(err, ErrIncompatibleSchema), qt.IsTrue, qt.Commentf("%v", err))
+		c.Assert(err, qt.ErrorMatches, fmt.Sprintf(".*compat version %d .* up to %d", newer, ownCompat))
+	})
+
+	c.Run("DownLowersCompat", func(c *qt.C) {
+		migrations.AddBreakingMigration(newer, "test_breaking", noopMigration, noopMigration)
+		defer migrations.DelMigration(newer)
+		ms := newCompatTestDB(c)
+		c.Assert(storedSchemaCompat(c, ms), qt.Equals, newer)
+
+		c.Assert(ms.RunMigrationsDown(1), qt.IsNil)
+		c.Assert(storedSchemaCompat(c, ms), qt.Equals, ownCompat)
+	})
 }

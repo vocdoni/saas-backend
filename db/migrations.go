@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -31,7 +32,16 @@ const (
 	// migrationLockRetryInterval is how long an instance waits between
 	// attempts to take the lock while another instance holds it.
 	migrationLockRetryInterval = 2 * time.Second
+	// schemaCompatID is the _id of the document holding the database's compat version, in the
+	// migrations collection; a missing document means compat 0.
+	schemaCompatID = "schema-compat"
 )
+
+// schemaCompat is the document holding the database's compat version: the highest compat of the
+// migrations applied to it (migrations.Migration.Compat).
+type schemaCompat struct {
+	Compat int `bson:"compat"`
+}
 
 // acquireMigrationLock takes a cross-instance lock document in the migrations
 // collection so only one service replica runs migrations at a time; the others
@@ -85,6 +95,10 @@ func (ms *MongoStorage) RunMigrationsUp() error {
 	}
 
 	migs := migrations.SortedByVersionAsc()
+	ownCompat := migrations.CompatVersion(migs[len(migs)-1].Version)
+	if err := ms.checkSchemaCompat(ctx, ownCompat); err != nil {
+		return err
+	}
 
 	if migs[len(migs)-1].Version == lastMigration {
 		log.Infow("database is up-to-date, no need to migrate")
@@ -100,6 +114,9 @@ func (ms *MongoStorage) RunMigrationsUp() error {
 	defer ms.releaseMigrationLock(holder)
 
 	// re-read under the lock: another instance may have migrated while we waited
+	if err := ms.checkSchemaCompat(ctx, ownCompat); err != nil {
+		return err
+	}
 	lastMigration, err = lastAppliedMigration(ctx, ms.migrations)
 	if err != nil {
 		return fmt.Errorf("failed to get last applied migration: %w", err)
@@ -119,6 +136,12 @@ func (ms *MongoStorage) RunMigrationsUp() error {
 
 		log.Infow("applying migration", "version", migration.Version, "name", migration.Name)
 
+		// raised before Up, so a breaking migration that fails half way still keeps older binaries out
+		if migration.Breaking {
+			if err := ms.raiseSchemaCompat(ctx, migration.Compat()); err != nil {
+				return err
+			}
+		}
 		if err := migration.Up(ctx, ms.DBClient.Database(ms.database)); err != nil {
 			return fmt.Errorf("failed to apply migration %d (%s): %w", migration.Version, migration.Name, err)
 		}
@@ -134,7 +157,57 @@ func (ms *MongoStorage) RunMigrationsUp() error {
 		log.Infow("migration applied successfully", "version", migration.Version, "name", migration.Name)
 	}
 
-	log.Infow("database migrations completed successfully")
+	// record the compat version even when no breaking migration ran, so the database states it
+	if err := ms.raiseSchemaCompat(ctx, ownCompat); err != nil {
+		return err
+	}
+	log.Infow("database migrations completed successfully", "schemaCompat", ownCompat)
+	return nil
+}
+
+// checkSchemaCompat refuses a database whose compat version is above ownCompat: a newer binary
+// applied a breaking migration this one does not know. Newer additive migrations are accepted.
+func (ms *MongoStorage) checkSchemaCompat(ctx context.Context, ownCompat int) error {
+	stored, err := ms.schemaCompat(ctx)
+	if err != nil {
+		return err
+	}
+	if stored > ownCompat {
+		return fmt.Errorf("%w: database compat version %d needs a newer binary, this one supports up to %d",
+			ErrIncompatibleSchema, stored, ownCompat)
+	}
+	return nil
+}
+
+// schemaCompat returns the database's compat version, 0 when none is recorded.
+func (ms *MongoStorage) schemaCompat(ctx context.Context) (int, error) {
+	var doc schemaCompat
+	err := ms.migrations.FindOne(ctx, bson.M{"_id": schemaCompatID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("failed to read schema compat version: %w", err)
+	}
+	return doc.Compat, nil
+}
+
+// raiseSchemaCompat raises the database's compat version to compat but never lowers it, so a
+// migration run never undoes a newer binary's bound.
+func (ms *MongoStorage) raiseSchemaCompat(ctx context.Context, compat int) error {
+	return ms.writeSchemaCompat(ctx, bson.M{"$max": bson.M{"compat": compat}}, compat)
+}
+
+// lowerSchemaCompat sets the database's compat version to compat, for a rollback.
+func (ms *MongoStorage) lowerSchemaCompat(ctx context.Context, compat int) error {
+	return ms.writeSchemaCompat(ctx, bson.M{"$set": bson.M{"compat": compat}}, compat)
+}
+
+func (ms *MongoStorage) writeSchemaCompat(ctx context.Context, update bson.M, compat int) error {
+	if _, err := ms.migrations.UpdateOne(ctx, bson.M{"_id": schemaCompatID}, update,
+		options.UpdateOne().SetUpsert(true)); err != nil {
+		return fmt.Errorf("failed to write schema compat version %d: %w", compat, err)
+	}
 	return nil
 }
 
@@ -195,6 +268,12 @@ func (ms *MongoStorage) RunMigrationsDown(steps int) error {
 		filter := bson.M{"version": version}
 		if _, err := ms.migrations.DeleteOne(ctx, filter); err != nil {
 			return fmt.Errorf("failed to remove migration record %d: %w", version, err)
+		}
+		// this binary knows every migration still applied, so it can lower the compat version
+		if migration.Breaking {
+			if err := ms.lowerSchemaCompat(ctx, migrations.CompatVersion(version-1)); err != nil {
+				return err
+			}
 		}
 
 		log.Infow("migration rolled back successfully", "version", migration.Version, "name", migration.Name)
