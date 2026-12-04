@@ -32,6 +32,15 @@ func resendTo(c *CSP, token internal.HexBytes, to string, ctype notifications.Ch
 		notifications.OrganizationInfo{Address: testAddress.Address(), Name: testOrgName, Logo: testOrgLogo})
 }
 
+// wrongAttemptErr is what a sequential wrong attempt i (from 0) on a fresh code answers: the one
+// that spends the last attempt locks the code.
+func wrongAttemptErr(i int) error {
+	if i == MaxChallengeAttempts-1 {
+		return ErrTooManyAttempts
+	}
+	return ErrChallengeCodeFailure
+}
+
 func TestAuthToken(t *testing.T) {
 	c := qt.New(t)
 	testDB, err := db.New(testMongoURI, test.RandomDatabaseName())
@@ -83,8 +92,8 @@ func TestAuthToken(t *testing.T) {
 		token, err := csp.AuthToken(testAnchorID, testUserID, email,
 			notifications.EmailChallenge, apicommon.DefaultLang, "", "", testAddress.Address())
 		c.Assert(err, qt.IsNil)
-		for range MaxChallengeAttempts {
-			c.Assert(csp.VerifyAuthToken(token, "000000x"), qt.ErrorIs, ErrChallengeCodeFailure)
+		for i := range MaxChallengeAttempts {
+			c.Assert(csp.VerifyAuthToken(token, "000000x"), qt.ErrorIs, wrongAttemptErr(i))
 		}
 		// try to generate a new token before the cooldown time
 		_, err = csp.AuthToken(testAnchorID, testUserID, email,
@@ -212,7 +221,7 @@ func TestVerifyAuthToken(t *testing.T) {
 
 	c.Run("token not found", func(c *qt.C) {
 		err := csp.VerifyAuthToken([]byte("invalid"), "invalid")
-		c.Assert(err, qt.ErrorIs, ErrInvalidAuthToken)
+		c.Assert(err, qt.ErrorIs, ErrTokenExpired)
 	})
 
 	c.Run("expired OTP", func(c *qt.C) {
@@ -273,9 +282,9 @@ func TestVerifyAuthToken(t *testing.T) {
 		c.Assert(csp.Storage.SetCSPAuth(testToken, testUserID, testAnchorID, secret), qt.IsNil)
 		validCode := gotp.NewDefaultHOTP(secret).At(0)
 		// exhaust the allowed attempts with wrong codes
-		for range MaxChallengeAttempts {
+		for i := range MaxChallengeAttempts {
 			err = csp.VerifyAuthToken(testToken, "000000")
-			c.Assert(err, qt.ErrorIs, ErrChallengeCodeFailure)
+			c.Assert(err, qt.ErrorIs, wrongAttemptErr(i))
 		}
 		// even the valid code is now rejected because attempts are exhausted
 		err = csp.VerifyAuthToken(testToken, validCode)
@@ -338,8 +347,11 @@ func TestVerifyAuthTokenConcurrentAttempts(t *testing.T) {
 			solutions[i] = wrongCode
 		}
 		errs := concurrentVerify(solutions)
-		c.Assert(filterErr(errs, ErrChallengeCodeFailure), qt.HasLen, MaxChallengeAttempts)
-		c.Assert(filterErr(errs, ErrTooManyAttempts), qt.HasLen, len(solutions)-MaxChallengeAttempts)
+		// the attempt that locks the code answers locked unless it read a stale count, so only the
+		// total is exact
+		mismatches := filterErr(errs, ErrChallengeCodeFailure)
+		c.Assert(len(mismatches) <= MaxChallengeAttempts, qt.IsTrue)
+		c.Assert(filterErr(errs, ErrTooManyAttempts), qt.HasLen, len(solutions)-len(mismatches))
 		// the cap is reached, so even the valid code is refused
 		c.Assert(csp.VerifyAuthToken(testToken, validCode), qt.ErrorIs, ErrTooManyAttempts)
 	})
@@ -415,7 +427,7 @@ func TestResendChallenge(t *testing.T) {
 
 	c.Run("token not found", func(c *qt.C) {
 		err := resendTo(csp, testToken, testUserEmail, notifications.EmailChallenge)
-		c.Assert(err, qt.ErrorIs, ErrInvalidAuthToken)
+		c.Assert(err, qt.ErrorIs, ErrTokenExpired)
 	})
 
 	c.Run("token already verified", func(c *qt.C) {
@@ -674,6 +686,22 @@ func TestSMSTestPrefixes(t *testing.T) {
 		c.Assert(csp.VerifyAuthToken(token, testFixedCode), qt.IsNil)
 	})
 
+	c.Run("a pending HOTP code is not reused for a test number", func(c *qt.C) {
+		c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
+		_, err := csp.AuthToken(
+			testAnchorID, testUserID, "prefix-reuse@example.com",
+			notifications.EmailChallenge, "en", testOrgName, testOrgLogo, testAddress.Address(),
+		)
+		c.Assert(err, qt.IsNil)
+		time.Sleep(testSMSCoolDown + 50*time.Millisecond)
+		token, err := csp.AuthToken(
+			testAnchorID, testUserID, testPhone,
+			notifications.SMSChallenge, "en", testOrgName, testOrgLogo, testAddress.Address(),
+		)
+		c.Assert(err, qt.IsNil)
+		c.Assert(csp.VerifyAuthToken(token, testFixedCode), qt.IsNil)
+	})
+
 	c.Run("non-test number still reaches next", func(c *qt.C) {
 		c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
 		otherPhone := "+34612345678"
@@ -859,12 +887,12 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		c.Assert(ok, qt.IsTrue)
 		c.Assert(remaining, qt.Equals, time.Duration(0))
 
-		// a resend the daily send cap would refuse is not advertised
-		origDaily := csp.maxDailyChallengeSends
-		csp.maxDailyChallengeSends = 1
+		// a resend the send ceiling would refuse is not advertised
+		origCeiling := csp.sendCeiling
+		csp.sendCeiling = 1
 		_, ok = csp.ResendCoolDown(first, dest)
 		c.Assert(ok, qt.IsFalse)
-		csp.maxDailyChallengeSends = origDaily
+		csp.sendCeiling = origCeiling
 		// nor one the code's spent resends would
 		setCoolDown(c, time.Millisecond)
 		for range MaxChallengeResends {
@@ -902,7 +930,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		otherData, err := csp.Storage.CSPAuth(other)
 		c.Assert(err, qt.IsNil)
 		c.Assert(otherData.Verified, qt.IsFalse)
-		c.Assert(csp.VerifyAuthToken(other, code), qt.ErrorIs, ErrTokenExpired)
+		c.Assert(csp.VerifyAuthToken(other, code), qt.ErrorIs, ErrChallengeConsumed)
 	})
 
 	c.Run("attempts are shared by the tokens of a challenge", func(c *qt.C) {
@@ -919,7 +947,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 			if i%2 == 1 {
 				token = second
 			}
-			c.Assert(csp.VerifyAuthToken(token, "000000"), qt.ErrorIs, ErrChallengeCodeFailure)
+			c.Assert(csp.VerifyAuthToken(token, "000000"), qt.ErrorIs, wrongAttemptErr(i))
 		}
 		c.Assert(csp.VerifyAuthToken(first, code), qt.ErrorIs, ErrTooManyAttempts)
 		c.Assert(csp.VerifyAuthToken(second, code), qt.ErrorIs, ErrTooManyAttempts)
@@ -934,8 +962,8 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		first, err := requestCode(email)
 		c.Assert(err, qt.IsNil)
 		code := fetchOTPCodeFromEmail(c, email)
-		for range MaxChallengeAttempts {
-			c.Assert(csp.VerifyAuthToken(first, "000000"), qt.ErrorIs, ErrChallengeCodeFailure)
+		for i := range MaxChallengeAttempts {
+			c.Assert(csp.VerifyAuthToken(first, "000000"), qt.ErrorIs, wrongAttemptErr(i))
 		}
 
 		_, err = requestCode(email)
@@ -1083,12 +1111,12 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		c.Assert(resend(first, email), qt.ErrorIs, errors.ErrVerificationMaxAttempts)
 	})
 
-	c.Run("resend inside cooldown spends no resend and no daily send", func(c *qt.C) {
+	c.Run("resend inside cooldown spends no resend and no send of the ceiling", func(c *qt.C) {
 		c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
 		const email = "reuse-resend-free@example.com"
-		origDaily := csp.maxDailyChallengeSends
-		csp.maxDailyChallengeSends = 2
-		c.Cleanup(func() { csp.maxDailyChallengeSends = origDaily })
+		origCeiling := csp.sendCeiling
+		csp.sendCeiling = 2
+		c.Cleanup(func() { csp.sendCeiling = origCeiling })
 
 		token, err := requestCode(email)
 		c.Assert(err, qt.IsNil)
@@ -1099,7 +1127,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		assertResends(c, token, 0)
 		assertNoEmail(c, email)
 
-		// once the cooldown passes, the second send of the day still goes out
+		// once the cooldown passes, the second send under the ceiling still goes out
 		setCoolDown(c, time.Millisecond)
 		time.Sleep(10 * time.Millisecond)
 		c.Assert(resend(token, email), qt.IsNil)
@@ -1107,7 +1135,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		assertResends(c, token, 1)
 	})
 
-	c.Run("a spent daily send budget still returns a token for the pending code", func(c *qt.C) {
+	c.Run("a reached send ceiling still returns a token for the pending code", func(c *qt.C) {
 		c.Cleanup(func() { c.Assert(testDB.DeleteAllDocuments(), qt.IsNil) })
 		capped, err := New(context.Background(), &Config{
 			DB:                       testDB,
@@ -1120,7 +1148,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 			SyncDelivery:             true,
 		})
 		c.Assert(err, qt.IsNil)
-		const email = "reuse-daily-cap@example.com"
+		const email = "reuse-ceiling@example.com"
 		request := func() (internal.HexBytes, error) {
 			return capped.AuthToken(testAnchorID, testUserID, email, notifications.EmailChallenge,
 				apicommon.DefaultLang, testOrgName, testOrgLogo, testAddress.Address())
@@ -1130,8 +1158,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		code := fetchOTPCodeFromEmail(c, email)
 		time.Sleep(10 * time.Millisecond)
 		// the cooldown passed but the budget is spent: the voter keeps the code they hold
-		dest := DestinationKey(notifications.EmailChallenge, email)
-		c.Assert(capped.ChallengeSendRefusal(testUserID, testAnchorID, dest), qt.IsNil)
+		c.Assert(peekSend(capped, email, notifications.EmailChallenge), qt.IsNil)
 		second, err := request()
 		c.Assert(err, qt.IsNil)
 		c.Assert(second, qt.Not(qt.DeepEquals), first)
@@ -1151,8 +1178,7 @@ func TestAuthTokenReusesPendingChallenge(t *testing.T) {
 		}
 		// past the cap a new code is needed, which the cooldown still spaces; the peek must say so
 		// too, or a caller would spend a certificate code on a request AuthToken then refuses
-		dest := DestinationKey(notifications.EmailChallenge, email)
-		c.Assert(csp.ChallengeSendRefusal(testUserID, testAnchorID, dest), qt.ErrorIs, errors.ErrAttemptCoolDownTime)
+		c.Assert(peekSend(csp, email, notifications.EmailChallenge), qt.ErrorIs, errors.ErrAttemptCoolDownTime)
 		_, err = requestCode(email)
 		c.Assert(err, qt.ErrorIs, errors.ErrAttemptCoolDownTime)
 
