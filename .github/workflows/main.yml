@@ -88,6 +88,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
     env:
       IMAGE: ghcr.io/vocdoni/${{ github.event.repository.name }}
       SHA: ${{ inputs.sha || github.sha }}
@@ -191,6 +193,54 @@ jobs:
           args=()
           while IFS= read -r t; do [ -n "$t" ] && args+=(--tag "$t"); done <<<"$TAGS"
           docker buildx imagetools create "${args[@]}" "$IMAGE:$SHA"
+      - name: Digest
+        id: digest
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        # The assignment fails the step on a registry error, so deploy-dev never gets an empty digest.
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE:$SHA" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+  # Deploys main's image by digest to saas-backend-dev; see AGENTS.md "CI" for the `dev` environment.
+  deploy-dev:
+    needs: docker-release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # GitHub-hosted even when private: the self-hosted runner also runs PR code and keeps its disk.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: dev
+    # Only the newest main push matters on DEV.
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: true
+    env:
+      APP_ID: f70dca7a-3881-4d45-87b7-d0bea125481a
+      COMPONENT: saas-backend-dev
+      DIGEST: ${{ needs.docker-release.outputs.digest }}
+    steps:
+      - uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      # Swaps a GitHub source for the image on the first run. The secret's credentials win over the
+      # live ones, so rotating them is a secret update.
+      - name: Point the DEV app at the digest
+        env:
+          CREDS: ${{ secrets.GHCR_PULL_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/spec.json"' EXIT
+          doctl apps spec get "$APP_ID" --format json \
+            | jq --arg c "$COMPONENT" --arg d "$DIGEST" '
+                (.services[] | select(.name == $c)) |= (
+                  .image = ({registry_type: "GHCR", registry: "vocdoni", repository: "saas-backend", digest: $d}
+                    + ({registry_credentials: (($ENV.CREDS | select(. != "")) // .image.registry_credentials)}
+                       | with_entries(select(.value != null))))
+                  | del(.github, .dockerfile_path, .source_dir))' >"$RUNNER_TEMP/spec.json"
+          doctl apps update "$APP_ID" --spec "$RUNNER_TEMP/spec.json" --wait >/dev/null
+          live=$(doctl apps get "$APP_ID" -o json | jq -r --arg c "$COMPONENT" \
+            '.[0].active_deployment.spec.services[] | select(.name == $c) | .image.digest // empty')
+          [ "$live" = "$DIGEST" ] || { echo "::error::DEV runs ${live:-a non-image source}, not $DIGEST"; exit 1; }
 
   coverage:
     name: Coverage report
