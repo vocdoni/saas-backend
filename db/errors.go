@@ -42,6 +42,9 @@ var (
 	// ErrInvalidMetaPath is returned when MongoDB refuses a meta update path, such as a sub-key of a
 	// meta value that is not an object, or two paths where one is a prefix of the other.
 	ErrInvalidMetaPath = fmt.Errorf("invalid meta path")
+	// ErrIncompatibleSchema is returned at startup when a newer binary applied a breaking migration
+	// this one does not know.
+	ErrIncompatibleSchema = fmt.Errorf("incompatible database schema")
 )
 
 // errorsAsStrings converts a slice of errors to a slice of strings

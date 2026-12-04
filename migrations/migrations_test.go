@@ -11,7 +11,7 @@ import (
 )
 
 // TestMigrationVersionsAreUnique parses the package's source files, finds every
-// AddMigration call and fails if two of them claim the same version.
+// AddMigration and AddBreakingMigration call and fails if two of them claim the same version.
 //
 // The registry can't catch this at runtime: AddMigration writes into a map, so the
 // init that runs last silently replaces the other migration, and the runner, which
@@ -37,14 +37,15 @@ func TestMigrationVersionsAreUnique(t *testing.T) {
 			if !ok {
 				return true
 			}
-			if fn, ok := call.Fun.(*ast.Ident); !ok || fn.Name != "AddMigration" || len(call.Args) < 2 {
+			fn, ok := call.Fun.(*ast.Ident)
+			if !ok || (fn.Name != "AddMigration" && fn.Name != "AddBreakingMigration") || len(call.Args) < 2 {
 				return true
 			}
 			pos := fset.Position(call.Pos()).String()
 			// a non-literal version would slip past this check, so reject it outright
 			lit, ok := call.Args[0].(*ast.BasicLit)
 			if !ok || lit.Kind != token.INT {
-				t.Errorf("%s: AddMigration version must be an integer literal", pos)
+				t.Errorf("%s: %s version must be an integer literal", pos, fn.Name)
 				return true
 			}
 			version, err := strconv.Atoi(lit.Value)
