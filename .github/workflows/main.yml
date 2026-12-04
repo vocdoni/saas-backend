@@ -24,7 +24,9 @@ permissions:
 jobs:
   lint:
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
-    if: github.event_name != 'workflow_dispatch'
+    # A created ref (tag, new branch) has no base for only-new-issues, which then lints the whole
+    # repo; its commits are linted by their pull request.
+    if: github.event_name != 'workflow_dispatch' && !github.event.created
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -77,10 +79,9 @@ jobs:
     needs: [test, lint]
     # A dispatch skips lint and test, which would check the branch head rather than inputs.sha.
     if: ${{ !cancelled() && !failure() && github.event_name != 'pull_request' }}
-    # Runs for the same commit queue, so the second one finds the image and retags it. A tag run
-    # keys on its ref: a later run of the commit must not replace it while it is pending.
+    # Runs for the same commit queue, so the second one finds the image and retags it.
     concurrency:
-      group: docker-release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref || inputs.sha || github.sha }}
+      group: docker-release-${{ inputs.sha || github.sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -105,40 +106,48 @@ jobs:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # :<sha> pins a commit for the release manifests. Branch tags and :latest (main) only on pushes:
-      # a dispatched commit need not be its branch's head. A tag push is a separate build, so it
-      # publishes only :vX.Y.Z and leaves :<sha> on the first build.
+      # :<sha> pins a commit for the release manifests. Branch tags and :latest (main) only on branch
+      # pushes: a dispatched commit need not be its branch's head. A tag push adds :vX.Y.Z to the
+      # commit's image, so the release shares the digest tested as :<sha>.
       - name: Image tags
         id: vars
         run: |
           set -euo pipefail
+          # hotfix/<name> maps to :hotfix-<name>; names that can't map one to one are refused.
+          ref=${GITHUB_REF_NAME/\//-}
+          if [ "$GITHUB_EVENT_NAME" = push ] && ! [[ $ref =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a valid image tag"
+            exit 1
+          fi
           {
             echo "tags<<EOF"
-            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-              echo "$IMAGE:$GITHUB_REF_NAME"
-            else
-              echo "$IMAGE:$SHA"
-              if [ "$GITHUB_EVENT_NAME" = push ]; then
-                echo "$IMAGE:$(echo "${GITHUB_REF#refs/heads/}" | tr '/' '-')"
-                if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
-              fi
+            echo "$IMAGE:$SHA"
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              echo "$IMAGE:$ref"
+              if [ "$GITHUB_REF" = refs/heads/main ]; then echo "$IMAGE:latest"; fi
             fi
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
-      # An already-built commit keeps its first build, so :<sha> never changes digest. Only a
-      # not-found answer means absent; any other registry error fails rather than rebuild.
+      # An already-built commit keeps its first build, so :<sha> never changes digest, and a version
+      # tag never moves to another image. Only a not-found answer means absent.
       - name: Existing image of this commit
         id: existing
-        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        env:
+          IS_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
         run: |
-          if out=$(docker buildx imagetools inspect "$IMAGE:$SHA" 2>&1); then
-            echo found=true >>"$GITHUB_OUTPUT"
-          elif grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then
-            echo found=false >>"$GITHUB_OUTPUT"
-          else
-            echo "$out" >&2
-            exit 1
+          digest() {
+            if out=$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>&1); then echo "$out"
+            elif ! grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then echo "$out" >&2; return 1; fi
+          }
+          sha=$(digest "$IMAGE:$SHA")
+          if [ "$IS_TAG" = true ]; then
+            version=$(digest "$IMAGE:$GITHUB_REF_NAME")
+            if [ -n "$version" ] && [ "$version" != "$sha" ]; then
+              echo "::error::$IMAGE:$GITHUB_REF_NAME already published for another image"
+              exit 1
+            fi
           fi
+          echo "found=$([ -n "$sha" ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
       - name: Get Go version from go.mod
         id: goversion
         if: steps.existing.outputs.found != 'true'
