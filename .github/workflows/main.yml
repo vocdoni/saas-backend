@@ -147,7 +147,13 @@ jobs:
           }
           if [ "$IS_TAG" = true ]; then ref=$GITHUB_REF_NAME; else ref=$SHA; fi
           found=$(digest "$IMAGE:$ref")
-          if [ -n "$found" ] && [ "$IS_TAG" = true ]; then echo "::notice::$IMAGE:$ref already published"; fi
+          if [ -n "$found" ] && [ "$IS_TAG" = true ]; then
+            # A tag deleted and re-pushed on another commit must not pass on the old commit's image.
+            docker buildx imagetools inspect "$IMAGE:$ref" --format '{{json .Image}}' \
+              | grep -q "\"org.opencontainers.image.revision\": *\"$SHA\"" \
+              || { echo "::error::$IMAGE:$ref already published for another commit"; exit 1; }
+            echo "::notice::$IMAGE:$ref already published"
+          fi
           echo "found=$([ -n "$found" ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
       - name: Get Go version from go.mod
         id: goversion
@@ -175,7 +181,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ env.SHA }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # A tag's cache scope is never read again.
+          cache-to: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') && 'type=gha,mode=max' || '' }}
       - name: Tag the existing image
         if: steps.existing.outputs.found == 'true' && !(github.event_name == 'push' && github.ref_type == 'tag')
         env:
