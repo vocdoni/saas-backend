@@ -1,0 +1,34 @@
+name: Delete Docker Hub repositories
+
+# One-shot: runs only on its own draft PR, which is closed unmerged afterwards.
+on:
+  pull_request:
+    paths: [".github/workflows/dockerhub-delete.yml"]
+
+permissions: {}
+
+jobs:
+  delete:
+    if: github.head_ref == 'chore/delete-dockerhub-node-csp' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete vocdoni-node, go-dvote and blind-csp from Docker Hub
+        env:
+          DH_USER: ${{ secrets.DOCKER_USERNAME }}
+          DH_PASS: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          token=$(jq -n --arg u "$DH_USER" --arg p "$DH_PASS" '{username:$u,password:$p}' |
+            curl -fsS -H 'Content-Type: application/json' -d @- https://hub.docker.com/v2/users/login | jq -r .token)
+          echo "::add-mask::$token"
+          fail=0
+          for repo in vocdoni/vocdoni-node vocdoni/go-dvote vocdoni/blind-csp; do
+            echo "== $repo"
+            curl -sS -H "Authorization: Bearer $token" "https://hub.docker.com/v2/repositories/$repo/" |
+              jq -c '{name, last_updated, pull_count, status_description}'
+            code=$(curl -sS -o resp.json -w '%{http_code}' -X DELETE -H "Authorization: Bearer $token" \
+              "https://hub.docker.com/v2/repositories/$repo/")
+            echo "DELETE status: $code"; cat resp.json; echo
+            case "$code" in 200|202|204) ;; *) fail=1 ;; esac
+          done
+          exit $fail
