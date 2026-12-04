@@ -2151,6 +2151,13 @@ definitions:
         type: integer
       maxVoteOverwrites:
         type: integer
+      minTotalCost:
+        type: integer
+      minValue:
+        description: |-
+          MinValue and MinTotalCost are the lower bounds matching MaxValue and MaxTotalCost (0 = no
+          minimum). With costExponent 0 every field costs 1, so MinTotalCost counts fields.
+        type: integer
       uniqueValues:
         type: boolean
     type: object
@@ -5661,9 +5668,15 @@ paths:
         While the service has anonymous voting temporarily off, a census with `anonymous: true` is
         a 400 (40037) "anonymous voting is temporarily unavailable".
 
-        `typeSetup.minChoices` has no on-chain counterpart and is a validation hint for
-        clients. It is stored as sent for multichoice, and is always `1` for singlechoice,
-        whose ballot is the single field a voter fills.
+        `typeSetup.minChoices` is enforced on chain as `ballotProtocol.minTotalCost`: for
+        multichoice it is the least number of selections (at most `maxChoices`); for
+        singlechoice it is always `1`, so the empty ballot is not counted. A singlechoice that
+        accepts the empty ballot needs a `ballotProtocol` with `minTotalCost: 0`. A supplied
+        `ballotProtocol` with no minimums takes them from `typeSetup`; one stating minimums that
+        differ from `typeSetup`'s is a 400, `minChoices: 0` in a non-empty `typeSetup` included.
+        `minValue` and `minTotalCost` must not exceed
+        `maxValue` / `maxTotalCost` when those are set, nor `minTotalCost` the most a ballot can
+        cost (`maxCount·maxValue^costExponent`, when `maxValue` is set).
 
         `typeSetup.uniqueChoices` is rejected for multichoice: every choice is an independent
         yes/no field, so a unique-values ballot admits no vote and the election would tally
